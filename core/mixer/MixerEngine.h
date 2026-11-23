@@ -148,9 +148,17 @@ public:
             gains (pe, e.s->on ? e.s->lvl : -200.0f, e.s->pan, pe.srcMono, dst.stereo);
             p->strips[(size_t) e.dst].in.push_back (pe);
         }
-        // Nivells
+        // Nivells, i quanta feina té el més ample (una tira = 1; un plugin, 4 més)
         p->levels.assign ((size_t) maxLevel + 1, {});
         for (int i : order) p->levels[(size_t) level[(size_t) i]].push_back (i);
+        int widest = 0;
+        for (const auto& lv : p->levels)
+        {
+            int u = 0;
+            for (int i : lv) { u += 1; if (const auto& cfg = p->strips[(size_t) i].cfg) for (const auto& in : cfg->ins) if (in.on && in.proc) u += 4; }
+            widest = std::max (widest, u);
+        }
+        work = widest;
 
         // Sortides físiques: alineades al senyal que arriba més tard
         int maxT = 0;
@@ -242,6 +250,9 @@ public:
         return it != reg.strips.end() ? it->second.meters : nullptr;
     }
     int latency() const { return publishedLatency.load(); }    // la latència de les sortides (mostres)
+    // (fil de missatges) La feina del nivell més ample del graf de l'últim pla: una tira = 1, un plugin = 4 més.
+    // L'app en treu quants fils hi posa (TaskPool::setActive).
+    int parallelWork() const { return work; }
     const Meters& monitorMeters() const { return monMeter; }  // el monitor: postL / postR (fil de missatges: takePeak)
     Meters& monitorMeters() { return monMeter; }
 
@@ -588,6 +599,7 @@ private:
     };
     Registry reg;
     MonDsp mon;                                        // (fil d'àudio)
+    int work = 0;                                      // (fil de missatges)
     Meters monMeter;
 
     std::atomic<double> fs { 48000.0 };

@@ -2,8 +2,15 @@
 //
 // parallelFor (n, fn, ctx) crida fn (ctx, i) per a i = 0..n-1 i torna quan totes han acabat. El fil que crida també
 // treballa. Sense memòria nova ni bloquejos al fil que crida: només operacions atòmiques (i, si algun fil dorm, un
-// notify). Els fils esperen girant una estona curta (spinUs) i després dormen; si un avís es perd, es desperten sols
+// notify). Els fils esperen girant una estona curta (setSpin) i després dormen; si un avís es perd, es desperten sols
 // al cap de 2 ms (i mentrestant el fil que crida fa la feina).
+//
+// Fils actius (setActive): només hi treballen els primers k; la resta dormen. Amb poca feina (blocs curts, poques
+// tires) val més tenir pocs fils: cada nivell del graf espera el fil més lent, i un fil de més és una ocasió més que el
+// sistema el desperti tard.
+//
+// onSetup (k) es crida a dins de cada fil quan comença i cada vegada que es demana refreshThreads() (l'app hi posa la
+// prioritat de temps real i l'uneix al workgroup d'àudio del Mac, que canvia amb la targeta).
 //
 // La feina (ticket, 64 bits) = generació (32) | total (16) | següent índex (16). Un fil només agafa un índex amb un
 // compare-and-swap sobre el ticket de la feina que veu: si la feina ja ha canviat, falla i no toca res.
@@ -43,11 +50,11 @@ public:
 class TaskPool : public TaskRunner
 {
 public:
-    // onStart (k): es crida a dins de cada fil quan comença (l'app hi posa la prioritat de temps real)
-    explicit TaskPool (int numWorkers, std::function<void (int)> onStart = {}, int spinMicros = 300) : spinUs (spinMicros)
+    explicit TaskPool (int numWorkers, std::function<void (int)> onSetup = {}, int spinMicros = 300)
+        : setup (std::move (onSetup)), spinUs (spinMicros), activeN (numWorkers)
     {
         for (int k = 0; k < numWorkers; ++k)
-            threads.emplace_back ([this, k, onStart] { if (onStart) onStart (k); loop(); });
+            threads.emplace_back ([this, k] { loop (k); });
     }
     ~TaskPool() override
     {
@@ -58,9 +65,21 @@ public:
     }
     int workers() const override { return (int) threads.size(); }
 
+    // Quants fils hi treballen (0: ho fa tot el que crida). Des de qualsevol fil.
+    void setActive (int k)
+    {
+        k = k < 0 ? 0 : k > workers() ? workers() : k;
+        if (activeN.exchange (k) != k) { { std::lock_guard<std::mutex> l (m); } cv.notify_all(); }
+    }
+    int active() const { return activeN.load (std::memory_order_relaxed); }
+    // Quanta estona giren els fils esperant feina abans de dormir (microsegons)
+    void setSpin (int micros) { spinUs.store (micros < 0 ? 0 : micros, std::memory_order_relaxed); }
+    // Torna a cridar onSetup a cada fil (quan acabi el que fa)
+    void refreshThreads() { setupGen.fetch_add (1); { std::lock_guard<std::mutex> l (m); } cv.notify_all(); }
+
     void parallelFor (int n, void (*f) (void*, int), void* c) override
     {
-        if (n <= 1 || threads.empty() || n > 0xffff) { TaskRunner::parallelFor (n, f, c); return; }
+        if (n <= 1 || activeN.load (std::memory_order_relaxed) == 0 || n > 0xffff) { TaskRunner::parallelFor (n, f, c); return; }
         fn.store (f, std::memory_order_relaxed);
         ctx.store (c, std::memory_order_relaxed);
         done.store (0, std::memory_order_relaxed);
@@ -93,39 +112,53 @@ private:
         const uint64_t v = ticket.load (std::memory_order_acquire);
         return (v & 0xffff) < ((v >> 16) & 0xffff);
     }
-    void loop()
+    void loop (int k)
     {
         using clock = std::chrono::steady_clock;
+        uint32_t seenSetup = setupGen.load();
+        if (setup) setup (k);
         while (! quit.load (std::memory_order_relaxed))
         {
+            if (const uint32_t g = setupGen.load(); g != seenSetup) { seenSetup = g; if (setup) setup (k); }
+            // un fil que no és actiu dorm (no compta a "sleeping": el fil d'àudio no l'ha de despertar)
+            if (k >= activeN.load (std::memory_order_relaxed))
+            {
+                std::unique_lock<std::mutex> l (m);
+                cv.wait_for (l, std::chrono::milliseconds (100), [this, k, seenSetup]
+                             { return quit.load() || k < activeN.load() || setupGen.load() != seenSetup; });
+                continue;
+            }
             if (work()) continue;
-            const auto until = clock::now() + std::chrono::microseconds (spinUs);
+            const auto until = clock::now() + std::chrono::microseconds (spinUs.load (std::memory_order_relaxed));
             bool got = false;
             while (clock::now() < until && ! quit.load (std::memory_order_relaxed))
             {
                 if (pending()) { got = true; break; }
-                for (int k = 0; k < 32; ++k) cpuPause();
+                for (int i = 0; i < 32; ++i) cpuPause();
             }
             if (got) continue;
             sleeping.fetch_add (1);
             {
                 std::unique_lock<std::mutex> l (m);
-                cv.wait_for (l, std::chrono::milliseconds (2), [this] { return quit.load() || pending(); });
+                cv.wait_for (l, std::chrono::milliseconds (2), [this, k, seenSetup]
+                             { return quit.load() || pending() || k >= activeN.load() || setupGen.load() != seenSetup; });
             }
             sleeping.fetch_sub (1);
         }
     }
 
     std::vector<std::thread> threads;
+    std::function<void (int)> setup;
     std::atomic<uint64_t> ticket { 0 };
     std::atomic<void (*) (void*, int)> fn { nullptr };
     std::atomic<void*> ctx { nullptr };
     std::atomic<int> done { 0 }, sleeping { 0 };
+    std::atomic<int> spinUs, activeN;
+    std::atomic<uint32_t> setupGen { 0 };
     std::atomic<bool> quit { false };
     uint32_t gen = 0;                                      // (només el fil que crida)
     std::mutex m;
     std::condition_variable cv;
-    int spinUs;
 };
 
 } // namespace mixer

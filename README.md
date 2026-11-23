@@ -15,9 +15,16 @@ els circuits del LA-2A i el 1176).
   a..." només mostra on es pot enviar.
 - **Entrades i sortides:** cada canal tria les seves entrades físiques; la pàgina **E/S** diu què surt per cada sortida
   física: el post-fader (L o R) d'un canal, el pre-fader (sortida directa) o l'entrada.
-- **Plugins VST3 / AU als inserts** (després del COMP, abans del fader): Configuració → Plugins... per buscar-los
-  (Options → Scan for new or updated...); a la pàgina CANAL, "+ PLUGIN". Clic al nom: la finestra del plugin. ON, ▲
-  (l'ordre) i × (treure'l). L'estat de cada plugin es desa a l'escena.
+- **Inserts** (després del COMP, abans del fader), a la pàgina CANAL: ON, ▲ (l'ordre) i × (treure'l).
+  - **+ EFECTE:** els efectes de Console Lab, els 63 del rack de la WING (reverbs, delays, modulació, pitch,
+    excitadors, subharmònics, amplificadors, EQ, dinàmica, channel strips), per famílies. Clic al nom: la finestra amb
+    els paràmetres i el MIX (sec / processat). Sonen amb el mateix motor que l'emulació de la WING.
+  - **+ PLUGIN:** plugins VST3 / AU. Clic al nom: la finestra del plugin. L'estat de cada plugin es desa a l'escena.
+  - **Configuració → Cerca plugins...:** cerca en un fil a part (la finestra no es glaça) i diu per on va: el nom de
+    cada plugin o fitxer, quanta estona hi porta i què hi ha trobat. Un paquet VST3 com les WaveShell de Waves en porta
+    centenars i els obre tots en una sola passada: la llista surt quan acaba (en AU, cada plugin de Waves surt per
+    separat). Els que es van penjar l'última vegada queden apartats; es poden tornar a provar. **Configuració → Llista
+    de plugins...:** la llista de JUCE (treure'n, ordenar...).
 - **Solo i monitor:** botó **SOLO** a cada tira (pàgines CANALS i CANAL). El monitor (cascos, falca de l'operador)
   escolta la suma dels solos o, si no n'hi ha cap, la seva font (el main). Els canals fan el solo en **PFL**
   (pre-fader) i els busos, mains i matrius en **AFL** (post-fader); es pot canviar a E/S → MONITOR, on també hi ha
@@ -28,12 +35,16 @@ els circuits del LA-2A i el 1176).
 - **Latència compensada:** si un canal té latència (un plugin, el 1176 (circuit)), els envios i les sortides es
   retarden perquè tot arribi alineat.
 - **Tots els nuclis:** els canals que no depenen l'un de l'altre es calculen alhora en diversos fils. 128 canals amb
-  GATE i COMP a 96 kHz: ~12 % amb 8 fils (en un sol fil serien ~50 %).
+  GATE i COMP a 96 kHz: ~12 % amb 8 fils (en un sol fil serien ~50 %). Els fils van en temps real, amb el període de
+  la targeta, i units al *workgroup* d'àudio del Mac (el sistema els tracta com el fil de la targeta). Quants hi
+  treballen depèn de l'escena (**Configuració → Fils de càlcul**: Automàtic, cap o un nombre fix): amb poques tires i
+  buffers petits, menys fils van més regulars (amb 96 kHz / 64 mostres, el BUFFER passa de saltar entre el 30 i el
+  150 % a quedar-se al voltant del 30 %).
 - L'aspecte és el de la WING: pàgines **CANALS** (mini-EQ, GATE / COMP / INS amb la reducció, pan, mute, fader i
   mesuradors; clic al nom: el canal), **CANAL** (ENTRADA, GATE i DINÀMICA amb la corba, EQ amb el gràfic, ENVIAMENTS,
   INSERTS i el fader) i **E/S**. A CANALS, els bancs **TOTS**, **CANALS**, **BUSOS** i **MAINS · MATRIUS**.
-- **L'ordre dels canals:** arrossega el nom d'un canal a CANALS (una línia taronja diu on anirà), o ◀ ▶ a la pàgina
-  CANAL.
+- **L'ordre dels canals:** sempre per grups, **canals, busos, mains, matrius** (també a TOTS). Dins de cada grup,
+  arrossega el nom d'un canal a CANALS (una línia taronja diu on anirà), o ◀ ▶ a la pàgina CANAL.
 - **Escenes** `.clmix` (JSON): Arxiu → Escena nova, Obre, Desa, Desa com a. L'escena actual es desa sola i es torna
   a obrir en engegar. Configuració → Targeta de so.
 - **CPU** a la barra de dalt: ÀUDIO (de mitjana), BUFFER (el bloc més lent: al 100 % hi ha un tall), INTERF. (la
@@ -77,8 +88,9 @@ i després compilar i passar les proves. `ui/Graphs.*`, `ui/WingLook.h`, `ui/M32
 src/MixerMain.cpp    l'app: sessió (escena, motor, fils, targeta), pàgines CANALS / CANAL / E/S, menús, --shot,
                      --plugin-selftest
 src/PluginRack.h     els plugins VST3 / AU dels inserts (obrir, estat, latència, finestres)
+src/PluginScan.h     la cerca de plugins (fil a part, dient per on va)
 core/mixer/          el nucli del mesclador (vegeu core/mixer/README.md): MixerModel (escena), MixerEngine (motor),
-                     TaskPool (fils), MixerState
+                     TaskPool (fils), FxInsert (els efectes nostres als inserts), MixerState
 core/...             el nucli copiat de M32Emu (tools/nucli.txt)
 ui/                  aspecte de la WING (WingLook.h), gràfics d'EQ i de dinàmica (Graphs.*), CPU (CpuMeter.h)
 tests/mixer_tests.cpp
@@ -87,5 +99,5 @@ tools/               actualitza_nucli.sh i nucli.txt
 
 ## Pendent
 
-Efectes nostres com a inserts, DCA, enllaç de faders, escenes amb noms (*snapshots*), RTA a l'EQ,
-workgroup d'àudio del Mac per als fils.
+DCA, enllaç de faders, escenes amb noms (*snapshots*), RTA a l'EQ, els efectes de la M32 als inserts (ara hi ha els
+de la WING), els paràmetres "especials" dels efectes (número o opció) a la finestra de l'efecte.

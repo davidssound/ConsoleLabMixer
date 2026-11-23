@@ -8,6 +8,7 @@
 //                   "eq": { "on": true, "bands": [ { "type": "PEQ", "f": 1000, "g": 0, "q": 1 }, ... ] },
 //                   "dyn": { "mdl": "COMP", "on": false, ... },
 //                   "ins": [ { "on": true, "type": "plugin", ... } ],    (l'app els omple; vegeu InsertResolver)
+//                          o { "on": true, "uid": ..., "type": "fx", "name": "Hall Reverb", "mdl": "HALL", "fxmix": 100, ...claus }
 //                   "mute": false, "fdr": 0, "pan": 0,
 //                   "sends": [ { "to": 9, "on": true, "lvl": 0, "tap": "in" | "pre" | "post", "pan": 0 } ] } ],
 //     "outs": [ { "phys": 0, "strip": 9, "tap": "post", "side": "L" } ],  sortides físiques (0 = la 1; strip -2: el monitor)
@@ -17,7 +18,7 @@
 // Els SOLO no són de l'escena (no es desen ni compten com a canvi): el model els guarda a part (soloed()).
 //
 // Totes les tires són iguals; la mena (canal, bus, matriu, main) només canvia els valors de quan es creen i com es
-// mostren. Els envios fan un graf lliure: qualsevol tira a qualsevol altra, mentre no faci un bucle (canSend).
+// mostren. L'ordre sempre va per grups: canals, busos, mains, matrius (dins de cada grup, el que triï l'usuari). Els envios fan un graf lliure: qualsevol tira a qualsevol altra, mentre no faci un bucle (canSend).
 #pragma once
 #include <algorithm>
 #include <cstdlib>
@@ -28,6 +29,7 @@
 #include "../WingSnap.h"
 #include "../wingdyn/All.h"
 #include "../WingModel.h"                           // Model::optionAt, numberText
+#include "../WingFx.h"                              // findFxModel (els efectes com a inserts)
 
 namespace mixer {
 
@@ -71,6 +73,7 @@ public:
         arr (root, "outs");
         addStrip (Kind::Main, true);
         for (int k = 0; k < channels; ++k) addStrip (Kind::Channel, false);
+        groupOrder();
         ensureMon();
         solos.clear(); ++soloVer;
         changed();
@@ -88,6 +91,7 @@ public:
         int top = 0;
         for (const auto& s : strips()->items) top = std::max (top, (int) num (&s, "id", 0));
         if (root.child ("nextId") == nullptr || root.child ("nextId")->number() <= top) root.make ("nextId")->setNumber (top + 1);
+        groupOrder();
         ensureMon();
         solos.clear(); ++soloVer;
         changed();
@@ -98,7 +102,19 @@ public:
     uint64_t stateVersion() const { return ver + soloVer; }  // també amb els solos (cal un pla nou)
 
     // ---- Tires --------------------------------------------------------------------------------------------
-    // Crea una tira (a la posició "at", o al final) i en torna l'id
+    // L'ordre dels grups: canals, busos, mains, matrius
+    static int groupOf (Kind k) { return k == Kind::Channel ? 0 : k == Kind::Bus ? 1 : k == Kind::Main ? 2 : 3; }
+    // On comença i on acaba (l'últim + 1) el grup d'aquesta mena
+    std::pair<int, int> groupRange (Kind k) const
+    {
+        const auto& list = strips()->items;
+        int a = 0;
+        while (a < (int) list.size() && groupOf (kindOf (text (&list[(size_t) a], "kind"))) < groupOf (k)) ++a;
+        int b = a;
+        while (b < (int) list.size() && groupOf (kindOf (text (&list[(size_t) b], "kind"))) == groupOf (k)) ++b;
+        return { a, b };
+    }
+    // Crea una tira (a la posició "at" dins del seu grup, o al final del grup) i en torna l'id
     int addStrip (Kind k, bool stereo, int at = -1)
     {
         const int id = (int) root.child ("nextId")->number (1);
@@ -146,7 +162,8 @@ public:
         s.make ("pan")->setNumber (0);
         arr (s, "sends");
         auto& list = strips()->items;
-        if (at < 0 || at > (int) list.size()) list.push_back (s); else list.insert (list.begin() + at, s);
+        const auto [ga, gb] = groupRange (k);
+        list.insert (list.begin() + (at < 0 ? gb : std::clamp (at, ga, gb)), s);
         JValue* sj = strip (id);
         slotModel (*sj->child ("gate"), "GATE");
         slotModel (*sj->child ("dyn"), "COMP");
@@ -176,7 +193,9 @@ public:
         auto& list = strips()->items;
         const int from = indexOf (id);
         if (from < 0) return false;
-        pos = std::clamp (pos, 0, (int) list.size() - 1);
+        const auto [ga, gb] = groupRange (kind (id));
+        pos = std::clamp (pos, ga, gb - 1);                                   // (dins del seu grup)
+        if (pos == from) return false;
         JValue s = list[(size_t) from];
         list.erase (list.begin() + from);
         list.insert (list.begin() + pos, s);
@@ -283,6 +302,17 @@ public:
         v->items.insert (v->items.begin() + to, e);
         changed();
         return true;
+    }
+    // Un efecte nostre (wingfx/: "HALL", "ST-DL"...) al final, amb els valors per defecte; torna la posició (-1: no hi és)
+    int addFxInsert (int id, const std::string& uid, const std::string& code)
+    {
+        const wing::FxModel* fm = wing::findFxModel (code);
+        if (fm == nullptr || strip (id) == nullptr) return -1;
+        const int k = addInsert (id, { { "uid", uid }, { "type", "fx" }, { "name", fm->name }, { "mdl", fm->code } });
+        JValue* e = node (strip (id), "ins/" + std::to_string (k));
+        e->make ("fxmix")->setNumber (100);
+        fillParams (*e, fm->params);
+        return k;
     }
     // Un text sense comptar-ho com a canvi (l'estat dels plugins, que l'app hi copia abans de desar)
     void setQuiet (int id, const std::string& path, const std::string& t) { if (JValue* j = make (strip (id), path)) j->setString (t); }
@@ -392,14 +422,11 @@ public:
                 for (const auto& e : s->items)
                     c.sends.push_back ({ (int) num (&e, "to", -1), e.child ("on") == nullptr || flag (&e, "on"), (float) num (&e, "lvl", 0),
                                          tapOf (text (&e, "tap")), (float) num (&e, "pan", 0) });
-            // el que canvia el processat: tot menys els envios, el nom, el color, el fader, el pan i el mute
-            // (i l'estat dels plugins: el plugin ja el té)
+            // el que canvia el processat: tot menys els envios, el nom, el color, el fader, el pan, el mute i els inserts
+            // (els plugins i els efectes es configuren sols; el motor llegeix la llista de c.ins a cada pla)
             JValue sig = x;
-            for (const char* k : { "sends", "name", "color", "fdr", "pan", "mute" })
+            for (const char* k : { "sends", "name", "color", "fdr", "pan", "mute", "ins" })
                 sig.members.erase (std::remove_if (sig.members.begin(), sig.members.end(), [k] (const auto& m) { return m.first == k; }), sig.members.end());
-            if (JValue* in = sig.child ("ins"))
-                for (auto& e : in->items)
-                    e.members.erase (std::remove_if (e.members.begin(), e.members.end(), [] (const auto& m) { return m.first == "state"; }), e.members.end());
             c.sig = wing::serialize (sig);
             st.strips.push_back (std::move (c));
         }
@@ -487,6 +514,13 @@ private:
         if (parent == nullptr || parent->type == JValue::Array) return nullptr;
         return parent->make (sl == std::string::npos ? path : path.substr (sl + 1));
     }
+    // Les tires per grups (canals, busos, mains, matrius), sense canviar l'ordre dins de cada grup
+    void groupOrder()
+    {
+        auto& list = strips()->items;
+        std::stable_sort (list.begin(), list.end(), [] (const JValue& a, const JValue& b)
+                          { return groupOf (kindOf (text (&a, "kind"))) < groupOf (kindOf (text (&b, "kind"))); });
+    }
     void clearOutNoChange (int phys) { eraseIf (*root.child ("outs"), [&] (const JValue& o) { return (int) num (&o, "phys", -1) == phys; }); }
     // Hi ha un camí d'envios de a fins a b?
     bool reaches (int a, int b) const
@@ -508,16 +542,20 @@ private:
         v.type = JValue::Object;
         v.make ("mdl")->setString (code);
         if (v.child ("on") == nullptr) v.make ("on")->setBool (false);
-        if (const wing::DynModel* m = findDyn (code))
-            for (const auto& p : m->params)
-            {
-                if (v.child (p.key) != nullptr) continue;
-                JValue* j = v.make (p.key);
-                if (p.isBool) j->setBool (p.def > 0.5);
-                else if (p.opts != nullptr) j->setString (wing::Model::optionAt (p.opts, (int) p.def));
-                else if (p.specials != nullptr) j->setString (p.defSpecial >= 0 ? wing::Model::optionAt (p.specials, p.defSpecial) : wing::Model::numberText (p.def));
-                else j->setNumber (p.def);
-            }
+        if (const wing::DynModel* m = findDyn (code)) fillParams (v, m->params);
+    }
+    // Els valors per defecte dels paràmetres que hi falten (els d'un model de dinàmica o d'efecte)
+    static void fillParams (JValue& v, const std::vector<wing::FxP>& params)
+    {
+        for (const auto& p : params)
+        {
+            if (v.child (p.key) != nullptr) continue;
+            JValue* j = v.make (p.key);
+            if (p.isBool) j->setBool (p.def > 0.5);
+            else if (p.opts != nullptr) j->setString (wing::Model::optionAt (p.opts, (int) p.def));
+            else if (p.specials != nullptr) j->setString (p.defSpecial >= 0 ? wing::Model::optionAt (p.specials, p.defSpecial) : wing::Model::numberText (p.def));
+            else j->setNumber (p.def);
+        }
     }
     static void slotCfg (const JValue* v, DynSlotCfg& c)
     {

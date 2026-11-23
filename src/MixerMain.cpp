@@ -10,12 +10,17 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "mixer/MixerModel.h"
 #include "mixer/MixerEngine.h"
+#include "mixer/FxInsert.h"
 #include "CpuMeter.h"
 #include "WingLook.h"
 #include "PluginRack.h"
+#include "PluginScan.h"
 #if JUCE_MAC
  #include <pthread.h>
  #include <sys/qos.h>
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
+ #include <mach/thread_policy.h>
 #endif
 
 using namespace wingui;
@@ -60,6 +65,24 @@ juce::String monitorOuts (const mixer::Model& m)
 
 juce::String hzText (double f) { return f >= 1000.0 ? juce::String (f / 1000.0, 2) + " kHz" : juce::String (f, 1) + " Hz"; }
 
+// Un fil de les tires en temps real, com el de la targeta: cada "periodMs" pot fer servir fins al 80 % del període
+// (també mentre gira esperant feina). Sense període (la targeta encara no ha arrencat): prioritat alta normal.
+void makeRealtime (double periodMs)
+{
+   #if JUCE_MAC
+    if (periodMs <= 0.0) { pthread_set_qos_class_self_np (QOS_CLASS_USER_INTERACTIVE, 0); return; }
+    mach_timebase_info_data_t tb {};
+    mach_timebase_info (&tb);
+    auto abs = [&] (double ms) { return (uint32_t) (ms * 1.0e6 * tb.denom / tb.numer); };
+    const double constraint = std::min (periodMs, 50.0), computation = std::min (0.8 * periodMs, 40.0);
+    thread_time_constraint_policy_data_t p {};
+    p.period = abs (periodMs); p.computation = abs (computation); p.constraint = abs (std::max (constraint, computation)); p.preemptible = 1;
+    thread_policy_set (pthread_mach_thread_np (pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t) &p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+   #else
+    juce::ignoreUnused (periodMs);
+   #endif
+}
+
 // ============================================================================================================
 // Sessió: l'escena (model), el motor, els fils, la targeta i els plugins
 // ============================================================================================================
@@ -75,13 +98,21 @@ public:
         settings = std::make_unique<juce::PropertiesFile> (opt);
         rack = std::make_unique<PluginRack> (*settings);
 
-        // Fils per a les tires: els nuclis menys dos (un per a l'àudio, un per a la resta), fins a 8
+        // Fils per a les tires: els nuclis menys dos (un per a l'àudio, un per a la resta), fins a 8. Quants hi
+        // treballen depèn de l'escena (updateThreads). Cada fil: temps real amb el període de la targeta, i al
+        // workgroup d'àudio del Mac (perquè el sistema el tracti com el fil de la targeta: nuclis ràpids, a temps).
         const int hw = (int) std::thread::hardware_concurrency();
-        pool = std::make_unique<mixer::TaskPool> (juce::jlimit (1, 8, hw - 2), [] (int)
+        pool = std::make_unique<mixer::TaskPool> (juce::jlimit (1, 8, hw - 2), [this] (int)
         {
-           #if JUCE_MAC
-            pthread_set_qos_class_self_np (QOS_CLASS_USER_INTERACTIVE, 0);
-           #endif
+            juce::AudioWorkgroup wg;
+            double period = 0.0;
+            {
+                const std::lock_guard<std::mutex> l (threadMutex);
+                wg = workgroup; period = periodMs;
+            }
+            makeRealtime (period);
+            static thread_local juce::WorkgroupToken token;          // (es destrueix al mateix fil, quan acaba)
+            if (wg) wg.join (token); else token.reset();
             juce::FloatVectorOperations::disableDenormalisedNumberSupport();
         });
         engine.setRunner (pool.get());
@@ -115,6 +146,8 @@ public:
     AudioBlockLoad blockLoad;
     std::unique_ptr<juce::PropertiesFile> settings;
     std::unique_ptr<PluginRack> rack;
+    mixer::FxRack fxRack;                            // els efectes nostres dels inserts
+    std::function<void (int, const std::string&)> openFx;   // la finestra d'un efecte (tira, uid): la posa la vista
     juce::File currentFile;
     bool unsaved = false;
     std::function<void()> onChanged;                 // la interfície es refà (estructura o valors)
@@ -187,6 +220,16 @@ public:
         physIns = nIn; physOuts = nOut;
         newRate = dev->getCurrentSampleRate() > 0 ? dev->getCurrentSampleRate() : 48000.0;
         needPrepare = true;                           // (el pla nou es fa al fil de missatges)
+        // els fils de les tires: el període d'aquesta targeta, el seu workgroup, i quanta estona giren (un 35 % del
+        // període, fins a 300 us: si giren més, se'ls acaba el temps de temps real i el sistema els fa esperar)
+        const double period = 1000.0 * juce::jmax (16, dev->getCurrentBufferSizeSamples()) / newRate.load();
+        {
+            const std::lock_guard<std::mutex> l (threadMutex);
+            workgroup = dev->getWorkgroup();
+            periodMs = period;
+        }
+        pool->setSpin (juce::jlimit (50, 300, (int) (350.0 * period)));
+        pool->refreshThreads();
     }
     void audioDeviceStopped() override {}
     void audioDeviceIOCallbackWithContext (const float* const* input, int numInputChannels, float* const* output, int numOutputChannels,
@@ -207,10 +250,33 @@ public:
     // El pla nou ara mateix (també per a les captures)
     void publishNow()
     {
-        rack->beginResolve();
-        engine.publish (model.state ([this] (int id, int k, const wing::JValue& v) { return rack->resolve (id, k, v); }));
-        rack->endResolve();
+        rack->beginResolve(); fxRack.beginResolve();
+        engine.publish (model.state ([this] (int id, int k, const wing::JValue& v) -> std::shared_ptr<mixer::InsertProcessor>
+        {
+            if (mixer::Model::text (&v, "type") == "fx") return fxRack.resolve (v);          // efecte nostre
+            return rack->resolve (id, k, v);                                                 // plugin
+        }));
+        rack->endResolve(); fxRack.endResolve();
         published = model.stateVersion();
+        updateThreads();
+    }
+
+    // Fils de les tires: -1 = automàtic (segons l'escena), 0 = cap (tot al fil de la targeta), n = n fils
+    int threadSetting() const { return settings->getIntValue ("audioThreads", -1); }
+    void setThreadSetting (int n) { settings->setValue ("audioThreads", n); updateThreads(); }
+    int maxThreads() const { return pool->workers(); }
+    int activeThreads() const { return pool->active(); }
+    void updateThreads()
+    {
+        const int set = threadSetting();
+        // automàtic: un fil (amb el de la targeta) per cada 8 unitats de feina del nivell més ample (una tira = 1,
+        // un plugin = 4 més). Amb poques tires, menys fils van més regulars (cada nivell espera el més lent).
+        int k = set >= 0 ? set : (engine.parallelWork() + 7) / 8 - 1;
+        {
+            const std::lock_guard<std::mutex> l (threadMutex);
+            if (workgroup) if (const auto mx = (int) workgroup.getMaxParallelThreadCount(); mx > 1) k = std::min (k, mx - 1);
+        }
+        pool->setActive (juce::jlimit (0, pool->workers(), k));
     }
 
 private:
@@ -223,6 +289,7 @@ private:
             rate = newRate.load();
             engine.prepare (rate);
             rack->setRate (rate);
+            fxRack.setRate (rate);
             published = 0;
             changed();
         }
@@ -239,6 +306,9 @@ private:
     }
 
     bool shot = false;
+    std::mutex threadMutex;                          // (workgroup i periodMs: el fil de la targeta els escriu, els fils els llegeixen)
+    juce::AudioWorkgroup workgroup;
+    double periodMs = 0.0;
     std::unique_ptr<mixer::TaskPool> pool;
     uint64_t published = 0, savedVer = 0, seenVer = 0;
     int tick = 0;
@@ -495,12 +565,21 @@ private:
     }
 
     // Arrossegar un canal: la línia on anirà (x dins del contingut) i deixar-lo anar
-    void dragTo (float x) { content.marker = juce::jlimit (0, (int) strips.size(), juce::roundToInt (x / (float) kW)); content.repaint(); }
+    // (només dins del seu grup: canals, busos, mains o matrius)
+    int dropSlot (int id, float x) const
+    {
+        const auto v = visible();
+        const Kind kd = ses.model.kind (id);
+        int a = (int) v.size(), b = 0;
+        for (int i = 0; i < (int) v.size(); ++i) if (ses.model.kind (v[(size_t) i]) == kd) { a = std::min (a, i); b = i + 1; }
+        return juce::jlimit (std::min (a, b), b, juce::roundToInt (x / (float) kW));
+    }
+    void dragTo (int id, float x) { content.marker = dropSlot (id, x); content.repaint(); }
     void dropAt (int id, float x)
     {
         content.marker = -1; content.repaint();
         const auto v = visible();
-        const int k = juce::jlimit (0, (int) v.size(), juce::roundToInt (x / (float) kW));
+        const int k = dropSlot (id, x);
         const int from = ses.model.indexOf (id);
         if (from < 0 || v.empty()) return;
         int pos = k < (int) v.size() ? ses.model.indexOf (v[(size_t) k]) : ses.model.indexOf (v.back()) + 1;
@@ -676,7 +755,7 @@ private:
             if (! dragging && e.getDistanceFromDragStart() < 8) return;
             dragging = true;
             setMouseCursor (juce::MouseCursor::DraggingHandCursor);
-            page.dragTo (e.getEventRelativeTo (&page.content).position.x);
+            page.dragTo (id, e.getEventRelativeTo (&page.content).position.x);
         }
         void mouseUp (const juce::MouseEvent& e) override
         {
@@ -810,7 +889,7 @@ public:
         drawBox (g, boxEq, "EQ", m32ui::eq);
         drawBox (g, boxDyn, U ("DINÀMICA"), m32ui::dyn);
         drawBox (g, boxSend, "ENVIAMENTS", busCol);
-        drawBox (g, boxIns, "INSERTS (plugins)", juce::Colour (0xff9b7be0));
+        drawBox (g, boxIns, "INSERTS (plugins i efectes)", juce::Colour (0xff9b7be0));
         drawBox (g, boxFader, kindName (ses.model.kind (cur())), col);
         if (insNote.isNotEmpty()) { g.setColour (dimText); g.setFont (font (11.0f)); g.drawFittedText (insNote, insNoteArea, juce::Justification::topLeft, 3); }
         drawMeterPair (g, meterArea.toFloat(), hold, holdR, true, ses.model.getFlag (cur(), "mute"));
@@ -1007,8 +1086,8 @@ private:
     void rebuild()
     {
         bound.clear(); comps.clear();
-        for (auto* g : { &gIn, &gGateHead, &gGate, &gEqHead, &gEq, &gDynHead, &gDyn, &gSend, &gIns, &gFader }) g->clear();
-        addSendBox = addPluginBtn = nullptr;
+        for (auto* g : { &gIn, &gGateHead, &gGate, &gEqHead, &gEq, &gDynHead, &gDyn, &gSend, &gIns, &gInsAdd, &gFader }) g->clear();
+        addSendBox = addPluginBtn = addFxBtn = nullptr;
         for (auto* c : std::initializer_list<juce::Component*> { &gateGraph, &dynGraph, &eqGraph, &fader, &stereoBtn }) removeChildComponent (c);
         insNote.clear();
         const int id = cur();
@@ -1075,18 +1154,30 @@ private:
                 const std::string p = "ins/" + std::to_string (k);
                 const std::string uid = ses.model.getText (id, p + "/uid");
                 own (std::make_unique<MToggle> (ses, idFn(), p + "/on", "ON", juce::Colour (0xff9b7be0)), gIns);
-                const juce::String err = ses.rack->error (uid);
-                auto name = std::make_unique<juce::TextButton> (S (ses.model.getText (id, p + "/name")) + (err.isNotEmpty() ? U (" (no s'obre)") : juce::String()));
-                name->setTooltip (err.isNotEmpty() ? err : U ("Obre la finestra del plugin") + U ("  ·  ") + S (ses.model.getText (id, p + "/maker")) + " " + S (ses.model.getText (id, p + "/format")));
-                name->onClick = [this, uid] { ses.rack->openEditor (uid); };
-                own (std::move (name), gIns);
+                if (ses.model.getText (id, p + "/type") == "fx")
+                {
+                    // un efecte nostre: el nom obre la finestra amb els paràmetres
+                    auto name = std::make_unique<juce::TextButton> (S (ses.model.getText (id, p + "/mdl")) + U ("  ·  ") + S (ses.model.getText (id, p + "/name")));
+                    name->setColour (juce::TextButton::buttonColourId, wingAccent.withAlpha (0.22f));
+                    name->setTooltip (U ("Efecte de Console Lab (WING): obre'n els paràmetres"));
+                    name->onClick = [this, id, uid] { if (ses.openFx) ses.openFx (id, uid); };
+                    own (std::move (name), gIns);
+                }
+                else
+                {
+                    const juce::String err = ses.rack->error (uid);
+                    auto name = std::make_unique<juce::TextButton> (S (ses.model.getText (id, p + "/name")) + (err.isNotEmpty() ? U (" (no s'obre)") : juce::String()));
+                    name->setTooltip (err.isNotEmpty() ? err : U ("Obre la finestra del plugin") + U ("  ·  ") + S (ses.model.getText (id, p + "/maker")) + " " + S (ses.model.getText (id, p + "/format")));
+                    name->onClick = [this, uid] { ses.rack->openEditor (uid); };
+                    own (std::move (name), gIns);
+                }
                 auto up = std::make_unique<juce::TextButton> (U ("▲"));
                 up->setTooltip (U ("Abans (l'ordre dels inserts)"));
                 up->setEnabled (k > 0);
                 up->onClick = [this, id, k] { juce::MessageManager::callAsync ([this, id, k] { ses.model.moveInsert (id, k, k - 1); ses.changed(); }); };
                 own (std::move (up), gIns);
                 auto rm = std::make_unique<juce::TextButton> (U ("×"));
-                rm->setTooltip (U ("Treu el plugin"));
+                rm->setTooltip (U ("Treu-lo"));
                 rm->onClick = [this, id, k] { juce::MessageManager::callAsync ([this, id, k] { ses.model.removeInsert (id, k); ses.changed(); }); };
                 own (std::move (rm), gIns);
             }
@@ -1094,8 +1185,13 @@ private:
                 auto add = std::make_unique<juce::TextButton> ("+ PLUGIN");
                 add->onClick = [this, id] { pluginMenu (id); };
                 addPluginBtn = own (std::move (add), gIns);
-                if (ses.rack->known.getNumTypes() == 0) insNote = U ("Encara no hi ha plugins a la llista: Configuració → Plugins... per buscar-los.");
-                else if (ses.model.insertCount (id) == 0) insNote = U ("Van després del COMP, abans del fader. La latència es compensa.");
+                auto fx = std::make_unique<juce::TextButton> ("+ EFECTE");
+                fx->setTooltip (U ("Un efecte de Console Lab: els del rack de la WING (reverbs, delays, modulació, EQ, dinàmica...)"));
+                fx->onClick = [this, id] { fxMenu (id); };
+                addFxBtn = own (std::move (fx), gInsAdd);
+                if (ses.model.insertCount (id) == 0)
+                    insNote = U ("Van després del COMP, abans del fader. La latència es compensa.")
+                              + (ses.rack->known.getNumTypes() == 0 ? U ("\nEncara no hi ha plugins a la llista: Configuració → Cerca plugins...") : juce::String());
             }
             // CANAL: PAN, MUTE i fader
             own (std::make_unique<MKnob> (ses, idFn(), "pan", "PAN", wingAccent, -100, 100, 0, "", false), gFader);
@@ -1107,11 +1203,39 @@ private:
         layoutContent();
     }
 
+    // Els efectes nostres, per famílies (com la pàgina d'efectes de la WING)
+    void fxMenu (int id)
+    {
+        juce::PopupMenu m;
+        const auto& lib = wing::fxLibrary();
+        std::vector<std::string> fams;
+        for (const auto& fm : lib) if (std::find (fams.begin(), fams.end(), fm.family) == fams.end()) fams.push_back (fm.family);
+        for (const auto& f : fams)
+        {
+            juce::PopupMenu sub;
+            for (size_t k = 0; k < lib.size(); ++k)
+            {
+                if (lib[k].family != f) continue;
+                const bool passes = lib[k].engine < 0 && lib[k].native == nullptr && lib[k].custom == nullptr;
+                sub.addItem ((int) k + 1, S (lib[k].code) + U ("  ·  ") + S (lib[k].name) + (passes ? U ("  (encara no s'emula: passa el so)") : juce::String()));
+            }
+            m.addSubMenu (S (f), sub);
+        }
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (addFxBtn), [this, id] (int r)
+        {
+            if (r <= 0 || r > (int) wing::fxLibrary().size()) return;
+            const std::string uid = juce::Uuid().toString().toStdString();
+            if (ses.model.addFxInsert (id, uid, wing::fxLibrary()[(size_t) r - 1].code) < 0) return;
+            ses.changed();
+            if (ses.openFx) ses.openFx (id, uid);
+        });
+    }
+
     void pluginMenu (int id)
     {
         juce::PopupMenu m;
         auto types = ses.rack->known.getTypes();
-        if (types.isEmpty()) m.addItem (1, U ("No hi ha plugins: Configuració → Plugins..."), false);
+        if (types.isEmpty()) m.addItem (1, U ("No hi ha plugins: Configuració → Cerca plugins..."), false);
         else juce::KnownPluginList::addToMenu (m, types, juce::KnownPluginList::sortByManufacturer);
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (addPluginBtn), [this, id, types] (int r)
         {
@@ -1235,7 +1359,12 @@ private:
                 row.removeFromRight (4);
                 gIns[(size_t) k * 4 + 1]->setBounds (row);
             }
-            if (addPluginBtn != nullptr) addPluginBtn->setBounds (a.removeFromTop (26).removeFromLeft (120));
+            {
+                auto row = a.removeFromTop (26);
+                if (addPluginBtn != nullptr) addPluginBtn->setBounds (row.removeFromLeft (110));
+                row.removeFromLeft (6);
+                if (addFxBtn != nullptr) addFxBtn->setBounds (row.removeFromLeft (110));
+            }
             a.removeFromTop (6);
             insNoteArea = a.removeFromTop (48);
         }
@@ -1272,9 +1401,10 @@ private:
     mixer::DynSlotCfg gateCfg, dynCfg;
     std::vector<std::unique_ptr<juce::Component>> comps;
     std::vector<Bound*> bound;
-    std::vector<juce::Component*> gIn, gGateHead, gGate, gEqHead, gEq, gDynHead, gDyn, gSend, gIns, gFader;
+    std::vector<juce::Component*> gIn, gGateHead, gGate, gEqHead, gEq, gDynHead, gDyn, gSend, gIns, gInsAdd, gFader;
     juce::Component* addSendBox = nullptr;
     juce::Component* addPluginBtn = nullptr;
+    juce::Component* addFxBtn = nullptr;
     juce::Rectangle<int> boxIn, boxGate, boxEq, boxDyn, boxSend, boxIns, boxFader, meterArea, dbArea, insNoteArea;
     juce::String insNote;
     std::string built, comboSig;
@@ -1394,7 +1524,7 @@ private:
                 const int i = raw->getSelectedId() - 1;
                 if (i < 0 || updating) return;
                 const auto c = codes[(size_t) i];
-                if (c.strip < 0) ses.model.clearOut (k); else ses.model.setOut (k, c.strip, c.tap, c.side);
+                if (c.strip == -1) ses.model.clearOut (k); else ses.model.setOut (k, c.strip, c.tap, c.side);   // (-1: "—"; el monitor és kMonitorId = -2)
                 ses.changed();
             };
             outContent.addAndMakeVisible (*b);
@@ -1472,6 +1602,142 @@ private:
     std::vector<Code> codes;
     std::string built;
     bool updating = false;
+};
+
+// ============================================================================================================
+// Un efecte nostre (insert): els paràmetres del model de la WING, lligats a l'escena (ins/<k>/<clau>)
+// ============================================================================================================
+class FxEditor : public juce::Component, private juce::Timer
+{
+public:
+    FxEditor (Session& s, int stripId, std::string insUid) : ses (s), strip (stripId), uid (std::move (insUid))
+    {
+        setLookAndFeel (&laf);
+        title.setFont (font (14.0f, true));
+        title.setColour (juce::Label::textColourId, wingAccent);
+        addAndMakeVisible (title);
+        build();
+        startTimerHz (5);
+    }
+    ~FxEditor() override { stopTimer(); setLookAndFeel (nullptr); }
+    bool gone() const { return k < 0; }
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (bg);
+        if (auto* fx = ses.fxRack.find (uid))
+            if (const float gr = fx->grDb.load(); gr > 0.05f) drawGrBar (g, grArea.toFloat(), gr, m32ui::dyn);
+        if (note.isNotEmpty()) { g.setColour (dimText); g.setFont (font (11.0f)); g.drawFittedText (note, noteArea, juce::Justification::centredLeft, 2); }
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (12);
+        auto top = r.removeFromTop (26);
+        if (! comps.empty()) comps[0]->setBounds (top.removeFromLeft (56).reduced (0, 1));       // ON
+        top.removeFromLeft (10);
+        grArea = top.removeFromRight (120).reduced (0, 8);
+        title.setBounds (top);
+        r.removeFromTop (8);
+        noteArea = r.removeFromBottom (note.isEmpty() ? 0 : 30);
+        const int w = r.getWidth() / kCols;
+        for (size_t i = 1; i < comps.size(); ++i)
+        {
+            const int c = (int) (i - 1) % kCols, row = (int) (i - 1) / kCols;
+            juce::Rectangle<int> cell (r.getX() + c * w, r.getY() + row * kH, w, kH);
+            if (dynamic_cast<juce::Button*> (comps[i].get()) != nullptr) cell = cell.withSizeKeepingCentre (w - 10, 24);
+            else if (dynamic_cast<MChoice*> (comps[i].get()) != nullptr) cell = cell.withSizeKeepingCentre (w - 6, 40);
+            comps[i]->setBounds (cell);
+        }
+    }
+    // Mida que li cal (per a la finestra)
+    juce::Point<int> wanted() const { return { 24 + kCols * 92, 24 + 34 + ((int) comps.size() - 1 + kCols - 1) / kCols * kH + (note.isEmpty() ? 0 : 30) }; }
+
+private:
+    static constexpr int kCols = 6, kH = 74;
+    int index() const
+    {
+        for (int i = 0; i < ses.model.insertCount (strip); ++i) if (ses.model.getText (strip, "ins/" + std::to_string (i) + "/uid") == uid) return i;
+        return -1;
+    }
+    void build()
+    {
+        for (auto& c : comps) removeChildComponent (c.get());
+        comps.clear(); bound.clear(); note.clear();
+        k = index();
+        if (k < 0) return;
+        const std::string base = "ins/" + std::to_string (k) + "/";
+        const std::string code = ses.model.getText (strip, base + "mdl");
+        const wing::FxModel* fm = wing::findFxModel (code);
+        title.setText ((fm ? S (fm->name) : S (code)) + U ("  ·  ") + S (ses.model.name (strip)), juce::dontSendNotification);
+        const IdFn id = [this] { return strip; };
+        auto add = [this] (std::unique_ptr<juce::Component> c)
+        {
+            if (auto* b = dynamic_cast<Bound*> (c.get())) bound.push_back (b);
+            addAndMakeVisible (*c);
+            comps.push_back (std::move (c));
+        };
+        add (std::make_unique<MToggle> (ses, id, base + "on", "ON", wingAccent));
+        add (std::make_unique<MKnob> (ses, id, base + "fxmix", "MIX", wingAccent, 0, 100, 100, "%", false));
+        int skipped = 0;
+        if (fm != nullptr)
+            for (const auto& p : fm->params)
+            {
+                const std::string path = base + p.key;
+                if (p.isBool) add (std::make_unique<MToggle> (ses, id, path, S (p.label), wingAccent));
+                else if (p.opts != nullptr) add (std::make_unique<MChoice> (ses, id, path, S (p.label), juce::StringArray::fromTokens (p.opts, "|", "")));
+                else if (p.specials != nullptr) ++skipped;              // (número o opció especial: encara no)
+                else add (std::make_unique<MKnob> (ses, id, path, S (p.label), wingAccent, p.lo, p.hi, p.def, S (p.unit ? p.unit : ""), p.log));
+            }
+        if (fm != nullptr && fm->engine < 0 && fm->native == nullptr && fm->custom == nullptr) note = U ("Aquest model encara no s'emula: el so passa sense tocar.");
+        else if (skipped > 0) note = juce::String (skipped) + U (" paràmetre(s) amb valors especials encara no es poden tocar d'aquí (es queden com a la WING).");
+        resized();
+    }
+    void timerCallback() override
+    {
+        const int now = index();
+        if (now != k) { build(); if (onResize) onResize(); }
+        if (k < 0) { if (onGone) onGone(); return; }
+        for (auto* b : bound) b->refresh();
+        repaint (grArea);
+    }
+
+public:
+    std::function<void()> onGone, onResize;
+
+private:
+    m32ui::LookAndFeel laf;
+    Session& ses;
+    int strip;
+    std::string uid;
+    int k = -1;
+    juce::Label title;
+    std::vector<std::unique_ptr<juce::Component>> comps;
+    std::vector<Bound*> bound;
+    juce::String note;
+    juce::Rectangle<int> grArea, noteArea;
+};
+
+class FxWindow : public juce::DocumentWindow
+{
+public:
+    FxWindow (Session& s, int strip, const std::string& uid, std::function<void()> closed)
+        : juce::DocumentWindow ("Efecte", m32ui::bg, juce::DocumentWindow::closeButton), onClosed (std::move (closed))
+    {
+        setUsingNativeTitleBar (true);
+        ed = new FxEditor (s, strip, uid);
+        ed->onGone = [this] { closeButtonPressed(); };
+        ed->onResize = [this] { const auto w = ed->wanted(); ed->setSize (w.x, w.y); };
+        const auto w = ed->wanted();
+        ed->setSize (w.x, w.y);
+        setContentOwned (ed, true);
+        setName (U ("Efecte  ·  ") + S (s.model.name (strip)));
+        centreWithSize (getWidth(), getHeight());
+        setVisible (true);
+    }
+    void closeButtonPressed() override { if (onClosed) onClosed(); }
+
+private:
+    FxEditor* ed = nullptr;
+    std::function<void()> onClosed;
 };
 
 // ============================================================================================================
@@ -1577,10 +1843,16 @@ public:
         addAndMakeVisible (cpu);
         addAndMakeVisible (mon);
         ses.onChanged = [this] { pendingSync = true; };
+        // la finestra d'un efecte nostre (una per efecte; si ja és oberta, al davant)
+        ses.openFx = [this] (int strip, const std::string& uid)
+        {
+            if (auto it = fxWindows.find (uid); it != fxWindows.end()) { it->second->toFront (true); return; }
+            fxWindows[uid] = std::make_unique<FxWindow> (ses, strip, uid, [this, uid] { juce::MessageManager::callAsync ([this, uid] { fxWindows.erase (uid); }); });
+        };
         setPage (0);
         startTimerHz (30);
     }
-    ~MixerView() override { stopTimer(); ses.onChanged = nullptr; setLookAndFeel (nullptr); }
+    ~MixerView() override { stopTimer(); ses.onChanged = nullptr; ses.openFx = nullptr; fxWindows.clear(); setLookAndFeel (nullptr); }
 
     void setPage (int k)
     {
@@ -1626,6 +1898,7 @@ private:
     m32ui::LookAndFeel laf;
     CpuMeter cpu;
     MonitorBar mon;
+    std::map<std::string, std::unique_ptr<FxWindow>> fxWindows;
     juce::TextButton tabs[3];
     std::vector<std::unique_ptr<Page>> pages;
     std::vector<std::unique_ptr<juce::TextButton>> addButtons;
@@ -1671,6 +1944,7 @@ public:
        #if JUCE_MAC
         juce::MenuBarModel::setMacMainMenu (nullptr);
        #endif
+        scanWindow = nullptr;
         pluginWindow = nullptr;
         window = nullptr;
         ses = nullptr;
@@ -1704,7 +1978,15 @@ public:
         else if (idx == 2)
         {
             m.addItem (20, U ("Targeta de so..."));
-            m.addItem (21, U ("Plugins..."));
+            m.addItem (22, U ("Cerca plugins..."));
+            m.addItem (21, U ("Llista de plugins..."));
+            juce::PopupMenu th;
+            const int set = ses->threadSetting();
+            th.addItem (30, U ("Automàtic (segons l'escena: ara ") + juce::String (ses->activeThreads()) + ")", true, set < 0);
+            th.addItem (31, U ("Cap (tot al fil de la targeta)"), true, set == 0);
+            for (int n : { 1, 2, 4, 6, 8 })
+                if (n <= ses->maxThreads()) th.addItem (31 + n, juce::String (n), true, set == n);
+            m.addSubMenu (U ("Fils de càlcul"), th);
         }
         return m;
     }
@@ -1732,6 +2014,8 @@ public:
             case 14: s.selected = s.model.addStrip (Kind::Main, true); revealNew(); s.changed(); break;
             case 15: s.model.removeStrip (s.selected); s.selected = -1; s.changed(); break;
             case 16: s.model.clearSolo(); s.changed(); break;
+            case 30: s.setThreadSetting (-1); break;
+            case 31: case 32: case 33: case 35: case 37: case 39: s.setThreadSetting (id - 31); break;
             case 20:
             {
                 auto* sel = new juce::AudioDeviceSelectorComponent (s.dm, 0, mixer::Engine::kMaxPhys, 0, mixer::Engine::kMaxPhys, false, false, false, false);
@@ -1750,9 +2034,19 @@ public:
             {
                 // La llista de plugins: "Options..." -> "Scan for new or updated..." per buscar-los
                 if (pluginWindow != nullptr) { pluginWindow->toFront (true); break; }
+                if (scanWindow != nullptr) { scanWindow->toFront (true); break; }      // (no dues cerques alhora)
                 auto* list = new juce::PluginListComponent (s.rack->formats, s.rack->known, s.rack->deadMansPedal(), s.settings.get(), true);
                 list->setSize (760, 520);
                 pluginWindow = std::make_unique<PluginWindow> (list, [this] { juce::MessageManager::callAsync ([this] { pluginWindow = nullptr; ses->changed(); }); });
+                break;
+            }
+            case 22:
+            {
+                // La cerca pròpia: en un fil a part, dient per on va (vegeu PluginScan.h)
+                if (scanWindow != nullptr) { scanWindow->toFront (true); break; }
+                if (pluginWindow != nullptr) pluginWindow = nullptr;
+                scanWindow = std::make_unique<PluginScanWindow> (*s.rack, [this] { ses->changed(); },
+                                                                 [this] { juce::MessageManager::callAsync ([this] { scanWindow = nullptr; }); });
                 break;
             }
             default: break;
@@ -1767,7 +2061,9 @@ private:
         dir.createDirectory();
         Session s (true);
         auto& m = s.model;
-        const auto ids = m.stripIds();
+        std::vector<int> ids;                                             // (el main primer, i després els canals)
+        for (int id : m.stripIds()) if (m.kind (id) == Kind::Main) ids.push_back (id);
+        for (int id : m.stripIds()) if (m.kind (id) != Kind::Main) ids.push_back (id);
         const int bus = m.addStrip (Kind::Bus, true), mtx = m.addStrip (Kind::Matrix, true);
         m.addSend (ids[1], bus, -6.0f); m.addSend (ids[2], bus, -3.0f); m.addSend (ids[0], mtx);
         m.setText (ids[1], "name", "Kick"); m.setText (ids[2], "name", "Caixa");
@@ -1777,6 +2073,8 @@ private:
         m.setNum (ids[3], "fdr", -12); m.setNum (ids[4], "pan", -60); m.setFlag (ids[5], "mute", true);
         m.setOut (2, mixer::kMonitorId, mixer::TapPost, 0); m.setOut (3, mixer::kMonitorId, mixer::TapPost, 1);
         m.setSolo (ids[2], true);
+        m.addFxInsert (ids[2], "shot-fx", "HALL");
+        m.addFxInsert (ids[2], "shot-fx2", "ST-DL");
         s.publishNow();
         MixerView v (s);
         v.setSize (1400, 820);
@@ -1796,6 +2094,23 @@ private:
         s.selected = ids[2]; s.changed(); snap ("mixer_canal_la2a");
         s.selected = bus; s.changed(); snap ("mixer_canal_bus");
         v.setPage (2); snap ("mixer_es");
+        {
+            FxEditor fe (s, ids[2], "shot-fx");
+            const auto w = fe.wanted();
+            fe.setSize (w.x, w.y);
+            juce::File f = dir.getChildFile ("mixer_efecte.png");
+            f.deleteFile();
+            juce::FileOutputStream out (f);
+            juce::PNGImageFormat().writeImageToStream (fe.createComponentSnapshot (fe.getLocalBounds(), true, 1.0f), out);
+        }
+        {
+            PluginScanView sv (*s.rack, {});                              // (sense cercar: només l'aspecte)
+            sv.setSize (820, 560);
+            juce::File f = dir.getChildFile ("mixer_cerca_plugins.png");
+            f.deleteFile();
+            juce::FileOutputStream out (f);
+            juce::PNGImageFormat().writeImageToStream (sv.createComponentSnapshot (sv.getLocalBounds(), true, 1.0f), out);
+        }
     }
 
     // Prova dels plugins: els AU d'Apple (sempre hi són al Mac). Escriu el resultat i torna si tot és correcte.
@@ -1826,7 +2141,9 @@ private:
 
         auto& m = s.model;
         m.newScene (2);
-        const auto ids = m.stripIds();
+        std::vector<int> ids;                                             // (el main primer, i després els canals)
+        for (int id : m.stripIds()) if (m.kind (id) == Kind::Main) ids.push_back (id);
+        for (int id : m.stripIds()) if (m.kind (id) != Kind::Main) ids.push_back (id);
         const int ch1 = ids[1], ch2 = ids[2];
         m.addInsert (ch1, PluginRack::fieldsFor (limiter));
         m.setOut (2, ch2, mixer::TapPre, 0);                         // sortida directa del canal 2 (per veure l'alineació)
@@ -1909,6 +2226,7 @@ private:
     std::unique_ptr<Session> ses;
     std::unique_ptr<Window> window;
     std::unique_ptr<PluginWindow> pluginWindow;
+    std::unique_ptr<PluginScanWindow> scanWindow;
     std::unique_ptr<juce::FileChooser> chooser;
 };
 
