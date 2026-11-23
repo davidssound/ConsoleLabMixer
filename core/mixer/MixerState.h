@@ -1,6 +1,6 @@
 // mixer/MixerState.h - L'estat del Console Lab Mixer que fa servir el motor (MixerEngine.h): les tires (canals,
 // busos, matrius i mains: totes iguals, tantes com calgui), els envios entre tires (graf lliure, sense bucles) i les
-// sortides físiques. El fa el model (MixerModel.h) a partir de l'escena (JSON).
+// sortides físiques i el monitor (solo). El fa el model (MixerModel.h) a partir de l'escena (JSON).
 #pragma once
 #include <memory>
 #include <string>
@@ -65,12 +65,26 @@ struct StripCfg
     std::string sig;                                 // el que afecta el processat (si no canvia, no es reconfigura)
 };
 
+// El monitor (cascos / falca de l'operador) té aquest id: una sortida física amb strip = kMonitorId hi treu el monitor
+constexpr int kMonitorId = -2;
+
 struct OutCfg { int phys = 0; int strip = -1; int tap = TapPost; int side = 0; };   // side: 0 = L, 1 = R
+
+// Monitor: la suma del que s'escolta (les tires amb SOLO, o la font quan no n'hi ha cap), amb el nivell, el DIM i el MONO
+struct MonSrc { int strip = -1; int tap = TapPost; };
+struct MonCfg
+{
+    std::vector<MonSrc> src;                         // PFL = TapPre, AFL = TapPost
+    float lvl = 0.0f;                                // dB
+    bool dim = false, mono = false;
+    float dimDb = -20.0f;
+};
 
 struct MixState
 {
     std::vector<StripCfg> strips;
     std::vector<OutCfg> outs;
+    MonCfg mon;
 };
 
 } // namespace mixer

@@ -10,7 +10,11 @@
 //                   "ins": [ { "on": true, "type": "plugin", ... } ],    (l'app els omple; vegeu InsertResolver)
 //                   "mute": false, "fdr": 0, "pan": 0,
 //                   "sends": [ { "to": 9, "on": true, "lvl": 0, "tap": "in" | "pre" | "post", "pan": 0 } ] } ],
-//     "outs": [ { "phys": 0, "strip": 9, "tap": "post", "side": "L" } ] }  sortides físiques (0 = la 1)
+//     "outs": [ { "phys": 0, "strip": 9, "tap": "post", "side": "L" } ],  sortides físiques (0 = la 1; strip -2: el monitor)
+//     "mon": { "src": 1, "lvl": 0, "dim": false, "dimDb": -20, "mono": false, "excl": false,
+//              "chTap": "pre", "busTap": "post" } }          el monitor: la font sense solo, i PFL / AFL dels solos
+//
+// Els SOLO no són de l'escena (no es desen ni compten com a canvi): el model els guarda a part (soloed()).
 //
 // Totes les tires són iguals; la mena (canal, bus, matriu, main) només canvia els valors de quan es creen i com es
 // mostren. Els envios fan un graf lliure: qualsevol tira a qualsevol altra, mentre no faci un bucle (canSend).
@@ -67,6 +71,8 @@ public:
         arr (root, "outs");
         addStrip (Kind::Main, true);
         for (int k = 0; k < channels; ++k) addStrip (Kind::Channel, false);
+        ensureMon();
+        solos.clear(); ++soloVer;
         changed();
     }
     bool load (const std::string& text, std::string* err = nullptr)
@@ -82,11 +88,14 @@ public:
         int top = 0;
         for (const auto& s : strips()->items) top = std::max (top, (int) num (&s, "id", 0));
         if (root.child ("nextId") == nullptr || root.child ("nextId")->number() <= top) root.make ("nextId")->setNumber (top + 1);
+        ensureMon();
+        solos.clear(); ++soloVer;
         changed();
         return true;
     }
     std::string save() const { std::string out; wing::serializePretty (root, out, "\n", 2, 0); return out + "\n"; }
-    uint64_t version() const { return ver; }                 // puja a cada canvi
+    uint64_t version() const { return ver; }                 // puja a cada canvi de l'escena
+    uint64_t stateVersion() const { return ver + soloVer; }  // també amb els solos (cal un pla nou)
 
     // ---- Tires --------------------------------------------------------------------------------------------
     // Crea una tira (a la posició "at", o al final) i en torna l'id
@@ -157,6 +166,8 @@ public:
         list.erase (it);
         for (auto& x : list) if (JValue* sn = x.child ("sends")) eraseIf (*sn, [&] (const JValue& s) { return (int) num (&s, "to", -1) == id; });
         eraseIf (*root.child ("outs"), [&] (const JValue& o) { return (int) num (&o, "strip", -1) == id; });
+        if ((int) getNum (kMonitorId, "src", -1) == id) root.make ("mon/src")->setNumber (-1);
+        solos.erase (std::remove (solos.begin(), solos.end(), id), solos.end());
         changed();
         return true;
     }
@@ -201,13 +212,30 @@ public:
     }
 
     // ---- Valors d'una tira (camí: "fdr", "gate/thr", "eq/bands/2/g", "sends/0/lvl") ----------------------
-    bool has (int id, const std::string& path) const { return node (strip (id), path) != nullptr; }
-    double getNum (int id, const std::string& path, double def = 0.0) const { return num (strip (id), path, def); }
-    bool getFlag (int id, const std::string& path) const { const JValue* v = node (strip (id), path); return v && v->boolean(); }
-    std::string getText (int id, const std::string& path) const { return text (strip (id), path); }
-    void setNum (int id, const std::string& path, double v) { if (JValue* j = make (strip (id), path)) { j->setNumber (v); changed(); } }
-    void setFlag (int id, const std::string& path, bool b) { if (JValue* j = make (strip (id), path)) { j->setBool (b); changed(); } }
-    void setText (int id, const std::string& path, const std::string& s) { if (JValue* j = make (strip (id), path)) { j->setString (s); changed(); } }
+    // (id = kMonitorId: els valors del monitor, "lvl", "dim", "src"...)
+    bool has (int id, const std::string& path) const { return node (obj (id), path) != nullptr; }
+    double getNum (int id, const std::string& path, double def = 0.0) const { return num (obj (id), path, def); }
+    bool getFlag (int id, const std::string& path) const { const JValue* v = node (obj (id), path); return v && v->boolean(); }
+    std::string getText (int id, const std::string& path) const { return text (obj (id), path); }
+    void setNum (int id, const std::string& path, double v) { if (JValue* j = make (obj (id), path)) { j->setNumber (v); changed(); } }
+    void setFlag (int id, const std::string& path, bool b) { if (JValue* j = make (obj (id), path)) { j->setBool (b); changed(); } }
+    void setText (int id, const std::string& path, const std::string& s) { if (JValue* j = make (obj (id), path)) { j->setString (s); changed(); } }
+
+    // ---- SOLO (no és de l'escena) -------------------------------------------------------------------------
+    bool solo (int id) const { return std::find (solos.begin(), solos.end(), id) != solos.end(); }
+    bool anySolo() const { return ! solos.empty(); }
+    const std::vector<int>& soloed() const { return solos; }
+    // Amb "EXCLUSIU" (mon/excl), encendre'n un apaga els altres
+    void setSolo (int id, bool on)
+    {
+        if (strip (id) == nullptr || solo (id) == on) return;
+        if (on) { if (getFlag (kMonitorId, "excl")) solos.clear(); solos.push_back (id); }
+        else solos.erase (std::remove (solos.begin(), solos.end(), id), solos.end());
+        ++soloVer;
+    }
+    void clearSolo() { if (! solos.empty()) { solos.clear(); ++soloVer; } }
+    // La presa d'un solo: els canals, mon/chTap (PFL per defecte); busos, matrius i mains, mon/busTap (AFL)
+    int soloTap (int id) const { return tapOf (getText (kMonitorId, kind (id) == Kind::Channel ? "chTap" : "busTap")) == TapPost ? TapPost : TapPre; }
 
     // GATE o COMP (slot "gate" / "dyn"): un model nou, amb els seus valors per defecte (es queda l'ON)
     void setDynModel (int id, const std::string& slot, const std::string& code)
@@ -376,6 +404,13 @@ public:
             st.strips.push_back (std::move (c));
         }
         st.outs = outs();
+        // el monitor: els solos o, si no n'hi ha cap, la font (post)
+        if (! solos.empty()) for (int id : solos) st.mon.src.push_back ({ id, soloTap (id) });
+        else if (const int src = (int) getNum (kMonitorId, "src", -1); strip (src) != nullptr) st.mon.src.push_back ({ src, TapPost });
+        st.mon.lvl = (float) getNum (kMonitorId, "lvl", 0);
+        st.mon.dim = getFlag (kMonitorId, "dim");
+        st.mon.dimDb = (float) getNum (kMonitorId, "dimDb", -20);
+        st.mon.mono = getFlag (kMonitorId, "mono");
         return st;
     }
 
@@ -409,7 +444,28 @@ public:
 
 private:
     JValue root;
-    uint64_t ver = 0;
+    uint64_t ver = 0, soloVer = 0;
+    std::vector<int> solos;                                  // (en l'ordre que s'han encès)
+
+    JValue* obj (int id) { return id == kMonitorId ? root.child ("mon") : strip (id); }
+    const JValue* obj (int id) const { return id == kMonitorId ? root.child ("mon") : strip (id); }
+    // El monitor amb els valors que hi faltin (la font: el primer main)
+    void ensureMon()
+    {
+        JValue* m = root.make ("mon");
+        if (m->type != JValue::Object) { *m = JValue(); m->type = JValue::Object; }
+        int main = -1;
+        for (const auto& x : strips()->items) if (text (&x, "kind") == "main") { main = (int) num (&x, "id", -1); break; }
+        auto def = [m] (const char* k) { return m->child (k) == nullptr ? m->make (k) : nullptr; };
+        if (JValue* v = def ("src"))    v->setNumber (main);
+        if (JValue* v = def ("lvl"))    v->setNumber (0);
+        if (JValue* v = def ("dim"))    v->setBool (false);
+        if (JValue* v = def ("dimDb"))  v->setNumber (-20);
+        if (JValue* v = def ("mono"))   v->setBool (false);
+        if (JValue* v = def ("excl"))   v->setBool (false);
+        if (JValue* v = def ("chTap"))  v->setString ("pre");
+        if (JValue* v = def ("busTap")) v->setString ("post");
+    }
 
     void changed() { ++ver; }
     JValue* strips() { return root.child ("strips"); }

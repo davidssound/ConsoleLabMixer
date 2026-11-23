@@ -18,6 +18,13 @@ els circuits del LA-2A i el 1176).
 - **Plugins VST3 / AU als inserts** (després del COMP, abans del fader): Configuració → Plugins... per buscar-los
   (Options → Scan for new or updated...); a la pàgina CANAL, "+ PLUGIN". Clic al nom: la finestra del plugin. ON, ▲
   (l'ordre) i × (treure'l). L'estat de cada plugin es desa a l'escena.
+- **Solo i monitor:** botó **SOLO** a cada tira (pàgines CANALS i CANAL). El monitor (cascos, falca de l'operador)
+  escolta la suma dels solos o, si no n'hi ha cap, la seva font (el main). Els canals fan el solo en **PFL**
+  (pre-fader) i els busos, mains i matrius en **AFL** (post-fader); es pot canviar a E/S → MONITOR, on també hi ha
+  **EXCLUSIU** (un solo apaga els altres), **MONO**, **DIM** i el nivell. El monitor surt per les sortides on triïs
+  **MONITOR L / R** (E/S → SORTIDES). A la barra de dalt: **SOLO** (encès si n'hi ha algun; clic: els treu tots), DIM,
+  el nivell, el mesurador i per on surt. Els solos no es desen a l'escena; la configuració del monitor sí. El monitor
+  va alineat amb el main (latència) i el solo no toca mai el main.
 - **Latència compensada:** si un canal té latència (un plugin, el 1176 (circuit)), els envios i les sortides es
   retarden perquè tot arribi alineat.
 - **Tots els nuclis:** els canals que no depenen l'un de l'altre es calculen alhora en diversos fils. 128 canals amb
@@ -80,5 +87,5 @@ tools/               actualitza_nucli.sh i nucli.txt
 
 ## Pendent
 
-Efectes nostres com a inserts, solo i monitor, DCA, enllaç de faders, escenes amb noms (*snapshots*), RTA a l'EQ,
+Efectes nostres com a inserts, DCA, enllaç de faders, escenes amb noms (*snapshots*), RTA a l'EQ,
 workgroup d'àudio del Mac per als fils.

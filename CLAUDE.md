@@ -61,7 +61,8 @@ Fils: després de tocar MixerEngine o TaskPool, passa també `mixer_tests` amb `
 ## Estat (23-11-2026)
 
 Fet: canals sense límit, GATE / EQ / COMP, envios en graf lliure, E/S, latència compensada, càlcul en paral·lel,
-plugins VST3 / AU, aspecte de la WING (pàgines CANALS / CANAL / E/S, bancs, ordre arrossegant), escenes.
+plugins VST3 / AU, aspecte de la WING (pàgines CANALS / CANAL / E/S, bancs, ordre arrossegant), escenes, solo i
+monitor (PFL / AFL, exclusiu, dim, mono; els solos no són de l'escena).
 
-Pendent: efectes nostres (WING / M32) com a inserts, solo i monitor, DCA, enllaç de faders, escenes amb noms, RTA a
+Pendent: efectes nostres (WING / M32) com a inserts, DCA, enllaç de faders, escenes amb noms, RTA a
 l'EQ, workgroup d'àudio del Mac per als fils (ara QoS USER_INTERACTIVE), proves amb UAD i Waves des de diversos fils.

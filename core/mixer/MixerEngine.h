@@ -12,6 +12,11 @@
 // Latència: cada tira en té una (circuit 1176, plugins); cada envio es retarda perquè tot arribi alineat a la tira
 // que el rep, i les sortides físiques també s'alineen entre elles.
 //
+// Monitor (solo): es fa després de totes les tires (al fil d'àudio, sense paral·lel: només suma). Hi arriben les tires
+// amb SOLO (PFL: pre; AFL: post) o, si no n'hi ha cap, la font (el main). Les fonts s'alineen entre elles i amb les
+// sortides del main; un solo no canvia mai la latència del main. Una font que surt del monitor fa una rampa a zero
+// (es queda un pla més, amb guany 0) i una que hi entra, una rampa des de zero: sense clics.
+//
 // Fils: publish() (fil de missatges) fa un pla nou (ordre, nivells, retards, objectes de cada tira) i el passa al fil
 // d'àudio sense bloquejar; el fil d'àudio el pren a l'inici del bloc i torna el vell, que s'esborra al fil de
 // missatges (collect). El fil d'àudio no demana memòria ni n'allibera.
@@ -171,6 +176,47 @@ public:
         }
         p->latency = maxT;
 
+        // Monitor: les fonts, alineades al senyal que arriba més tard (com a mínim, amb el main)
+        int monT = maxT;
+        std::map<std::pair<int, int>, bool> keepMon;                 // (id, presa)
+        for (const auto& m : st.mon.src)
+        {
+            auto it = index.find (m.strip);
+            if (it == index.end() || ! placed[(size_t) it->second] || keepMon.count ({ m.strip, m.tap })) continue;
+            keepMon[{ m.strip, m.tap }] = true;
+            monT = std::max (monT, tapT (it->second, m.tap));
+        }
+        auto monEdge = [&] (int srcId, int tap, bool on)
+        {
+            auto it = index.find (srcId);
+            if (it == index.end() || ! placed[(size_t) it->second]) return;
+            const int i = it->second;
+            auto& r = reg.mon[{ srcId, tap }];
+            if (r.dsp == nullptr) r.dsp = std::make_shared<EdgeDsp>();
+            PlanEdge pe;
+            pe.src = i; pe.tap = tap; pe.dsp = r.dsp;
+            pe.delay = std::max (0, monT - tapT (i, tap));
+            pe.dl = needDelay (r.dl, pe.delay, 2);
+            pe.srcMono = ! st.strips[(size_t) i].stereo && tap != TapPost;
+            // a 0 dB: una presa mono, igual als dos costats (com el PFL d'una taula); estèreo, L a L i R a R
+            const float g = on ? 1.0f : 0.0f;
+            pe.gain[0] = g; pe.gain[1] = 0.0f; pe.gain[2] = pe.srcMono ? g : 0.0f; pe.gain[3] = pe.srcMono ? 0.0f : g;
+            p->mon.in.push_back (pe);
+        };
+        for (const auto& [k, on] : keepMon) monEdge (k.first, k.second, true);
+        for (auto it = reg.mon.begin(); it != reg.mon.end();)
+            if (keepMon.count (it->first)) ++it;
+            else { monEdge (it->first.first, it->first.second, false); it = reg.mon.erase (it); }   // (rampa a zero; el pla següent ja no la porta)
+        p->mon.gain = wing::Engine::dbGain (st.mon.lvl) * (st.mon.dim ? wing::Engine::dbGain (st.mon.dimDb) : 1.0f);
+        p->mon.mono = st.mon.mono;
+        for (const auto& o : st.outs)
+        {
+            if (o.strip != kMonitorId || o.phys < 0 || o.phys >= kMaxPhys) continue;
+            PlanOut po;
+            po.phys = o.phys; po.src = -1; po.side = std::clamp (o.side, 0, 1);
+            p->outs.push_back (po);
+        }
+
         // El que ja no hi és surt del registre (el pla vell en guarda una còpia fins que es retira)
         for (auto it = reg.strips.begin(); it != reg.strips.end();)
             it = index.count (it->first) ? std::next (it) : reg.strips.erase (it);
@@ -196,6 +242,8 @@ public:
         return it != reg.strips.end() ? it->second.meters : nullptr;
     }
     int latency() const { return publishedLatency.load(); }    // la latència de les sortides (mostres)
+    const Meters& monitorMeters() const { return monMeter; }  // el monitor: postL / postR (fil de missatges: takePeak)
+    Meters& monitorMeters() { return monMeter; }
 
     // Fil d'àudio. in[k] / out[k]: canals de la targeta (nullptr = no n'hi ha)
     void process (const float* const* in, int numIn, float* const* out, int numOut, int n)
@@ -224,11 +272,11 @@ public:
                 c.level = &lv;
                 run->parallelFor ((int) lv.size(), &Engine::task, &c);
             }
+            runMonitor (*p, c.len);
             for (auto& o : p->outs)
             {
                 if (o.phys >= numOut || out[o.phys] == nullptr) continue;
-                const StripDsp& d = *p->strips[(size_t) o.src].dsp;
-                const float* s = d.tap (o.tap, o.side);
+                const float* s = o.src < 0 ? (o.side == 1 ? mon.R.data() : mon.L.data()) : p->strips[(size_t) o.src].dsp->tap (o.tap, o.side);
                 float* dst = out[o.phys] + off;
                 if (o.delay > 0) o.dl->run (0, s, dst, c.len, o.delay);
                 else std::copy (s, s + c.len, dst);
@@ -278,11 +326,13 @@ private:
             w[ch] = p;
         }
     };
-    static Delay* needDelay (std::shared_ptr<Delay>& d, int samples, int chans)
+    // El pla en guarda una còpia (shared_ptr): si el registre en fa un de nou o el treu, el vell viu fins que el pla es
+    // retira i s'esborra al fil de missatges (collect), mai mentre el fil d'àudio encara el fa servir
+    static std::shared_ptr<Delay> needDelay (std::shared_ptr<Delay>& d, int samples, int chans)
     {
-        if (samples <= 0) return d.get();
+        if (samples <= 0) return d;
         if (d == nullptr || d->capacity() < samples) d = std::make_shared<Delay> (samples * 2, chans);
-        return d.get();
+        return d;
     }
 
     // ---- Una tira -----------------------------------------------------------------------------------------
@@ -388,7 +438,7 @@ private:
         bool srcMono = false;
         float gain[4] {};                              // L->L, R->L, L->R, R->R
         std::shared_ptr<EdgeDsp> dsp;
-        Delay* dl = nullptr;
+        std::shared_ptr<Delay> dl;
     };
     struct PlanStrip
     {
@@ -397,10 +447,16 @@ private:
         std::shared_ptr<Meters> meters;
         uint64_t ver = 0;
         int latency = 0, physDelay = 0;
-        Delay* physDl = nullptr;
+        std::shared_ptr<Delay> physDl;
         std::vector<PlanEdge> in;
     };
-    struct PlanOut { int phys = 0, src = 0, tap = TapPost, side = 0, delay = 0; Delay* dl = nullptr; };
+    struct PlanOut { int phys = 0, src = 0, tap = TapPost, side = 0, delay = 0; std::shared_ptr<Delay> dl; };   // src -1: el monitor
+    struct PlanMon
+    {
+        std::vector<PlanEdge> in;                      // les fonts (els solos, o la font sense solo)
+        float gain = 1.0f;                             // nivell i DIM
+        bool mono = false;
+    };
     struct Plan
     {
         double fs = 48000.0;
@@ -408,6 +464,13 @@ private:
         std::vector<PlanStrip> strips;
         std::vector<std::vector<int>> levels;
         std::vector<PlanOut> outs;
+        PlanMon mon;
+    };
+    // El monitor (només el fil d'àudio)
+    struct MonDsp
+    {
+        std::array<float, kChunk> L {}, R {}, tmpL {}, tmpR {};
+        Ramp gL, gR;
     };
 
     // Guanys d'un envio segons si la font i el destí són mono o estèreo
@@ -461,24 +524,44 @@ private:
         };
         phys (c.inL, 0, L);
         if (R) phys (c.inR >= 0 ? c.inR : c.inL, 1, R);
-        // envios que hi arriben
-        for (auto& e : ps.in)
+        mixIn (p, ps.in, L, R, d.tmpL.data(), d.tmpR.data(), len);     // envios que hi arriben
+        d.run (c, len, *ps.meters);
+    }
+
+    // Suma a L / R (R = nullptr: mono) el que arriba per aquestes arestes (retardat i amb rampa)
+    static void mixIn (Plan& p, std::vector<PlanEdge>& in, float* L, float* R, float* tmpL, float* tmpR, int len)
+    {
+        for (auto& e : in)
         {
             const StripDsp& s = *p.strips[(size_t) e.src].dsp;
             const float* sl = s.tap (e.tap, 0);
             const float* sr = e.srcMono ? sl : s.tap (e.tap, 1);
             if (e.delay > 0)
             {
-                e.dl->run (0, sl, d.tmpL.data(), len, e.delay);
-                if (! e.srcMono) e.dl->run (1, sr, d.tmpR.data(), len, e.delay);
-                sl = d.tmpL.data(); sr = e.srcMono ? sl : d.tmpR.data();
+                e.dl->run (0, sl, tmpL, len, e.delay);
+                if (! e.srcMono) e.dl->run (1, sr, tmpR, len, e.delay);
+                sl = tmpL; sr = e.srcMono ? sl : tmpR;
             }
             EdgeDsp& g = *e.dsp;
             g.g[0].add (L, sl, len, e.gain[0]);
             if (! e.srcMono) g.g[1].add (L, sr, len, e.gain[1]);
             if (R) { g.g[2].add (R, sl, len, e.gain[2]); if (! e.srcMono) g.g[3].add (R, sr, len, e.gain[3]); }
         }
-        d.run (c, len, *ps.meters);
+    }
+
+    // Monitor: les fonts, MONO, nivell i DIM
+    void runMonitor (Plan& p, int len)
+    {
+        float* L = mon.L.data();
+        float* R = mon.R.data();
+        std::fill (L, L + len, 0.0f);
+        std::fill (R, R + len, 0.0f);
+        mixIn (p, p.mon.in, L, R, mon.tmpL.data(), mon.tmpR.data(), len);
+        if (p.mon.mono) for (int i = 0; i < len; ++i) L[i] = R[i] = 0.5f * (L[i] + R[i]);
+        mon.gL.mul (L, L, len, p.mon.gain);
+        mon.gR.mul (R, R, len, p.mon.gain);
+        raise (monMeter.postL, peakOf (L, len));
+        raise (monMeter.postR, peakOf (R, len));
     }
 
     bool retire (Plan* p)
@@ -500,9 +583,12 @@ private:
         std::map<int, RegStrip> strips;
         std::map<std::pair<int, int>, RegEdge> edges;
         std::map<int, RegOut> outs;
-        void clear() { strips.clear(); edges.clear(); outs.clear(); }
+        std::map<std::pair<int, int>, RegEdge> mon;    // (id, presa) -> la font del monitor
+        void clear() { strips.clear(); edges.clear(); outs.clear(); mon.clear(); }
     };
     Registry reg;
+    MonDsp mon;                                        // (fil d'àudio)
+    Meters monMeter;
 
     std::atomic<double> fs { 48000.0 };
     std::atomic<Plan*> pending { nullptr };

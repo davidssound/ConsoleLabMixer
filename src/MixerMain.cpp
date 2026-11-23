@@ -48,6 +48,16 @@ juce::String kindName (Kind k)
     }
     return {};
 }
+const juce::Colour soloCol { 0xffe8c547 };            // el groc del SOLO
+
+// On surt el monitor ("OUT 3-4"; buit: enlloc)
+juce::String monitorOuts (const mixer::Model& m)
+{
+    juce::StringArray o;
+    for (const auto& c : m.outs()) if (c.strip == mixer::kMonitorId) o.add (juce::String (c.phys + 1));
+    return o.isEmpty() ? juce::String() : "OUT " + o.joinIntoString ("-");
+}
+
 juce::String hzText (double f) { return f >= 1000.0 ? juce::String (f / 1000.0, 2) + " kHz" : juce::String (f, 1) + " Hz"; }
 
 // ============================================================================================================
@@ -81,7 +91,7 @@ public:
         const juce::File last = autosaveFile();
         if (shot || ! (last.existsAsFile() && model.load (last.loadFileAsString().toStdString()))) model.newScene (8);
         unsaved = ! shot && settings->getBoolValue ("mixerUnsaved", false);
-        savedVer = model.version();
+        savedVer = seenVer = model.version();
 
         if (! shot)
         {
@@ -119,6 +129,13 @@ public:
         return n;
     }
     int numOuts() const { return physOuts.load(); }
+    // Quantes sortides mostrar: les de la targeta, i fins a la més alta que fa servir l'escena
+    int outChoices() const
+    {
+        int n = std::max (2, numOuts());
+        for (const auto& o : model.outs()) n = std::max (n, o.phys + 1);
+        return n;
+    }
     double sampleRate() const { return rate; }
     juce::String sceneName() const { return currentFile.existsAsFile() ? currentFile.getFileNameWithoutExtension() : U ("escena sense desar"); }
 
@@ -193,7 +210,7 @@ public:
         rack->beginResolve();
         engine.publish (model.state ([this] (int id, int k, const wing::JValue& v) { return rack->resolve (id, k, v); }));
         rack->endResolve();
-        published = model.version();
+        published = model.stateVersion();
     }
 
 private:
@@ -210,10 +227,11 @@ private:
             changed();
         }
         if (rack->latencyChanged()) published = 0;                    // un plugin ha canviat de latència: pla nou
-        if (model.version() != published)
+        if (model.stateVersion() != published) publishNow();          // (també els solos)
+        if (model.version() != seenVer)                                // l'escena ha canviat (els solos no hi compten)
         {
-            publishNow();
-            if (published != savedVer) unsaved = true;
+            seenVer = model.version();
+            if (seenVer != savedVer) unsaved = true;
             dirty = true;
         }
         engine.collect();
@@ -222,7 +240,7 @@ private:
 
     bool shot = false;
     std::unique_ptr<mixer::TaskPool> pool;
-    uint64_t published = 0, savedVer = 0;
+    uint64_t published = 0, savedVer = 0, seenVer = 0;
     int tick = 0;
     bool dirty = false;
     std::atomic<bool> needPrepare { false };
@@ -281,6 +299,20 @@ struct MToggle : public juce::TextButton, public Bound
     }
     void refresh() override { setToggleState (ses.model.getFlag (id(), path), juce::dontSendNotification); }
     Session& ses; IdFn id; std::string path;
+};
+
+// SOLO d'una tira (no és de l'escena: Model::setSolo)
+struct SoloButton : public juce::TextButton, public Bound
+{
+    SoloButton (Session& s, IdFn i) : juce::TextButton ("SOLO"), ses (s), id (std::move (i))
+    {
+        styleToggle (*this, soloCol);
+        setColour (juce::TextButton::textColourOnId, juce::Colours::black);
+        onClick = [this] { ses.model.setSolo (id(), getToggleState()); ses.changed(); };
+        refresh();
+    }
+    void refresh() override { setToggleState (ses.model.solo (id()), juce::dontSendNotification); }
+    Session& ses; IdFn id;
 };
 
 // Desplegable: opcions de text ("A|B|C") o números (values), amb un títol petit a dalt (si n'hi ha)
@@ -508,6 +540,7 @@ private:
             styleToggle (muteBtn, mute);
             muteBtn.onClick = [this] { ses.model.setFlag (id, "mute", muteBtn.getToggleState()); ses.changed(); repaint(); };
             addAndMakeVisible (muteBtn);
+            addAndMakeVisible (soloBtn);
         }
         void refresh()
         {
@@ -515,6 +548,7 @@ private:
             if (! fader.isMouseButtonDown()) fader.setValue (dbToPos (ses.model.getNum (id, "fdr", 0)), juce::dontSendNotification);
             if (! pan.isMouseButtonDown()) pan.setValue (ses.model.getNum (id, "pan", 0), juce::dontSendNotification);
             muteBtn.setToggleState (ses.model.getFlag (id, "mute"), juce::dontSendNotification);
+            soloBtn.refresh();
             updating = false;
             repaint();
         }
@@ -624,6 +658,8 @@ private:
             r.removeFromTop (3);
             pan.setBounds (r.removeFromTop (38).withSizeKeepingCentre (38, 38));
             r.removeFromTop (2);
+            soloBtn.setBounds (r.removeFromTop (22).reduced (2, 0));
+            r.removeFromTop (3);
             muteBtn.setBounds (r.removeFromTop (22).reduced (2, 0));
             r.removeFromTop (6);
             dbArea = r.removeFromBottom (16);
@@ -660,6 +696,7 @@ private:
         int id;
         juce::Slider fader, pan;
         juce::TextButton muteBtn { "MUTE" };
+        SoloButton soloBtn { ses, [this] { return id; } };
         juce::Rectangle<int> header, info, eqArea, flagArea, meterArea, dbArea;
         float hold = 0, holdR = 0, dynGr = 0, gateGr = 0;
         bool updating = false, pressed = false, dragging = false;
@@ -1063,6 +1100,7 @@ private:
             // CANAL: PAN, MUTE i fader
             own (std::make_unique<MKnob> (ses, idFn(), "pan", "PAN", wingAccent, -100, 100, 0, "", false), gFader);
             own (std::make_unique<MToggle> (ses, idFn(), "mute", "MUTE", mute), gFader);
+            own (std::make_unique<SoloButton> (ses, idFn()), gFader);
             addAndMakeVisible (fader);
             curves();
         }
@@ -1204,11 +1242,13 @@ private:
         // CANAL
         {
             auto a = boxFader.reduced (8).withTrimmedTop (22);
-            if (gFader.size() >= 2)
+            if (gFader.size() >= 3)
             {
                 gFader[0]->setBounds (a.removeFromTop (64).withSizeKeepingCentre (80, 64));
                 a.removeFromTop (4);
-                gFader[1]->setBounds (a.removeFromTop (24).reduced (4, 0));
+                gFader[2]->setBounds (a.removeFromTop (24).reduced (4, 0));       // SOLO
+                a.removeFromTop (4);
+                gFader[1]->setBounds (a.removeFromTop (24).reduced (4, 0));       // MUTE
             }
             a.removeFromTop (8);
             dbArea = a.removeFromBottom (16);
@@ -1260,12 +1300,20 @@ public:
         g.fillAll (bg);
         drawBox (g, boxIn, U ("ENTRADES: les entrades físiques de cada canal"), m32ui::input);
         drawBox (g, boxOut, U ("SORTIDES FÍSIQUES: què surt per cada una"), wingAccent);
+        drawBox (g, boxMon, U ("MONITOR: el que se sent als cascos (els SOLO o, sense cap solo, la font)"), soloCol);
+        if (monitorOuts (ses.model).isEmpty())
+        {
+            g.setColour (dimText); g.setFont (font (11.0f));
+            g.drawFittedText (U ("Encara no surt enlloc: tria MONITOR L i MONITOR R a dues sortides de dalt."), monNote, juce::Justification::centredLeft, 1);
+        }
     }
     void resized() override
     {
         auto r = getLocalBounds().reduced (8, 6);
         boxIn = r.removeFromLeft (r.getWidth() / 2 - 3);
         r.removeFromLeft (6);
+        boxMon = r.removeFromBottom (168);
+        r.removeFromBottom (6);
         boxOut = r;
         inView.setBounds (boxIn.reduced (8).withTrimmedTop (24));
         outView.setBounds (boxOut.reduced (8).withTrimmedTop (24));
@@ -1273,7 +1321,7 @@ public:
     }
     void sync() override
     {
-        std::string sig = std::to_string (ses.inChoices()) + "/" + std::to_string (ses.numOuts());
+        std::string sig = std::to_string (ses.inChoices()) + "/" + std::to_string (ses.outChoices());
         for (int id : ses.model.stripIds()) sig += "," + std::to_string (id) + ses.model.name (id) + (ses.model.stereo (id) ? "s" : "m");
         if (sig != built) { built = sig; rebuild(); }
         for (auto* b : bound) b->refresh();
@@ -1289,12 +1337,15 @@ public:
             if (! outBoxes[k]->isPopupActive()) outBoxes[k]->setSelectedId (sel, juce::dontSendNotification);
         }
         updating = false;
+        repaint (boxMon);
     }
 
 private:
     struct Code { int strip, tap, side; };
     void rebuild()
     {
+        for (auto& c : monComps) removeChildComponent (c.get());
+        monComps.clear();
         bound.clear(); inRows.clear(); inContent.removeAllChildren();
         outBoxes.clear(); outLabels.clear(); outContent.removeAllChildren(); codes.clear(); items.clear();
         juce::StringArray phys { U ("—") };
@@ -1316,6 +1367,8 @@ private:
             }
         }
         items.add (U ("—")); codes.push_back ({ -1, 0, 0 });
+        items.add ("MONITOR L"); codes.push_back ({ mixer::kMonitorId, mixer::TapPost, 0 });
+        items.add ("MONITOR R"); codes.push_back ({ mixer::kMonitorId, mixer::TapPost, 1 });
         for (int id : ses.model.stripIds())
         {
             const juce::String n = S (ses.model.name (id));
@@ -1327,7 +1380,7 @@ private:
             items.add (n + (st ? "  entrada L" : "  entrada")); codes.push_back ({ id, mixer::TapInput, 0 });
             if (st) { items.add (n + "  entrada R"); codes.push_back ({ id, mixer::TapInput, 1 }); }
         }
-        for (int k = 0; k < std::max (2, ses.numOuts()); ++k)
+        for (int k = 0; k < ses.outChoices(); ++k)
         {
             auto l = std::make_unique<juce::Label> (juce::String(), "OUT " + juce::String (k + 1));
             l->setColour (juce::Label::textColourId, dimText);
@@ -1346,6 +1399,29 @@ private:
             };
             outContent.addAndMakeVisible (*b);
             outBoxes.push_back (std::move (b));
+        }
+        // MONITOR: la font sense solo, PFL / AFL, EXCLUSIU, MONO, DIM i el nivell
+        {
+            const IdFn mon = [] { return mixer::kMonitorId; };
+            juce::StringArray srcNames { U ("—") };
+            std::vector<double> srcIds { -1.0 };
+            for (int id : ses.model.stripIds()) { srcNames.add (kindName (ses.model.kind (id)) + "  " + S (ses.model.name (id))); srcIds.push_back (id); }
+            const juce::StringArray taps { "pre", "post" }, tapNames { "PFL (pre-fader)", "AFL (post-fader)" };
+            auto add = [this] (std::unique_ptr<juce::Component> c)
+            {
+                if (auto* b = dynamic_cast<Bound*> (c.get())) bound.push_back (b);
+                addAndMakeVisible (*c);
+                monComps.push_back (std::move (c));
+            };
+            add (std::make_unique<MChoice> (ses, mon, "src", U ("FONT SENSE SOLO"), juce::StringArray(), srcIds, srcNames));
+            add (std::make_unique<MChoice> (ses, mon, "chTap", U ("SOLO DELS CANALS"), taps, std::vector<double> {}, tapNames));
+            add (std::make_unique<MChoice> (ses, mon, "busTap", U ("SOLO DE BUSOS · MAINS · MATRIUS"), taps, std::vector<double> {}, tapNames));
+            add (std::make_unique<MToggle> (ses, mon, "excl", "EXCLUSIU", soloCol));
+            add (std::make_unique<MToggle> (ses, mon, "mono", "MONO", soloCol));
+            add (std::make_unique<MToggle> (ses, mon, "dim", "DIM", wingAccent));
+            add (std::make_unique<MKnob> (ses, mon, "dimDb", "DIM", wingAccent, -40, 0, -20, "dB", false));
+            add (std::make_unique<MKnob> (ses, mon, "lvl", "NIVELL", soloCol, -60, 10, 0, "dB", false));
+            if (auto* b = dynamic_cast<juce::TextButton*> (monComps[3].get())) b->setTooltip (U ("Encendre un solo apaga els altres"));
         }
         layout();
     }
@@ -1370,8 +1446,22 @@ private:
             y += 30;
         }
         outContent.setSize (wo, y);
+        // MONITOR: els tres desplegables a dalt; els botons i els potenciòmetres a baix
+        if (monComps.size() >= 8)
+        {
+            auto a = boxMon.reduced (10).withTrimmedTop (22);
+            auto row = a.removeFromTop (42);
+            const int w = row.getWidth() / 3;
+            for (int k = 0; k < 3; ++k) monComps[(size_t) k]->setBounds (row.removeFromLeft (w).reduced (4, 0));
+            a.removeFromTop (6);
+            auto row2 = a.removeFromTop (64);
+            monNote = a;
+            for (int k = 3; k < 6; ++k) { monComps[(size_t) k]->setBounds (row2.removeFromLeft (92).withSizeKeepingCentre (84, 24)); row2.removeFromLeft (4); }
+            for (int k = 6; k < 8; ++k) { monComps[(size_t) k]->setBounds (row2.removeFromLeft (80)); row2.removeFromLeft (4); }
+        }
     }
-    juce::Rectangle<int> boxIn, boxOut;
+    juce::Rectangle<int> boxIn, boxOut, boxMon, monNote;
+    std::vector<std::unique_ptr<juce::Component>> monComps;
     juce::Viewport inView, outView;
     juce::Component inContent, outContent;
     std::vector<std::unique_ptr<juce::Component>> inRows;
@@ -1385,12 +1475,80 @@ private:
 };
 
 // ============================================================================================================
+// MONITOR (a la barra de dalt): SOLO (s'encén si n'hi ha algun; clic: els treu), DIM, el nivell, el mesurador i on surt
+// ============================================================================================================
+class MonitorBar : public juce::Component
+{
+public:
+    explicit MonitorBar (Session& s) : ses (s)
+    {
+        styleToggle (soloBtn, soloCol);
+        soloBtn.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
+        soloBtn.setClickingTogglesState (false);
+        soloBtn.onClick = [this] { ses.model.clearSolo(); ses.changed(); };
+        addAndMakeVisible (soloBtn);
+        addAndMakeVisible (dim);
+        addAndMakeVisible (lvl);
+        refresh();
+    }
+    void refresh()
+    {
+        const bool any = ses.model.anySolo();
+        soloBtn.setToggleState (any, juce::dontSendNotification);
+        soloBtn.setButtonText (any ? "SOLO " + juce::String ((int) ses.model.soloed().size()) : juce::String ("SOLO"));
+        soloBtn.setTooltip (any ? U ("Hi ha solos al monitor: clic per treure'ls tots") : U ("Cap solo: el monitor escolta la seva font (E/S → MONITOR)"));
+        dim.refresh(); lvl.refresh();
+        dest = monitorOuts (ses.model);
+        repaint();
+    }
+    void tick()
+    {
+        auto& m = ses.engine.monitorMeters();
+        holdL = std::max (takePeak (m.postL), holdL * 0.85f);
+        holdR = std::max (takePeak (m.postR), holdR * 0.85f);
+        repaint (meterArea);
+    }
+    void paint (juce::Graphics& g) override
+    {
+        g.setColour (dimText); g.setFont (font (10.0f, true));
+        g.drawText ("MON", labelArea, juce::Justification::centredRight);
+        drawMeterPair (g, meterArea.toFloat(), holdL, holdR, true, false);
+        g.setColour (dest.isEmpty() ? m32ui::mute : dimText); g.setFont (font (10.0f));
+        g.drawFittedText (dest.isEmpty() ? U ("sense sortida") : U ("→ ") + dest, destArea, juce::Justification::centredLeft, 1);
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        soloBtn.setBounds (r.removeFromLeft (70).reduced (0, 2));
+        r.removeFromLeft (4);
+        dim.setBounds (r.removeFromLeft (46).reduced (0, 2));
+        r.removeFromLeft (4);
+        labelArea = r.removeFromLeft (30);
+        r.removeFromLeft (4);
+        lvl.setBounds (r.removeFromLeft (120).reduced (0, 2));
+        r.removeFromLeft (3);
+        meterArea = r.removeFromLeft (12).reduced (0, 1);
+        r.removeFromLeft (6);
+        destArea = r;
+    }
+
+private:
+    Session& ses;
+    juce::TextButton soloBtn { "SOLO" };
+    MToggle dim { ses, [] { return mixer::kMonitorId; }, "dim", "DIM", wingAccent };
+    MLevel lvl { ses, [] { return mixer::kMonitorId; }, "lvl", soloCol };
+    juce::Rectangle<int> labelArea, meterArea, destArea;
+    juce::String dest;
+    float holdL = 0, holdR = 0;
+};
+
+// ============================================================================================================
 // La finestra: barra (nom, escena, CPU), pestanyes, botons per crear tires, i la pàgina
 // ============================================================================================================
 class MixerView : public juce::Component, private juce::Timer
 {
 public:
-    explicit MixerView (Session& s) : ses (s), cpu (s.dm, s.blockLoad)
+    explicit MixerView (Session& s) : ses (s), cpu (s.dm, s.blockLoad), mon (s)
     {
         setLookAndFeel (&laf);
         pages.push_back (std::make_unique<StripsPage> (s));
@@ -1417,6 +1575,7 @@ public:
             addButtons.push_back (std::move (b));
         }
         addAndMakeVisible (cpu);
+        addAndMakeVisible (mon);
         ses.onChanged = [this] { pendingSync = true; };
         setPage (0);
         startTimerHz (30);
@@ -1441,13 +1600,14 @@ public:
         g.setColour (dimText); g.setFont (font (11.0f));
         g.drawText (ses.sceneName() + (ses.unsaved ? U ("  (canvis sense desar)") : juce::String()) + U ("   ·   ") + juce::String ((int) ses.model.stripIds().size()) + " canals"
                     + U ("   ·   ") + juce::String (ses.sampleRate() / 1000.0, 1) + " kHz",
-                    92, 4, 600, 26, juce::Justification::centredLeft);
+                    92, 4, std::max (100, mon.getX() - 100), 26, juce::Justification::centredLeft);
     }
     void resized() override
     {
         auto r = getLocalBounds();
         auto top = r.removeFromTop (34);
         cpu.setBounds (top.removeFromRight (290).reduced (6, 3));
+        mon.setBounds (top.removeFromRight (360).reduced (6, 3));
         auto tabRow = r.removeFromTop (34).reduced (10, 3);
         for (int k = 0; k < 3; ++k) { tabs[k].setBounds (tabRow.removeFromLeft (106)); tabRow.removeFromLeft (4); }
         for (auto it = addButtons.rbegin(); it != addButtons.rend(); ++it) { (*it)->setBounds (tabRow.removeFromRight (96)); tabRow.removeFromRight (4); }
@@ -1457,13 +1617,15 @@ public:
 private:
     void timerCallback() override
     {
-        if (pendingSync) { pendingSync = false; pages[(size_t) page]->sync(); repaint (0, 0, getWidth() - 300, 34); }
+        if (pendingSync) { pendingSync = false; pages[(size_t) page]->sync(); mon.refresh(); repaint (0, 0, mon.getX(), 34); }
         pages[(size_t) page]->tick();
+        mon.tick();
     }
 
     Session& ses;
     m32ui::LookAndFeel laf;
     CpuMeter cpu;
+    MonitorBar mon;
     juce::TextButton tabs[3];
     std::vector<std::unique_ptr<Page>> pages;
     std::vector<std::unique_ptr<juce::TextButton>> addButtons;
@@ -1536,6 +1698,8 @@ public:
             m.addItem (14, "Afegeix un main");
             m.addSeparator();
             m.addItem (15, "Esborra el canal obert", ses->model.strip (ses->selected) != nullptr);
+            m.addSeparator();
+            m.addItem (16, "Treu tots els solos", ses->model.anySolo());
         }
         else if (idx == 2)
         {
@@ -1567,6 +1731,7 @@ public:
             case 13: s.selected = s.model.addStrip (Kind::Matrix, true); revealNew(); s.changed(); break;
             case 14: s.selected = s.model.addStrip (Kind::Main, true); revealNew(); s.changed(); break;
             case 15: s.model.removeStrip (s.selected); s.selected = -1; s.changed(); break;
+            case 16: s.model.clearSolo(); s.changed(); break;
             case 20:
             {
                 auto* sel = new juce::AudioDeviceSelectorComponent (s.dm, 0, mixer::Engine::kMaxPhys, 0, mixer::Engine::kMaxPhys, false, false, false, false);
@@ -1610,6 +1775,8 @@ private:
         m.setFlag (ids[1], "lc/on", true);
         m.setDynModel (ids[2], "dyn", "LA2A-C"); m.setFlag (ids[2], "dyn/on", true);
         m.setNum (ids[3], "fdr", -12); m.setNum (ids[4], "pan", -60); m.setFlag (ids[5], "mute", true);
+        m.setOut (2, mixer::kMonitorId, mixer::TapPost, 0); m.setOut (3, mixer::kMonitorId, mixer::TapPost, 1);
+        m.setSolo (ids[2], true);
         s.publishNow();
         MixerView v (s);
         v.setSize (1400, 820);

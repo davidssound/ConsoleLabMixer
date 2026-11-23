@@ -197,6 +197,98 @@ int main()
         CHECK (e2.latency() == wing::Fet1176Circuit::kLatency, "1176 (circuit) al COMP: %d mostres de latència compensades", e2.latency());
     }
 
+    std::printf ("--- Solo i monitor ---\n");
+    {
+        Model m; m.newScene (2);
+        const auto ids = m.stripIds();
+        const int main = ids[0], ch1 = ids[1], ch2 = ids[2];
+        const int bus = m.addStrip (Kind::Bus, true);              // (va al main)
+        m.addSend (ch2, bus, 0.0f, TapPost);
+        m.setOut (2, kMonitorId, TapPost, 0); m.setOut (3, kMonitorId, TapPost, 1);
+        CHECK (m.getNum (kMonitorId, "src", -9) == main && m.getText (kMonitorId, "chTap") == "pre" && m.getText (kMonitorId, "busTap") == "post"
+               && m.soloTap (ch1) == TapPre && m.soloTap (bus) == TapPost,
+               "escena nova: el monitor escolta el main; el solo dels canals és PFL, el dels busos AFL");
+        Engine e; e.prepare (48000);
+        Card c (512, 2, 4);
+        for (int i = 0; i < c.N; ++i) { c.in[0][(size_t) i] = 0.5f; c.in[1][(size_t) i] = 0.25f; }
+        auto run = [&] (int blocks = 3) { e.publish (m.state()); c.run (e, blocks); };
+        run();
+        CHECK (c.out[0].back() > 0.1f && near (c.out[2].back(), c.out[0].back(), 1e-6) && near (c.out[3].back(), c.out[1].back(), 1e-6),
+               "sense cap solo, el monitor = el main (%.4f %.4f)", c.out[2].back(), c.out[3].back());
+        m.setNum (ch1, "fdr", -144);
+        run();
+        const float mainL = c.out[0].back(), mainR = c.out[1].back();
+        m.setSolo (ch1, true); run();
+        CHECK (near (c.out[2].back(), 0.5, 1e-4) && near (c.out[3].back(), 0.5, 1e-4),
+               "SOLO del canal 1 (PFL): se sent amb el fader a baix, igual als dos costats (%.4f %.4f)", c.out[2].back(), c.out[3].back());
+        CHECK (c.out[0].back() == mainL && c.out[1].back() == mainR, "el solo no toca el main");
+        m.setSolo (ch2, true); run();
+        CHECK (near (c.out[2].back(), 0.75, 1e-4) && m.soloed().size() == 2, "dos solos se sumen (%.4f)", c.out[2].back());
+        m.setFlag (kMonitorId, "excl", true);
+        m.setSolo (bus, true); run();
+        const double busL = 0.25 * 0.70710678;                     // canal 2 (mono, al centre) -> bus estèreo
+        CHECK (m.soloed() == std::vector<int> ({ bus }) && near (c.out[2].back(), busL, 1e-4) && near (c.out[3].back(), busL, 1e-4),
+               "EXCLUSIU: el solo del bus apaga els altres; el bus en AFL (%.4f)", c.out[2].back());
+        m.setFlag (kMonitorId, "dim", true); run();
+        CHECK (near (c.out[2].back(), busL * 0.1, 1e-5), "DIM: -20 dB (%.5f)", c.out[2].back());
+        m.setFlag (kMonitorId, "dim", false); m.setNum (kMonitorId, "lvl", -6.0206); run();
+        CHECK (near (c.out[2].back(), busL * 0.5, 1e-5), "el nivell del monitor (-6 dB: %.4f)", c.out[2].back());
+        m.setNum (kMonitorId, "lvl", 0); m.setNum (bus, "pan", -100); run();
+        const float panL = c.out[2].back(), panR = c.out[3].back();
+        m.setFlag (kMonitorId, "mono", true); run();
+        CHECK (panR < 1e-6f && near (c.out[2].back(), 0.5 * panL, 1e-5) && near (c.out[3].back(), 0.5 * panL, 1e-5),
+               "MONO: (L+R)/2 als dos costats (%.4f %.4f)", c.out[2].back(), c.out[3].back());
+        m.setFlag (kMonitorId, "mono", false); m.setNum (bus, "pan", 0);
+        const uint64_t v1 = m.version();
+        m.clearSolo(); m.setSolo (ch1, true);
+        CHECK (m.version() == v1 && m.stateVersion() > v1, "els solos no canvien l'escena (no cal desar), però sí que fan un pla nou");
+        // treure el solo: rampa a zero en el primer tros (sense clic); el main (la font) és en silenci
+        m.setNum (main, "fdr", -144); run();
+        m.clearSolo(); run (1);
+        CHECK (c.out[2][0] > 0.45f && c.out[2][(size_t) Engine::kChunk] == 0.0f, "treure el solo: rampa a zero en un tros, sense clic (%.3f -> 0)", c.out[2][0]);
+        // no es desa; esborrar tires
+        m.setSolo (ch1, true);
+        Model m2;
+        CHECK (m2.load (m.save()) && ! m2.anySolo() && m2.getFlag (kMonitorId, "excl"), "el solo no es desa a l'escena (el monitor sí)");
+        m.removeStrip (ch1);
+        m.removeStrip (main);
+        CHECK (! m.anySolo() && m.getNum (kMonitorId, "src", -9) == -1 && m.findOut (2) != nullptr,
+               "esborrar una tira en treu el solo; esborrar el main deixa el monitor sense font (les sortides del monitor es queden)");
+    }
+    {
+        // latència: el monitor alineat amb el main, i els solos entre ells
+        Model m; m.newScene (2);
+        const auto ids = m.stripIds();
+        const int ch1 = ids[1], ch2 = ids[2];
+        auto& ins = *Model::node (m.strip (ch1), "ins");
+        wing::JValue slot; slot.type = wing::JValue::Object; slot.make ("type")->setString ("test");
+        ins.items.push_back (slot);
+        auto fake = std::make_shared<FakeInsert> (100, 1.0f);
+        InsertResolver res = [&] (int id, int k, const wing::JValue&) -> std::shared_ptr<InsertProcessor> { return id == ch1 && k == 0 ? fake : nullptr; };
+        m.setOut (2, kMonitorId, TapPost, 0);
+        Engine e; e.prepare (48000);
+        Card c (256, 2, 3);
+        auto peak = [&]
+        {
+            e.publish (m.state (res));
+            for (int b = 0; b < 4; ++b) c.run (e);                 // (que acabin les rampes i els retards)
+            c.in[0][10] = 1.0f; c.in[1][10] = 1.0f;
+            std::vector<float> L, M;
+            for (int b = 0; b < 2; ++b) { c.run (e); L.insert (L.end(), c.out[0].begin(), c.out[0].end()); M.insert (M.end(), c.out[2].begin(), c.out[2].end()); c.in[0][10] = c.in[1][10] = 0.0f; }
+            int pl = 0, pm = 0;
+            for (int i = 0; i < (int) L.size(); ++i) { if (std::abs (L[(size_t) i]) > std::abs (L[(size_t) pl])) pl = i; if (std::abs (M[(size_t) i]) > std::abs (M[(size_t) pm])) pm = i; }
+            return std::make_tuple (pl, pm, M[(size_t) pm]);
+        };
+        m.setSolo (ch2, true);
+        auto [pl, pm, v] = peak();
+        CHECK (pl == 110 && pm == 110 && e.latency() == 100, "solo del canal 2 (sense latència): al monitor, alineat amb el main (%d, %d)", pl, pm);
+        m.setSolo (ch1, true);
+        auto [pl2, pm2, v2] = peak();
+        CHECK (pl2 == 110 && pm2 == 110 && near (v2, 2.0, 1e-4) && e.latency() == 100,
+               "solos del canal 1 (100 mostres de latència) i 2: arriben junts (pic a %d, %.3f) i el main no canvia de latència", pm2, v2);
+        (void) v;
+    }
+
     std::printf ("--- En paral·lel: el mateix que en sèrie ---\n");
     {
         Model m; m.newScene (48);
@@ -261,6 +353,39 @@ int main()
         stop = true; audio.join();
         e.collect();
         CHECK (blocks.load() > 10, "300 canvis (crear i esborrar tires) mentre sona amb 2 fils: sense errors (%d blocs)", blocks.load());
+    }
+    {
+        // Retards de compensació mentre sona: la latència d'un insert creix (el retard es torna a fer més gran) i un
+        // envio retardat s'esborra i es torna a crear. El pla vell ha de seguir tenint els seus retards fins que es
+        // retira (amb -fsanitize=address, abans sortia "heap-use-after-free")
+        struct VarInsert : InsertProcessor { std::atomic<int> l { 100 }; void process (float*, float*, int) override {} int latency() const override { return l.load(); } };
+        Model m; m.newScene (2);
+        const auto ids = m.stripIds();
+        const int main = ids[0], ch1 = ids[1], ch2 = ids[2];
+        auto& ins = *Model::node (m.strip (ch1), "ins");
+        wing::JValue slot; slot.type = wing::JValue::Object; slot.make ("type")->setString ("test");
+        ins.items.push_back (slot);
+        auto var = std::make_shared<VarInsert>();
+        InsertResolver res = [&] (int id, int k, const wing::JValue&) -> std::shared_ptr<InsertProcessor> { return id == ch1 && k == 0 ? var : nullptr; };
+        Engine e; e.prepare (48000); e.publish (m.state (res));
+        std::atomic<bool> stop { false };
+        std::atomic<int> blocks { 0 };
+        std::thread audio ([&]
+        {
+            Card c (256, 2, 2);
+            for (auto& v : c.in) for (auto& x : v) x = 0.1f;
+            while (! stop.load()) { c.run (e); ++blocks; }
+        });
+        for (int k = 0; k < 2000; ++k)
+        {
+            var->l = (k % 2) ? 100 + 7 * k : 100;
+            if (k % 3 == 0) m.removeSend (ch2, main); else if (m.sendIndex (ch2, main) < 0) m.addSend (ch2, main);
+            e.publish (m.state (res));
+            if (k % 50 == 0) std::this_thread::sleep_for (std::chrono::milliseconds (1));
+        }
+        stop = true; audio.join();
+        e.collect();
+        CHECK (blocks.load() > 10, "2000 canvis de latència i d'envios retardats mentre sona: sense errors (%d blocs)", blocks.load());
     }
 
     std::printf ("--- Rendiment (informatiu) ---\n");
