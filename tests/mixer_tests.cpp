@@ -81,6 +81,21 @@ int main()
         CHECK (m.sendIndex (ch1, bus) < 0 && m.strip (bus) == nullptr, "esborrar un bus treu els envios que hi anaven");
         m.setDynModel (ch1, "dyn", "LA2A-C");
         CHECK (m.getText (ch1, "dyn/mdl") == "LA2A-C" && m.has (ch1, "dyn/peak") && ! m.has (ch1, "dyn/thr"), "COMP -> LA-2A (circuit): les seves claus");
+        // copiar i enganxar una secció (GATE, EQ, COMP) a una altra tira
+        {
+            Model o; o.newScene (2);
+            const auto v = mainFirst (o);
+            const int a = v[1], b = v[2], bus = o.addStrip (Kind::Bus, true);
+            o.setDynModel (a, "dyn", "LA2A-C"); o.setFlag (a, "dyn/on", true); o.setNum (a, "dyn/peak", 63);
+            o.setNum (a, "eq/bands/2/g", 4.5); o.setFlag (a, "gate/on", true); o.setNum (a, "gate/thr", -33);
+            for (const char* k : { "gate", "eq", "dyn" }) { CHECK (o.pasteSection (b, k, o.copySection (a, k)) && o.pasteSection (bus, k, o.copySection (a, k)), "enganxar %s", k); }
+            CHECK (o.getText (b, "dyn/mdl") == "LA2A-C" && o.getFlag (b, "dyn/on") && o.getNum (b, "dyn/peak", 0) == 63 && o.getNum (bus, "eq/bands/2/g", 0) == 4.5
+                   && o.getFlag (bus, "gate/on") && o.getNum (bus, "gate/thr", 0) == -33 && o.state().strips[(size_t) o.indexOf (b)].dyn.emulated,
+                   "copiar GATE, EQ i COMP d'un canal a un altre canal i a un bus: el model, l'ON i els valors");
+            wing::JValue bad; bad.type = wing::JValue::Object; bad.make ("mdl")->setString ("NO-HI-ES");
+            CHECK (! o.pasteSection (b, "dyn", bad) && ! o.pasteSection (b, "eq", bad) && ! o.pasteSection (b, "fdr", o.copySection (a, "dyn"))
+                   && o.getText (b, "dyn/mdl") == "LA2A-C", "no enganxa el que no és una secció vàlida (i no toca res)");
+        }
         // l'ordre: per grups (canals, busos, mains, matrius); dins del grup, el que triï l'usuari
         {
             Model o; o.newScene (3);
@@ -141,6 +156,7 @@ int main()
         // envio pre-fader a un bus: hi arriba encara que el fader del canal sigui a baix
         const int bus = m.addStrip (Kind::Bus, false);
         m.addSend (ch1, bus, 0.0f, TapPre);
+        m.setText (bus, "mode", "pre");                            // (el mode del bus mana: un bus nou és POST)
         m.setOut (3, bus, TapPost, 0);
         e.publish (m.state()); c.run (e, 2);
         CHECK (near (c.out[3].back(), 0.5 * 0.70710678, 1e-4), "envio pre-fader a un bus mono (%.4f)", c.out[3].back());
@@ -151,6 +167,48 @@ int main()
         Engine e2; e2.prepare (48000); e2.publish (s.state()); c.run (e2, 2);
         CHECK (near (c.out[0].back(), 0.5, 1e-4) && near (c.out[1].back(), 0.25, 1e-4) && s.getNum (sc, "in/r") == 1,
                "canal estèreo (entrades 1-2) al main: L i R per separat (%.4f %.4f)", c.out[0].back(), c.out[1].back());
+    }
+
+    std::printf ("--- Busos: PRE, POST o SUBGRUP (el mode del bus mana sobre tots els envios) ---\n");
+    {
+        Model m; m.newScene (2);
+        const auto ids = mainFirst (m);
+        const int main = ids[0], ch1 = ids[1], ch2 = ids[2];
+        const int bus = m.addStrip (Kind::Bus, true);                  // (el bus va al main)
+        CHECK (m.getText (bus, "mode") == "post" && m.busMode (bus) == TapPost, "un bus nou: POST");
+        m.removeSend (ch1, main); m.removeSend (ch2, main);            // els canals només arriben al main pel bus
+        m.addSend (ch1, bus, -20.0f, TapPre); m.addSend (ch2, bus, -20.0f, TapPost);    // (cada envio amb una presa diferent)
+        m.setNum (ch1, m.sendPath (ch1, bus) + "/pan", 50);
+        m.setNum (ch1, "fdr", -6.0206); m.setNum (ch1, "pan", -100);
+        m.setNum (ch2, "fdr", -144);
+        Engine e; e.prepare (48000);
+        Card c (512, 2, 2);
+        for (int i = 0; i < c.N; ++i) { c.in[0][(size_t) i] = 0.5f; c.in[1][(size_t) i] = 0.3f; }
+        auto run = [&] { e.publish (m.state()); c.run (e, 3); };
+        float gl, gr, ml, mr;
+        // SUBGRUP: tots dos post-fader a 0 dB i sense pan propi (el canal 2 té el fader a baix: no hi arriba)
+        m.setText (bus, "mode", "sub"); run();
+        const auto st = m.state();
+        const auto& s1 = st.strips[(size_t) m.indexOf (ch1)].sends[0];
+        CHECK (s1.tap == TapPost && s1.lvl == 0.0f && s1.pan == 0.0f && m.getNum (ch1, m.sendPath (ch1, bus) + "/lvl", 0) == -20.0,
+               "SUBGRUP: post a 0 dB i sense pan propi (el nivell de l'envio es guarda, però no hi compta)");
+        CHECK (near (c.out[0].back(), 0.25, 1e-4) && std::abs (c.out[1].back()) < 1e-6,
+               "SUBGRUP: manen el fader (-6 dB) i el pan (esquerra) del canal; el canal amb el fader a baix no hi arriba (%.4f %.4f)", c.out[0].back(), c.out[1].back());
+        // PRE: tots dos pre-fader, amb el nivell (-20 dB) i el pan de cada envio
+        m.setText (bus, "mode", "pre"); run();
+        wing::Engine::monoPan (50.0f, gl, gr); wing::Engine::monoPan (0.0f, ml, mr);
+        CHECK (near (c.out[0].back(), 0.1 * (0.5 * gl + 0.3 * ml), 1e-5), "PRE: tots els envios abans del fader, amb el seu nivell i pan, encara que l'envio digués POST (%.4f)", c.out[0].back());
+        // POST: tots dos post-fader
+        m.setText (bus, "mode", "post"); run();
+        wing::Engine::balance (50.0f, gl, gr);
+        CHECK (near (c.out[0].back(), 0.1 * 0.25 * gl, 1e-5), "POST: tots els envios després del fader, encara que l'envio digués PRE (%.4f)", c.out[0].back());
+        // escenes d'abans (sense "mode"): el que feien els envios
+        Model o;
+        o.load ("{\"type\":\"consolelab.mixer\",\"strips\":[{\"id\":1,\"kind\":\"ch\",\"sends\":[{\"to\":3,\"tap\":\"pre\"},{\"to\":4,\"tap\":\"sub\"},{\"to\":5,\"tap\":\"pre\"}]},"
+                "{\"id\":2,\"kind\":\"ch\",\"sends\":[{\"to\":3,\"tap\":\"pre\"},{\"to\":5,\"tap\":\"post\"}]},"
+                "{\"id\":3,\"kind\":\"bus\"},{\"id\":4,\"kind\":\"bus\"},{\"id\":5,\"kind\":\"bus\"},{\"id\":6,\"kind\":\"bus\"}],\"outs\":[]}");
+        CHECK (o.getText (3, "mode") == "pre" && o.getText (4, "mode") == "sub" && o.getText (5, "mode") == "post" && o.getText (6, "mode") == "post",
+               "una escena d'abans: el mode de cada bus surt dels envios que hi arribaven (tots PRE, algun SUB, barrejats, cap)");
     }
 
     std::printf ("--- Dinàmica als llocs GATE / COMP ---\n");

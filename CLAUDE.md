@@ -28,8 +28,8 @@ El projecte va sortir de `../M32Emu` (Console Lab: emulació de la Midas M32 i l
 ## Mapa del codi
 
 ```
-src/MixerMain.cpp      l'app: Session (model, motor, TaskPool, targeta, PluginRack), pàgines CANALS (bancs, ordre
-                       arrossegant), CANAL (ENTRADA, GATE, EQ, DINÀMICA, ENVIAMENTS, INSERTS, fader), E/S; menús;
+src/MixerMain.cpp      l'app: Session (model, motor, TaskPool, targeta, PluginRack), pàgines CANALS (bancs, ORDENA i
+                       arrossegar), CANAL (◀ ▶: canal anterior / següent; ENTRADA, GATE, EQ, DINÀMICA, ENVIAMENTS, INSERTS, fader), E/S; menús;
                        --shot carpeta (captures) i --plugin-selftest (AU d'Apple)
 src/PluginRack.h       plugins VST3 / AU: PluginInsert (mixer::InsertProcessor), estat a l'escena, latència, finestres
 src/PluginScan.h       Configuració → Cerca plugins...: fil a part, diu per on va (WaveShell, apartats)
@@ -69,7 +69,8 @@ Fils: després de tocar MixerEngine o TaskPool, passa també `mixer_tests` amb `
 Fet: canals sense límit, GATE / EQ / COMP, envios en graf lliure, E/S, latència compensada, càlcul en paral·lel,
 plugins VST3 / AU, aspecte de la WING (pàgines CANALS / CANAL / E/S, bancs, ordre per grups i arrossegant), escenes,
 solo i monitor (PFL / AFL, exclusiu, dim, mono; els solos no són de l'escena), efectes de la WING als inserts, fils en
-temps real al workgroup (actius segons l'escena), cerca de plugins pròpia.
+temps real al workgroup (actius segons l'escena), cerca de plugins pròpia, mode dels busos (PRE / POST / SUBGRUP),
+SOF als busos i matrius, copiar i enganxar GATE / EQ / COMP, ORDENA.
 
 Pendent: DCA, enllaç de faders, escenes amb noms, RTA a l'EQ, efectes de la M32 als inserts, paràmetres "especials"
 dels efectes a la finestra, proves amb UAD i Waves des de diversos fils (el David fa servir UADx).

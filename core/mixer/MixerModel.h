@@ -10,7 +10,9 @@
 //                   "ins": [ { "on": true, "type": "plugin", ... } ],    (l'app els omple; vegeu InsertResolver)
 //                          o { "on": true, "uid": ..., "type": "fx", "name": "Hall Reverb", "mdl": "HALL", "fxmix": 100, ...claus }
 //                   "mute": false, "fdr": 0, "pan": 0,
-//                   "sends": [ { "to": 9, "on": true, "lvl": 0, "tap": "in" | "pre" | "post", "pan": 0 } ] } ],
+//                   "sends": [ { "to": 9, "on": true, "lvl": 0, "tap": "in" | "pre" | "post", "pan": 0 } ],
+//                   "mode": "pre" | "post" | "sub" } ],     (només els busos) com hi arriben TOTS els envios: el mode del bus
+//                          mana sobre el "tap" de cada envio; "sub" (subgrup): post-fader i post-pan a 0 dB, només ON
 //     "outs": [ { "phys": 0, "strip": 9, "tap": "post", "side": "L" } ],  sortides físiques (0 = la 1; strip -2: el monitor)
 //     "mon": { "src": 1, "lvl": 0, "dim": false, "dimDb": -20, "mono": false, "excl": false,
 //              "chTap": "pre", "busTap": "post" } }          el monitor: la font sense solo, i PFL / AFL dels solos
@@ -23,6 +25,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 #include "MixerState.h"
@@ -93,6 +96,7 @@ public:
         if (root.child ("nextId") == nullptr || root.child ("nextId")->number() <= top) root.make ("nextId")->setNumber (top + 1);
         groupOrder();
         ensureMon();
+        busModes();
         solos.clear(); ++soloVer;
         changed();
         return true;
@@ -157,6 +161,7 @@ public:
         }
         s.make ("dyn");
         arr (s, "ins");
+        if (k == Kind::Bus) s.make ("mode")->setString ("post");
         s.make ("mute")->setBool (false);
         s.make ("fdr")->setNumber (0);
         s.make ("pan")->setNumber (0);
@@ -230,6 +235,15 @@ public:
         changed();
     }
 
+    // ---- Busos: com hi arriben els envios (PRE, POST o SUBGRUP) -----------------------------------------
+    // TapPre, TapPost o -1 = subgrup
+    static constexpr int kSub = -1;
+    int busMode (int id) const
+    {
+        const std::string m = getText (id, "mode");
+        return m == "pre" ? TapPre : m == "sub" ? kSub : TapPost;
+    }
+
     // ---- Valors d'una tira (camí: "fdr", "gate/thr", "eq/bands/2/g", "sends/0/lvl") ----------------------
     // (id = kMonitorId: els valors del monitor, "lvl", "dim", "src"...)
     bool has (int id, const std::string& path) const { return node (obj (id), path) != nullptr; }
@@ -267,6 +281,28 @@ public:
         slotModel (*v, code);
         v->make ("on")->setBool (on);
         changed();
+    }
+
+    // ---- Copiar i enganxar una secció d'una tira: "gate", "eq" o "dyn" (el model, l'ON i tots els valors) -------
+    static bool isSection (const std::string& key) { return key == "gate" || key == "eq" || key == "dyn"; }
+    JValue copySection (int id, const std::string& key) const
+    {
+        const JValue* v = isSection (key) ? node (strip (id), key) : nullptr;
+        return v != nullptr ? *v : JValue();
+    }
+    // Torna false si no es pot (la tira no hi és, o el que s'enganxa no és una secció d'aquesta mena)
+    bool pasteSection (int id, const std::string& key, const JValue& v)
+    {
+        JValue* s = strip (id);
+        if (s == nullptr || ! isSection (key) || v.type != JValue::Object) return false;
+        if (key == "eq" && (node (&v, "bands") == nullptr || node (&v, "bands")->type != JValue::Array)) return false;
+        const wing::DynModel* dm = key == "eq" ? nullptr : findDyn (text (&v, "mdl"));
+        if (key != "eq" && dm == nullptr) return false;
+        JValue* dst = s->make (key);
+        *dst = v;
+        if (dm != nullptr) fillParams (*dst, dm->params);              // (els valors que hi faltin, per defecte)
+        changed();
+        return true;
     }
 
     // ---- Inserts (plugins): el que l'app hi posa ("uid", "name", "desc", "state"...) ---------------------
@@ -388,6 +424,9 @@ public:
     MixState state (const InsertResolver& ins = {}) const
     {
         MixState st;
+        std::map<int, int> modes;                                // els busos: id -> mode
+        for (const auto& x : strips()->items)
+            if (text (&x, "kind") == "bus") { const int id = (int) num (&x, "id", 0); modes[id] = busMode (id); }
         for (const auto& x : strips()->items)
         {
             StripCfg c;
@@ -420,8 +459,15 @@ public:
             c.pan = (float) num (&x, "pan", 0);
             if (const JValue* s = node (&x, "sends"))
                 for (const auto& e : s->items)
-                    c.sends.push_back ({ (int) num (&e, "to", -1), e.child ("on") == nullptr || flag (&e, "on"), (float) num (&e, "lvl", 0),
-                                         tapOf (text (&e, "tap")), (float) num (&e, "pan", 0) });
+                {
+                    // a un bus, mana el mode del bus: PRE, POST o subgrup (post a 0 dB, sense pan propi)
+                    const int to = (int) num (&e, "to", -1);
+                    int tap = tapOf (text (&e, "tap"));
+                    bool sub = false;
+                    if (const auto it = modes.find (to); it != modes.end()) { sub = it->second == kSub; tap = sub ? TapPost : it->second; }
+                    c.sends.push_back ({ to, e.child ("on") == nullptr || flag (&e, "on"), sub ? 0.0f : (float) num (&e, "lvl", 0),
+                                         tap, sub ? 0.0f : (float) num (&e, "pan", 0) });
+                }
             // el que canvia el processat: tot menys els envios, el nom, el color, el fader, el pan, el mute i els inserts
             // (els plugins i els efectes es configuren sols; el motor llegeix la llista de c.ins a cada pla)
             JValue sig = x;
@@ -513,6 +559,22 @@ private:
         JValue* parent = sl == std::string::npos ? v : make (v, path.substr (0, sl));
         if (parent == nullptr || parent->type == JValue::Array) return nullptr;
         return parent->make (sl == std::string::npos ? path : path.substr (sl + 1));
+    }
+    // Els busos sense mode (escenes d'abans): el que feien els envios que hi arriben (tots PRE: PRE; algun "sub": SUBGRUP;
+    // si no, POST)
+    void busModes()
+    {
+        for (auto& x : strips()->items)
+        {
+            if (text (&x, "kind") != "bus" || x.child ("mode") != nullptr) continue;
+            const int id = (int) num (&x, "id", 0);
+            int n = 0, pre = 0, sub = 0;
+            for (const auto& y : strips()->items)
+                if (const JValue* sn = y.child ("sends"))
+                    for (const auto& e : sn->items)
+                        if ((int) num (&e, "to", -1) == id) { ++n; const std::string t = text (&e, "tap"); pre += t == "pre"; sub += t == "sub"; }
+            x.make ("mode")->setString (sub > 0 ? "sub" : n > 0 && pre == n ? "pre" : "post");
+        }
     }
     // Les tires per grups (canals, busos, mains, matrius), sense canviar l'ordre dins de cada grup
     void groupOrder()

@@ -11,8 +11,23 @@ els circuits del LA-2A i el 1176).
   inserts, mute, fader i pan. Als llocs GATE i COMP hi va qualsevol dels 32 models de dinàmica de la WING o els circuits
   (LA-2A i 1176). Es creen amb els botons de dalt (+ CANAL, + CANAL ST, + BUS, + MATRIU, + MAIN) o el menú Canal.
 - **Envios lliures:** qualsevol canal pot enviar a qualsevol altre (un canal a un bus, un bus a un altre bus, un main a
-  una matriu...), amb nivell, pan i presa (entrada, pre-fader o post-fader). No deixa fer bucles: la llista "+ Envia
-  a..." només mostra on es pot enviar.
+  una matriu...), amb nivell, pan i presa (entrada, pre-fader o post-fader). No deixa fer bucles: la llista "+ Envia a..." només
+  mostra on es pot enviar.
+- **Busos: PRE, POST o SUBGRUP.** A la pàgina d'un bus, ENTRADA → **ENVIOS AL BUS** tria com hi arriben **tots** els
+  envios: abans del fader, després, o com a **subgrup** (després del fader i del pan del canal, a 0 dB: sense nivell,
+  només ON). A les cel·les dels envios cap a un bus hi surt el mode del bus. Les escenes d'abans: el mode surt dels
+  envios que ja hi arribaven.
+- **SOF (Sends On Fader):** a la pàgina CANALS, el selector **SOF** (al costat d'ORDENA) tria un bus, un subgrup o una
+  matriu. Els faders de la pàgina passen a ser els nivells dels envios cap allà (en el seu color), i sota cada fader hi
+  ha un botó amb el nom del bus: encén o apaga l'envio, o el crea si encara no n'hi ha (a -oo). En un **subgrup**, els
+  faders queden bloquejats (són els dels canals) i només es fa servir el botó. El fader del bus o la matriu continua
+  sent el seu. "SOF: —" torna als faders normals.
+- **Els envios nous neixen a -oo** (des de "+ Envia a..." o des del SOF): els puges tu. (L'envio al main que es crea
+  amb cada canal nou va a 0 dB.)
+- **Copiar i enganxar GATE, EQ i COMP:** a la pàgina CANAL, les icones de dalt a la dreta de cada caixa. Copiar desa
+  tota la secció (el model, l'ON i els valors) al porta-retalls del Mac (serveix entre escenes); enganxar la posa a
+  aquest canal, a tots els canals, a tots els busos, a totes les tires o a una de concreta (si és a més d'una, ho
+  pregunta: no es pot desfer).
 - **Entrades i sortides:** cada canal tria les seves entrades físiques; la pàgina **E/S** diu què surt per cada sortida
   física: el post-fader (L o R) d'un canal, el pre-fader (sortida directa) o l'entrada.
 - **Inserts** (després del COMP, abans del fader), a la pàgina CANAL: ON, ▲ (l'ordre) i × (treure'l).
@@ -43,8 +58,10 @@ els circuits del LA-2A i el 1176).
 - L'aspecte és el de la WING: pàgines **CANALS** (mini-EQ, GATE / COMP / INS amb la reducció, pan, mute, fader i
   mesuradors; clic al nom: el canal), **CANAL** (ENTRADA, GATE i DINÀMICA amb la corba, EQ amb el gràfic, ENVIAMENTS,
   INSERTS i el fader) i **E/S**. A CANALS, els bancs **TOTS**, **CANALS**, **BUSOS** i **MAINS · MATRIUS**.
-- **L'ordre dels canals:** sempre per grups, **canals, busos, mains, matrius** (també a TOTS). Dins de cada grup,
-  arrossega el nom d'un canal a CANALS (una línia taronja diu on anirà), o ◀ ▶ a la pàgina CANAL.
+- **L'ordre dels canals:** sempre per grups, **canals, busos, mains, matrius** (també a TOTS). Per canviar-lo, encén
+  **ORDENA** a CANALS i arrossega el nom d'un canal dins del seu grup (una línia taronja diu on anirà). Amb ORDENA
+  apagat, el nom només obre el canal (no es pot desordenar per error).
+- A la pàgina CANAL, **◀ ▶** van al canal anterior o al següent.
 - **Escenes** `.clmix` (JSON): Arxiu → Escena nova, Obre, Desa, Desa com a. L'escena actual es desa sola i es torna
   a obrir en engegar. Configuració → Targeta de so.
 - **CPU** a la barra de dalt: ÀUDIO (de mitjana), BUFFER (el bloc més lent: al 100 % hi ha un tall), INTERF. (la

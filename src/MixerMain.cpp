@@ -371,6 +371,61 @@ struct MToggle : public juce::TextButton, public Bound
     Session& ses; IdFn id; std::string path;
 };
 
+// Botó petit amb una icona: copiar (dos fulls) o enganxar (un porta-retalls)
+struct IconButton : public juce::Button
+{
+    enum Icon { Copy, Paste };
+    IconButton (Icon i, juce::Colour c) : juce::Button ({}), icon (i), col (c) {}
+    void paintButton (juce::Graphics& g, bool over, bool down) override
+    {
+        auto r = getLocalBounds().toFloat().reduced (0.5f);
+        if (over || down) { g.setColour (col.withAlpha (down ? 0.35f : 0.2f)); g.fillRoundedRectangle (r, 3.0f); }
+        const auto c = isEnabled() ? (over ? col.brighter (0.3f) : col) : dimText.withAlpha (0.4f);
+        const auto a = r.withSizeKeepingCentre (12.0f, 13.0f);
+        g.setColour (c);
+        if (icon == Copy)
+        {
+            g.drawRoundedRectangle (a.getX(), a.getY(), 8.0f, 9.0f, 1.5f, 1.2f);                       // el full de darrere
+            const juce::Rectangle<float> front (a.getX() + 4.0f, a.getY() + 4.0f, 8.0f, 9.0f);
+            g.setColour (panel); g.fillRoundedRectangle (front, 1.5f);
+            g.setColour (c); g.drawRoundedRectangle (front, 1.5f, 1.2f);
+        }
+        else
+        {
+            g.drawRoundedRectangle (a.getX() + 0.5f, a.getY() + 2.0f, 11.0f, 11.0f, 1.5f, 1.2f);       // el porta-retalls
+            g.fillRoundedRectangle (a.getX() + 3.5f, a.getY(), 5.0f, 3.5f, 1.0f);                     // la pinça
+            g.drawLine (a.getX() + 3.0f, a.getY() + 7.0f, a.getX() + 9.0f, a.getY() + 7.0f, 1.0f);
+            g.drawLine (a.getX() + 3.0f, a.getY() + 9.5f, a.getX() + 9.0f, a.getY() + 9.5f, 1.0f);
+        }
+    }
+    Icon icon; juce::Colour col;
+};
+
+// El porta-retalls d'una secció (GATE, EQ, COMP): al del Mac, en JSON, perquè serveixi entre escenes i sessions
+//   { "type": "consolelab.mixer.section", "section": "dyn", "from": "Caixa", "data": { ...la secció... } }
+void copySectionToClipboard (const mixer::Model& m, int id, const std::string& key)
+{
+    wing::JValue v; v.type = wing::JValue::Object;
+    v.make ("type")->setString ("consolelab.mixer.section");
+    v.make ("section")->setString (key);
+    v.make ("from")->setString (m.name (id));
+    *v.make ("data") = m.copySection (id, key);
+    juce::SystemClipboard::copyTextToClipboard (S (wing::serialize (v)));
+}
+// La secció "key" del porta-retalls (false si n'hi ha cap)
+bool sectionFromClipboard (const std::string& key, wing::JValue& data, std::string& from)
+{
+    const std::string t = juce::SystemClipboard::getTextFromClipboard().toStdString();
+    if (t.find ("consolelab.mixer.section") == std::string::npos) return false;
+    wing::JValue v;
+    wing::Parser p (t);
+    if (! p.parse (v) || mixer::Model::text (&v, "type") != "consolelab.mixer.section" || mixer::Model::text (&v, "section") != key) return false;
+    const wing::JValue* d = v.child ("data");
+    if (d == nullptr || d->type != wing::JValue::Object) return false;
+    data = *d; from = mixer::Model::text (&v, "from");
+    return true;
+}
+
 // SOLO d'una tira (no és de l'escena: Model::setSolo)
 struct SoloButton : public juce::TextButton, public Bound
 {
@@ -489,7 +544,18 @@ public:
             bankBtn[k].onClick = [this, k] { bank = k; ses.settings->setValue ("mixerBank", k); sync(); };
             addAndMakeVisible (bankBtn[k]);
         }
-        hint.setText (U ("Arrossega el nom d'un canal per canviar-ne l'ordre; clic per obrir-lo."), juce::dontSendNotification);
+        // ORDENA: només amb aquest botó encès es pot canviar l'ordre arrossegant (si no, el nom només obre el canal)
+        styleToggle (orderBtn, wingAccent);
+        orderBtn.setTooltip (U ("Encès: arrossega el nom d'un canal per canviar-ne l'ordre (dins del seu grup)"));
+        orderBtn.onClick = [this] { ordering = orderBtn.getToggleState(); updateHint(); content.repaint(); for (auto& c : strips) c->repaint(); };
+        addAndMakeVisible (orderBtn);
+        // SOF (Sends On Fader): tria un bus (també els subgrups) o una matriu; els faders passen a ser els seus envios
+        sofBox.setTextWhenNothingSelected (U ("SOF: —"));
+        sofBox.setTooltip (U ("SOF (Sends On Fader): tria un bus o una matriu i els faders de la pàgina fan els envios que hi van. "
+                              "En un subgrup, els faders queden bloquejats i només s'encén o s'apaga l'envio."));
+        sofBox.onChange = [this] { if (! updatingSof) setSof (sofBox.getSelectedId() > 1 ? sofBox.getSelectedId() - 2 : -1); };
+        addAndMakeVisible (sofBox);
+        updateHint();
         hint.setFont (font (11.0f)); hint.setColour (juce::Label::textColourId, dimText);
         hint.setJustificationType (juce::Justification::centredRight);
         addAndMakeVisible (hint);
@@ -503,6 +569,11 @@ public:
         auto r = getLocalBounds().reduced (6, 4);
         auto row = r.removeFromTop (28);
         for (int k = 0; k < NumBanks; ++k) { bankBtn[k].setBounds (row.removeFromLeft (150)); row.removeFromLeft (4); }
+        row.removeFromLeft (8);
+        orderBtn.setBounds (row.removeFromLeft (96));
+        row.removeFromLeft (8);
+        sofBox.setBounds (row.removeFromLeft (200));
+        row.removeFromLeft (8);
         hint.setBounds (row);
         r.removeFromTop (4);
         view.setBounds (r);
@@ -535,10 +606,47 @@ public:
             }
             layout();
         }
+        // un SOF d'una tira que ja no hi és: s'apaga
+        if (sof >= 0 && ses.model.strip (sof) == nullptr) sof = -1;
+        fillSofBox();
+        updateHint();
         for (auto& c : strips) c->refresh();
     }
     void tick() override { for (auto& c : strips) c->tick(); }
     void setBank (int b) { bank = juce::jlimit (0, NumBanks - 1, b); sync(); }
+    // SOF: els faders de la pàgina són els envios a aquest bus o matriu (-1: cap)
+    void setSof (int target)
+    {
+        sof = target;
+        fillSofBox();
+        updateHint();
+        for (auto& c : strips) c->refresh();
+    }
+    // El selector del SOF: "—" i els busos (els subgrups, marcats) i les matrius. (id del desplegable = id de la tira + 2)
+    void fillSofBox()
+    {
+        updatingSof = true;
+        std::string sig;
+        for (int id : ses.model.stripIds())
+            if (const Kind k = ses.model.kind (id); k == Kind::Bus || k == Kind::Matrix) sig += std::to_string (id) + ses.model.name (id) + ses.model.getText (id, "mode") + ",";
+        if (sig != sofSig)
+        {
+            sofSig = sig;
+            sofBox.clear (juce::dontSendNotification);
+            sofBox.addItem (U ("SOF: — (faders normals)"), 1);
+            for (int id : ses.model.stripIds())
+            {
+                const Kind k = ses.model.kind (id);
+                if (k != Kind::Bus && k != Kind::Matrix) continue;
+                const bool sub = k == Kind::Bus && ses.model.getText (id, "mode") == "sub";
+                sofBox.addItem (U ("SOF: ") + S (ses.model.name (id)) + (sub ? U ("  (subgrup)") : k == Kind::Matrix ? U ("  (matriu)") : juce::String()), id + 2);
+            }
+        }
+        sofBox.setSelectedId (sof >= 0 ? sof + 2 : 1, juce::dontSendNotification);
+        sofBox.setColour (juce::ComboBox::backgroundColourId, sof >= 0 ? kindColour (ses.model.kind (sof)).withAlpha (0.45f) : panel);
+        updatingSof = false;
+    }
+    void setOrdering (bool on) { orderBtn.setToggleState (on, juce::dontSendNotification); ordering = on; updateHint(); for (auto& c : strips) c->repaint(); }
     // Un canal nou: si el banc d'ara no el mostra, el banc on surt
     void reveal (int id)
     {
@@ -549,6 +657,21 @@ public:
 
 private:
     static constexpr int kW = 86;
+    void updateHint()
+    {
+        if (sof >= 0 && ! ordering)
+        {
+            const bool sub = ses.model.kind (sof) == Kind::Bus && ses.model.getText (sof, "mode") == "sub";
+            hint.setText (sub ? U ("SOF ") + S (ses.model.name (sof)) + U (" (subgrup): el botó de sota encén o apaga l'envio; el fader és el del canal (bloquejat).")
+                              : U ("SOF ") + S (ses.model.name (sof)) + U (": els faders són els envios; el botó de sota els encén, apaga o crea (a -oo)."),
+                          juce::dontSendNotification);
+            hint.setColour (juce::Label::textColourId, kindColour (ses.model.kind (sof)));
+            return;
+        }
+        hint.setText (ordering ? U ("ORDENA: arrossega el nom d'un canal on vulguis (dins del seu grup). Torna a prémer ORDENA per acabar.")
+                               : U ("Clic al nom: obre el canal. Per canviar l'ordre, encén ORDENA."), juce::dontSendNotification);
+        hint.setColour (juce::Label::textColourId, ordering ? wingAccent : dimText);
+    }
     static int bankOf (Kind k) { return k == Kind::Channel ? Channels : k == Kind::Bus ? Buses : MainsMtx; }
     std::vector<int> visible() const
     {
@@ -607,7 +730,8 @@ private:
             fader.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
             fader.setRange (0.0, 1.0, 0.0);
             fader.setDoubleClickReturnValue (true, 0.75);
-            fader.onValueChange = [this] { if (! updating) { ses.model.setNum (id, "fdr", posToDb (fader.getValue())); ses.changed(); repaint (dbArea); } };
+            // el fader: el del canal o, amb un SOF encès, el nivell del seu envio a aquell bus o matriu (faderPath)
+            fader.onValueChange = [this] { if (! updating && ! faderPath.empty()) { ses.model.setNum (id, faderPath, posToDb (fader.getValue())); ses.changed(); repaint (dbArea); } };
             addAndMakeVisible (fader);
             pan.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
             pan.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
@@ -620,11 +744,55 @@ private:
             muteBtn.onClick = [this] { ses.model.setFlag (id, "mute", muteBtn.getToggleState()); ses.changed(); repaint(); };
             addAndMakeVisible (muteBtn);
             addAndMakeVisible (soloBtn);
+            // SOF: l'envio d'aquesta tira al bus o la matriu triats (encès / apagat; si no n'hi ha, el crea a -oo)
+            sendBtn.setClickingTogglesState (false);
+            sendBtn.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
+            sendBtn.onClick = [this]
+            {
+                const int t = sofTarget;
+                if (t < 0) return;
+                const int k = ses.model.sendIndex (id, t);
+                if (k < 0) { if (ses.model.canSend (id, t)) ses.model.addSend (id, t, -144.0f, mixer::TapPost); }   // (a -oo: el pujaràs tu)
+                else ses.model.setFlag (id, ses.model.sendPath (id, t) + "/on", ! ses.model.getFlag (id, ses.model.sendPath (id, t) + "/on"));
+                ses.changed();
+            };
+            addChildComponent (sendBtn);
         }
         void refresh()
         {
             updating = true;
-            if (! fader.isMouseButtonDown()) fader.setValue (dbToPos (ses.model.getNum (id, "fdr", 0)), juce::dontSendNotification);
+            // SOF: quin valor fa el fader i què diu el botó de l'envio
+            const int sof = page.sof;
+            const int before = sofTarget;
+            sofTarget = sof >= 0 && sof != id ? sof : -1;
+            sofSub = sofTarget >= 0 && ses.model.kind (sofTarget) == Kind::Bus && ses.model.getText (sofTarget, "mode") == "sub";
+            sending = sendOn = false;
+            locked = false;
+            if (sofTarget >= 0)
+            {
+                const int k = ses.model.sendIndex (id, sofTarget);
+                sending = k >= 0;
+                sendOn = sending && ses.model.getFlag (id, ses.model.sendPath (id, sofTarget) + "/on");
+                if (sofSub) { faderPath = "fdr"; locked = true; }                    // subgrup: el fader del canal, bloquejat
+                else faderPath = sending ? ses.model.sendPath (id, sofTarget) + "/lvl" : std::string();
+                const auto sc = kindColour (ses.model.kind (sofTarget));
+                styleToggle (sendBtn, sc);
+                sendBtn.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
+                sendBtn.setButtonText (S (ses.model.name (sofTarget)));
+                sendBtn.setToggleState (sendOn, juce::dontSendNotification);
+                const bool can = sending || ses.model.canSend (id, sofTarget);
+                sendBtn.setEnabled (can);
+                sendBtn.setTooltip (! can ? U ("No hi pot enviar (faria un bucle)")
+                                          : ! sending ? U ("No hi envia: clic per crear l'envio (a -oo; el puges amb el fader)")
+                                          : sendOn ? U ("Envio encès: clic per apagar-lo") : U ("Envio apagat: clic per encendre'l"));
+            }
+            else faderPath = "fdr";
+            sendBtn.setVisible (sofTarget >= 0);
+            fader.setEnabled (! faderPath.empty() && ! locked);
+            fader.setAlpha (faderPath.empty() ? 0.35f : locked ? 0.6f : 1.0f);
+            if (before != sofTarget) resized();
+            if (! fader.isMouseButtonDown())
+                fader.setValue (faderPath.empty() ? 0.0 : dbToPos (ses.model.getNum (id, faderPath, sofTarget >= 0 && ! locked ? -144 : 0)), juce::dontSendNotification);   // (sense envio: a baix)
             if (! pan.isMouseButtonDown()) pan.setValue (ses.model.getNum (id, "pan", 0), juce::dontSendNotification);
             muteBtn.setToggleState (ses.model.getFlag (id, "mute"), juce::dontSendNotification);
             soloBtn.refresh();
@@ -654,6 +822,14 @@ private:
             g.setColour (col);
             g.fillRoundedRectangle (getLocalBounds().toFloat().removeFromTop (3.0f), 1.5f);
             auto h = header;
+            if (page.ordering)
+            {
+                // (ORDENA: la vora del color de l'ordre i una nansa per arrossegar)
+                g.setColour (wingAccent.withAlpha (0.55f));
+                g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (1.0f), 5.0f, 1.2f);
+                g.setColour (wingAccent); g.setFont (font (12.0f, true));
+                g.drawText (U ("⇆"), header.withHeight (16).removeFromRight (14), juce::Justification::centred);
+            }
             g.setColour (text); g.setFont (font (11.0f, true));
             g.drawFittedText (S (ses.model.name (id)), h.removeFromTop (16), juce::Justification::centred, 1);
             g.setColour (col); g.setFont (font (10.0f));
@@ -665,9 +841,26 @@ private:
             g.drawText (src, info, juce::Justification::centred);
             paintMini (g);
             drawMeterPair (g, meterArea.toFloat(), hold, holdR, true, muteBtn.getToggleState());
-            drawFaderScale (g, fader);
-            g.setColour (text); g.setFont (font (10.0f));
-            g.drawText (dbText (posToDb (fader.getValue())), dbArea, juce::Justification::centred);
+            if (sofTarget >= 0)
+            {
+                // SOF: el fader és l'envio (el color del bus o la matriu); en un subgrup, el del canal, bloquejat
+                const auto sc = kindColour (ses.model.kind (sofTarget));
+                const bool live = sending && sendOn;
+                g.setColour (sc.withAlpha (live ? 0.16f : 0.05f));
+                g.fillRect (fader.getBounds().expanded (1, 2));
+                g.setColour (live ? sc : dimText); g.setFont (font (9.0f, true));
+                const juce::String t = ! sending ? U ("no hi envia")
+                                     : sofSub ? U ("SUBGRUP") + (sendOn ? juce::String() : U (" (OFF)"))
+                                     : dbText (posToDb (fader.getValue())) + (sendOn ? juce::String() : U (" (OFF)"));
+                g.drawFittedText (t, dbArea, juce::Justification::centred, 1);
+                drawFaderScale (g, fader);
+            }
+            else
+            {
+                drawFaderScale (g, fader);
+                g.setColour (text); g.setFont (font (10.0f));
+                g.drawText (dbText (posToDb (fader.getValue())), dbArea, juce::Justification::centred);
+            }
         }
         // La tira en petit: la corba d'EQ (amb els filtres) i GATE / COMP / INS
         void paintMini (juce::Graphics& g)
@@ -741,17 +934,22 @@ private:
             r.removeFromTop (3);
             muteBtn.setBounds (r.removeFromTop (22).reduced (2, 0));
             r.removeFromTop (6);
+            if (sofTarget >= 0) { sendBtn.setBounds (r.removeFromBottom (22).reduced (2, 0)); r.removeFromBottom (3); }   // (SOF: l'envio)
             dbArea = r.removeFromBottom (16);
             meterArea = r.removeFromRight (10);
             r.removeFromRight (1);
             fader.setBounds (r);
         }
-        // Clic al nom (o a la part de dalt): obre el canal. Arrossegar-lo: el canvia de lloc.
+        // Clic al nom (o a la part de dalt): obre el canal. Amb ORDENA encès, arrossegar-lo el canvia de lloc.
         bool onTop (juce::Point<int> p) const { return header.contains (p) || info.contains (p) || eqArea.contains (p) || flagArea.contains (p); }
         void mouseDown (const juce::MouseEvent& e) override { pressed = onTop (e.getPosition()); dragging = false; }
+        void mouseMove (const juce::MouseEvent& e) override
+        {
+            setMouseCursor (page.ordering && onTop (e.getPosition()) ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::NormalCursor);
+        }
         void mouseDrag (const juce::MouseEvent& e) override
         {
-            if (! pressed) return;
+            if (! pressed || ! page.ordering) return;
             if (! dragging && e.getDistanceFromDragStart() < 8) return;
             dragging = true;
             setMouseCursor (juce::MouseCursor::DraggingHandCursor);
@@ -776,6 +974,10 @@ private:
         juce::Slider fader, pan;
         juce::TextButton muteBtn { "MUTE" };
         SoloButton soloBtn { ses, [this] { return id; } };
+        juce::TextButton sendBtn;                                 // (SOF) l'envio a la tira triada: ON / OFF, o crear-lo
+        int sofTarget = -1;                                       // (SOF d'una altra tira: el fader és l'envio a aquesta)
+        bool sofSub = false, sending = false, sendOn = false, locked = false;
+        std::string faderPath = "fdr";                            // buit: la tira no hi envia (fader apagat)
         juce::Rectangle<int> header, info, eqArea, flagArea, meterArea, dbArea;
         float hold = 0, holdR = 0, dynGr = 0, gateGr = 0;
         bool updating = false, pressed = false, dragging = false;
@@ -783,6 +985,12 @@ private:
 
     int bank = All;
     juce::TextButton bankBtn[NumBanks];
+    juce::TextButton orderBtn { "ORDENA" };
+    bool ordering = false;
+    int sof = -1;
+    juce::ComboBox sofBox;
+    std::string sofSig;
+    bool updatingSof = false;
     juce::Label hint;
     juce::Viewport view;
     Content content;
@@ -800,19 +1008,33 @@ public:
     {
         stripBox.onChange = [this] { const int id = stripBox.getSelectedId(); if (id > 0 && id != ses.selected) ses.select (id); };
         addAndMakeVisible (stripBox);
-        // ◀ ▶: el canal obert, un lloc abans o després (l'ordre de la pàgina CANALS)
+        // ◀ ▶: el canal anterior o el següent (l'ordre de la pàgina CANALS). L'ordre es canvia a CANALS amb ORDENA.
         for (int k = 0; k < 2; ++k)
         {
             moveBtn[k].setButtonText (U (k == 0 ? "◀" : "▶"));
-            moveBtn[k].setTooltip (U (k == 0 ? "Mou el canal un lloc a l'esquerra" : "Mou el canal un lloc a la dreta"));
+            moveBtn[k].setTooltip (U (k == 0 ? "El canal anterior" : "El canal següent"));
             moveBtn[k].onClick = [this, k]
             {
-                const int id = cur();
-                if (id < 0) return;
-                ses.model.moveStrip (id, ses.model.indexOf (id) + (k == 0 ? -1 : 1));
-                ses.changed();
+                const auto ids = ses.model.stripIds();
+                const int i = ses.model.indexOf (cur()) + (k == 0 ? -1 : 1);
+                if (cur() < 0 || i < 0 || i >= (int) ids.size()) return;
+                ses.select (ids[(size_t) i]);
             };
             addAndMakeVisible (moveBtn[k]);
+        }
+        // copiar / enganxar GATE, EQ i COMP (a la capçalera de cada caixa)
+        for (int k = 0; k < 3; ++k)
+        {
+            const juce::Colour c = k == 0 ? m32ui::gate : k == 1 ? m32ui::eq : m32ui::dyn;
+            const juce::String what = sectionName (k);
+            copyBtn[k] = std::make_unique<IconButton> (IconButton::Copy, c);
+            pasteBtn[k] = std::make_unique<IconButton> (IconButton::Paste, c);
+            copyBtn[k]->setTooltip (U ("Copia el ") + what + U (" d'aquest canal (el model, l'ON i tots els valors)"));
+            pasteBtn[k]->setTooltip (U ("Enganxa el ") + what + U (" copiat: a aquest canal o a uns altres"));
+            copyBtn[k]->onClick = [this, k] { if (cur() >= 0) copySectionToClipboard (ses.model, cur(), sectionKey (k)); };
+            pasteBtn[k]->onClick = [this, k] { pasteMenu (k); };
+            addChildComponent (*copyBtn[k]);
+            addChildComponent (*pasteBtn[k]);
         }
         title.setFont (font (16.0f, true));
         addAndMakeVisible (title);
@@ -922,6 +1144,15 @@ public:
         boxFader = r.removeFromRight (120);  r.removeFromRight (6);
         boxIns = r.removeFromRight (300);    r.removeFromRight (6);
         boxSend = r;
+        // les icones de copiar i enganxar, a dalt a la dreta de GATE, EQ i DINÀMICA
+        const juce::Rectangle<int>* boxes[3] = { &boxGate, &boxEq, &boxDyn };
+        for (int k = 0; k < 3; ++k)
+        {
+            auto h = boxes[k]->reduced (6, 3).removeFromTop (20);
+            pasteBtn[k]->setBounds (h.removeFromRight (22));
+            h.removeFromRight (2);
+            copyBtn[k]->setBounds (h.removeFromRight (22));
+        }
         layoutContent();
     }
 
@@ -1012,6 +1243,9 @@ private:
             for (int id : ses.model.stripIds()) stripBox.addItem (kindName (ses.model.kind (id)) + "  " + S (ses.model.name (id)), id);
         }
         stripBox.setSelectedId (cur() > 0 ? cur() : 0, juce::dontSendNotification);
+        const int i = ses.model.indexOf (cur()), n = (int) ses.model.stripIds().size();
+        moveBtn[0].setEnabled (i > 0);
+        moveBtn[1].setEnabled (i >= 0 && i < n - 1);
     }
 
     std::string structure() const
@@ -1020,7 +1254,8 @@ private:
         if (id < 0) return "-";
         std::string s = std::to_string (id) + "|" + ses.model.getText (id, "gate/mdl") + "|" + ses.model.getText (id, "dyn/mdl") + "|"
                       + (ses.model.stereo (id) ? "st" : "mono") + "|" + std::to_string (ses.inChoices()) + "|" + std::to_string (ses.rack->known.getNumTypes());
-        for (int t : ses.model.sendTargets (id)) s += "," + std::to_string (t) + ses.model.name (t);
+        for (int t : ses.model.sendTargets (id)) s += "," + std::to_string (t) + ses.model.name (t) + ses.model.getText (t, "mode");
+        s += "|" + ses.model.getText (id, "mode");
         for (int o : ses.model.stripIds()) s += ";" + std::to_string (o) + (ses.model.canSend (id, o) ? "y" : "n");
         for (int k = 0; k < ses.model.insertCount (id); ++k) s += "/" + ses.model.getText (id, "ins/" + std::to_string (k) + "/uid");
         return s;
@@ -1086,12 +1321,13 @@ private:
     void rebuild()
     {
         bound.clear(); comps.clear();
-        for (auto* g : { &gIn, &gGateHead, &gGate, &gEqHead, &gEq, &gDynHead, &gDyn, &gSend, &gIns, &gInsAdd, &gFader }) g->clear();
-        addSendBox = addPluginBtn = addFxBtn = nullptr;
+        for (auto* g : { &gIn, &gGateHead, &gGate, &gEqHead, &gEq, &gDynHead, &gDyn, &gSend, &gIns, &gInsAdd, &gFader, &gBus }) g->clear();
+        addSendBox = addPluginBtn = addFxBtn = busModeBox = nullptr;
         for (auto* c : std::initializer_list<juce::Component*> { &gateGraph, &dynGraph, &eqGraph, &fader, &stereoBtn }) removeChildComponent (c);
         insNote.clear();
         const int id = cur();
         for (auto* c : std::initializer_list<juce::Component*> { &title, &nameEd, &delBtn, &moveBtn[0], &moveBtn[1] }) c->setVisible (id >= 0);
+        for (int k = 0; k < 3; ++k) { copyBtn[k]->setVisible (id >= 0); pasteBtn[k]->setVisible (id >= 0); }
         if (id >= 0)
         {
             // ENTRADA
@@ -1105,6 +1341,15 @@ private:
             own (std::make_unique<MKnob> (ses, idFn(), "trim", "TRIM", m32ui::input, -24, 24, 0, "dB", false), gIn);
             own (std::make_unique<MKnob> (ses, idFn(), "lc/f", "LO CUT", m32ui::input, 20, 1000, 80, "Hz", true), gIn);
             own (std::make_unique<MKnob> (ses, idFn(), "hc/f", "HI CUT", m32ui::input, 1000, 20000, 18000, "Hz", true), gIn);
+            // un bus: com hi arriben TOTS els envios (com el mode dels busos de la WING)
+            if (ses.model.kind (id) == Kind::Bus)
+            {
+                auto mb = std::make_unique<MChoice> (ses, idFn(), "mode", U ("ENVIOS AL BUS"), juce::StringArray { "pre", "post", "sub" },
+                                                     std::vector<double> {}, juce::StringArray { "PRE (pre-fader)", "POST (post-fader)", "SUBGRUP (sense nivell)" });
+                mb->box.setTooltip (U ("Tots els envios que arriben a aquest bus: abans del fader, després, o com a subgrup "
+                                   "(després del fader i del pan, a 0 dB: només ON)"));
+                busModeBox = own (std::move (mb), gBus);
+            }
             // GATE i DINÀMICA
             dynControls ("gate", m32ui::gate, gGateHead, gGate);
             addAndMakeVisible (gateGraph);
@@ -1130,8 +1375,32 @@ private:
                 name->setTooltip (U ("Obre ") + S (ses.model.name (t)));
                 name->onClick = [this, t] { juce::MessageManager::callAsync ([this, t] { ses.select (t); }); };
                 own (std::move (name), gSend);
-                own (std::make_unique<MLevel> (ses, idFn(), p + "/lvl", kc), gSend);
-                own (std::make_unique<MChoice> (ses, idFn(), p + "/tap", juce::String(), juce::StringArray { "in", "pre", "post" }, std::vector<double> {}, juce::StringArray { "IN", "PRE", "POST" }), gSend);
+                // a un bus, mana el mode del bus (PRE, POST o SUBGRUP: post-fader i post-pan a 0 dB, sense nivell, només ON);
+                // a la resta, cada envio tria IN, PRE o POST
+                const bool toBus = ses.model.kind (t) == Kind::Bus;
+                const std::string mode = toBus ? ses.model.getText (t, "mode") : std::string();
+                if (mode == "sub")
+                {
+                    auto l = std::make_unique<juce::Label> (juce::String(), U ("SUBGRUP · 0 dB"));
+                    l->setJustificationType (juce::Justification::centred);
+                    l->setFont (font (11.0f, true));
+                    l->setColour (juce::Label::textColourId, kc);
+                    l->setColour (juce::Label::outlineColourId, kc.withAlpha (0.5f));
+                    l->setTooltip (U ("Subgrup: hi va el canal després del fader i del pan, a 0 dB. El nivell el porta el fader del canal."));
+                    own (std::move (l), gSend);
+                }
+                else own (std::make_unique<MLevel> (ses, idFn(), p + "/lvl", kc), gSend);
+                if (toBus)
+                {
+                    auto l = std::make_unique<juce::Label> (juce::String(), mode == "sub" ? U ("SUB") : mode == "pre" ? U ("PRE") : U ("POST"));
+                    l->setJustificationType (juce::Justification::centred);
+                    l->setFont (font (11.0f, true));
+                    l->setColour (juce::Label::textColourId, dimText);
+                    l->setTooltip (U ("El mode el tria el bus (a la pàgina del bus: ENVIOS AL BUS)"));
+                    own (std::move (l), gSend);
+                }
+                else own (std::make_unique<MChoice> (ses, idFn(), p + "/tap", juce::String(), juce::StringArray { "in", "pre", "post" },
+                                                     std::vector<double> {}, juce::StringArray { "IN", "PRE", "POST" }), gSend);
                 own (std::make_unique<MToggle> (ses, idFn(), p + "/on", "ON", kc), gSend);
                 auto rm = std::make_unique<juce::TextButton> (U ("×"));
                 rm->setTooltip (U ("Treu l'envio"));
@@ -1145,7 +1414,8 @@ private:
                     if (ses.model.canSend (id, o)) box->addItem (kindName (ses.model.kind (o)) + "  " + S (ses.model.name (o)), o);
                 if (box->getNumItems() == 0) box->setTextWhenNothingSelected (U ("(cap canal on enviar sense fer un bucle)"));
                 auto* b = box.get();
-                box->onChange = [this, b, id] { const int to = b->getSelectedId(); juce::MessageManager::callAsync ([this, id, to] { ses.model.addSend (id, to, 0.0f, mixer::TapPost); ses.changed(); }); };
+                // (un envio nou neix a -oo: el puges tu)
+                box->onChange = [this, b, id] { const int to = b->getSelectedId(); juce::MessageManager::callAsync ([this, id, to] { ses.model.addSend (id, to, -144.0f, mixer::TapPost); ses.changed(); }); };
                 addSendBox = own (std::move (box), gSend);
             }
             // INSERTS: plugins (ON, nom -> finestra, amunt, treu) i "+ PLUGIN"
@@ -1201,6 +1471,57 @@ private:
             curves();
         }
         layoutContent();
+    }
+
+    // ---- Copiar i enganxar GATE (0), EQ (1) i COMP (2) ---------------------------------------------------
+    static std::string sectionKey (int k) { return k == 0 ? "gate" : k == 1 ? "eq" : "dyn"; }
+    static juce::String sectionName (int k) { return k == 0 ? juce::String ("GATE") : k == 1 ? juce::String ("EQ") : juce::String ("COMP"); }
+    void pasteMenu (int k)
+    {
+        const std::string key = sectionKey (k);
+        wing::JValue data; std::string from;
+        juce::PopupMenu m;
+        if (! sectionFromClipboard (key, data, from))
+        {
+            m.addItem (1, U ("No hi ha cap ") + sectionName (k) + U (" copiat: copia'l amb la icona del costat"), false);
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (pasteBtn[k].get()));
+            return;
+        }
+        juce::String what = sectionName (k);
+        if (key != "eq") if (const auto* dm = mixer::findDyn (mixer::Model::text (&data, "mdl"))) what += U (" · ") + S (dm->name);
+        m.addSectionHeader (what + U (" de ") + S (from));
+        const auto ids = ses.model.stripIds();
+        std::vector<int> chans, buses;
+        for (int id : ids) { if (ses.model.kind (id) == Kind::Channel) chans.push_back (id); if (ses.model.kind (id) == Kind::Bus) buses.push_back (id); }
+        m.addItem (1, U ("Enganxa'l a ") + S (ses.model.name (cur())));
+        m.addSeparator();
+        m.addItem (2, U ("A tots els canals (") + juce::String ((int) chans.size()) + ")", ! chans.empty());
+        m.addItem (3, U ("A tots els busos (") + juce::String ((int) buses.size()) + ")", ! buses.empty());
+        m.addItem (4, U ("A totes les tires (") + juce::String ((int) ids.size()) + ")");
+        juce::PopupMenu one;
+        for (size_t i = 0; i < ids.size(); ++i) one.addItem (100 + (int) i, kindName (ses.model.kind (ids[i])) + "  " + S (ses.model.name (ids[i])));
+        m.addSubMenu (U ("A una tira"), one);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (pasteBtn[k].get()), [this, key, data, what, ids, chans, buses] (int r)
+        {
+            std::vector<int> to;
+            if (r == 1) to = { cur() };
+            else if (r == 2) to = chans;
+            else if (r == 3) to = buses;
+            else if (r == 4) to = ids;
+            else if (r >= 100 && r - 100 < (int) ids.size()) to = { ids[(size_t) r - 100] };
+            if (to.empty()) return;
+            auto apply = [this, key, data, to]
+            {
+                for (int id : to) ses.model.pasteSection (id, key, data);
+                ses.changed();
+            };
+            if (to.size() == 1) { apply(); return; }
+            // a moltes tires alhora: primer ho pregunta (no es pot desfer)
+            juce::AlertWindow::showOkCancelBox (juce::MessageBoxIconType::QuestionIcon, U ("Enganxar a ") + juce::String ((int) to.size()) + U (" tires"),
+                                                U ("Es canviarà el ") + what + U (" de ") + juce::String ((int) to.size()) + U (" tires. No es pot desfer."),
+                                                U ("Enganxa"), U ("Cancel·la"), nullptr,
+                                                juce::ModalCallbackFunction::create ([apply] (int ok) { if (ok != 0) apply(); }));
+        });
     }
 
     // Els efectes nostres, per famílies (com la pàgina d'efectes de la WING)
@@ -1285,6 +1606,8 @@ private:
             a.removeFromTop (6);
             std::vector<juce::Component*> kn (gIn.begin() + (long) k, gIn.end());
             grid (kn, a.removeFromTop (64), 3, 64);
+            a.removeFromTop (10);
+            if (busModeBox != nullptr) busModeBox->setBounds (a.removeFromTop (42));
         }
         // GATE / DINÀMICA: el botó i el model a dalt, el gràfic al mig, els controls a baix
         auto dynBox = [] (juce::Rectangle<int> box, std::vector<juce::Component*>& head, std::vector<juce::Component*>& knobs, DynGraph& gph, int cols)
@@ -1390,6 +1713,7 @@ private:
 
     juce::ComboBox stripBox;
     juce::TextButton moveBtn[2];
+    std::unique_ptr<IconButton> copyBtn[3], pasteBtn[3];
     juce::Label title;
     juce::TextEditor nameEd;
     juce::TextButton stereoBtn, delBtn;
@@ -1401,10 +1725,11 @@ private:
     mixer::DynSlotCfg gateCfg, dynCfg;
     std::vector<std::unique_ptr<juce::Component>> comps;
     std::vector<Bound*> bound;
-    std::vector<juce::Component*> gIn, gGateHead, gGate, gEqHead, gEq, gDynHead, gDyn, gSend, gIns, gInsAdd, gFader;
+    std::vector<juce::Component*> gIn, gGateHead, gGate, gEqHead, gEq, gDynHead, gDyn, gSend, gIns, gInsAdd, gFader, gBus;
     juce::Component* addSendBox = nullptr;
     juce::Component* addPluginBtn = nullptr;
     juce::Component* addFxBtn = nullptr;
+    juce::Component* busModeBox = nullptr;
     juce::Rectangle<int> boxIn, boxGate, boxEq, boxDyn, boxSend, boxIns, boxFader, meterArea, dbArea, insNoteArea;
     juce::String insNote;
     std::string built, comboSig;
@@ -1863,6 +2188,8 @@ public:
     void step() { pendingSync = true; timerCallback(); }       // (les captures: sense esperar el temporitzador)
     void revealNew() { if (auto* sp = dynamic_cast<StripsPage*> (pages[0].get())) sp->reveal (ses.selected); }
     void setBank (int b) { if (auto* sp = dynamic_cast<StripsPage*> (pages[0].get())) sp->setBank (b); }
+    void setOrdering (bool on) { if (auto* sp = dynamic_cast<StripsPage*> (pages[0].get())) sp->setOrdering (on); }
+    void setSof (int target) { if (auto* sp = dynamic_cast<StripsPage*> (pages[0].get())) sp->setSof (target); }
 
     void paint (juce::Graphics& g) override
     {
@@ -2088,6 +2415,17 @@ private:
         };
         s.selected = ids[1];
         v.setPage (0); v.setBank (0); snap ("mixer_canals");
+        v.setOrdering (true); snap ("mixer_canals_ordena"); v.setOrdering (false);
+        v.setSof (bus); snap ("mixer_canals_sof");
+        {
+            const int sub = m.addStrip (Kind::Bus, true);
+            m.setText (sub, "name", "SUBGRUP BAT."); m.setText (sub, "mode", "sub");
+            m.addSend (ids[1], sub, -144.0f); m.addSend (ids[2], sub, -144.0f); m.setFlag (ids[2], m.sendPath (ids[2], sub) + "/on", false);
+            s.publishNow(); v.step();
+            v.setSof (sub); snap ("mixer_canals_sof_subgrup");
+            m.removeStrip (sub); s.publishNow();
+        }
+        v.setSof (-1);
         v.setBank (2); snap ("mixer_canals_busos");
         v.setBank (0);
         v.setPage (1); snap ("mixer_canal");

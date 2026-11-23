@@ -27,7 +27,9 @@ de `wingdyn/` o un circuit de Console Lab (LA-2A i 1176), amb les mateixes claus
 ## Envios (graf lliure)
 
 Un envio va d'una tira a una altra, amb nivell, pan, ON i presa: **in** (després del guany d'entrada), **pre**
-(abans del fader) o **post**. Es pot enviar de qualsevol tira a qualsevol altra mentre no faci un bucle: el model no
+(abans del fader) o **post**. Als **busos** mana el mode del bus (`"mode"`: `pre`, `post` o `sub`, `Model::busMode`)
+sobre el `tap` de cada envio; `sub` (subgrup) va al motor com a post a 0 dB i sense pan (el `lvl` i el `pan` de l'envio
+es guarden, per si el bus torna a PRE o POST). Les escenes sense `"mode"`: `busModes()` el treu dels envios. Es pot enviar de qualsevol tira a qualsevol altra mentre no faci un bucle: el model no
 ho deixa (`canSend`), i el motor descarta el que en faci un. Mono / estèreo: a una tira mono hi arriba (L+R)/2; d'una
 presa mono a una tira estèreo, pan de potència constant; d'estèreo a estèreo, balanç.
 
@@ -72,6 +74,12 @@ Les sortides físiques s'alineen al senyal que arriba més tard (`Engine::latenc
   el temps real (`THREAD_TIME_CONSTRAINT_POLICY` amb el període de la targeta) i l'uneix al workgroup de la targeta.
   Mesurat (96 kHz / 64, una escena de 22 tires amb 4 plugins): el pitjor bloc passa de 50-230 % (8 fils normals) a
   30-45 %.
+
+## Copiar i enganxar seccions
+
+`copySection` / `pasteSection` (`"gate"`, `"eq"`, `"dyn"`): tota la secció (model, ON, valors). `pasteSection` no
+enganxa el que no és vàlid (un model de dinàmica que no existeix, una EQ sense bandes) i omple els valors que hi faltin.
+L'app la passa pel porta-retalls del Mac en JSON (`consolelab.mixer.section`).
 
 ## Efectes nostres (inserts)
 
