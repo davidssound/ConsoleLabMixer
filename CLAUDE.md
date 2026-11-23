@@ -1,0 +1,67 @@
+# CLAUDE.md — Console Lab Mixer
+
+Context per a Claude Code. El README.md és el manual per a l'usuari; aquest fitxer explica com treballem.
+
+## Qui i com
+
+- L'usuari és el David. Té més de 20 anys de tècnic de so i ha estat professor de so. Programa amb ajuda d'IA.
+  Compila al **Mac** (Apple Silicon, JUCE **8.0.13**, Xcode: `./fer.sh` o `cmake --build build`) i obre la versió Debug
+  (el nostre codi va amb -O3 també en Debug: `CLMIXER_FAST_DEBUG`).
+- **Respon sempre en català.** També van en català els comentaris del codi, els textos de la interfície, els
+  missatges de les proves i els README.
+  - Textos amb accents a la interfície: `U ("...")` o `juce::String::fromUTF8`. Mai un literal pla dins
+    `juce::String`: surt "Ã³" (i en Debug, un avís de JUCE).
+- És un repositori git (branca `main`). De moment només local; GitHub (privat) més endavant. No facis commits si no
+  t'ho demana.
+- Quan acabis una feina: totes les proves passen, els README estan al dia (el principal i `core/mixer/README.md`) i li
+  expliques el que has fet en un resum curt, en català.
+
+## Germà: M32Emu (Console Lab)
+
+El projecte va sortir de `../M32Emu` (Console Lab: emulació de la Midas M32 i la Behringer WING) el 23-11-2026.
+- `core/` (menys `core/mixer/`) és una **còpia** del nucli de M32Emu. **No el modifiquis aquí**: els canvis als
+  models de dinàmica, efectes, etc. es fan a M32Emu i es porten amb `tools/actualitza_nucli.sh` (llista a
+  `tools/nucli.txt`). Si cal un canvi al nucli per al mesclador, digues-ho al David (s'ha de fer a M32Emu).
+- `ui/` va venir de M32Emu (WingLook.h, Graphs.*, M32LookAndFeel.h, CpuMeter.h) però ja és d'aquí.
+- Els models de dinàmica i les seves claus: `core/wingdyn/README.md`. Els circuits (LA-2A, 1176): `core/wingdyn/`.
+
+## Mapa del codi
+
+```
+src/MixerMain.cpp      l'app: Session (model, motor, TaskPool, targeta, PluginRack), pàgines CANALS (bancs, ordre
+                       arrossegant), CANAL (ENTRADA, GATE, EQ, DINÀMICA, ENVIAMENTS, INSERTS, fader), E/S; menús;
+                       --shot carpeta (captures) i --plugin-selftest (AU d'Apple)
+src/PluginRack.h       plugins VST3 / AU: PluginInsert (mixer::InsertProcessor), estat a l'escena, latència, finestres
+core/mixer/            MixerModel.h (escena JSON .clmix: canals, envios sense bucles, sortides, inserts, ordre),
+                       MixerEngine.h (pla: ordre i nivells del graf, latències; processat de cada canal; pas sense
+                       bloquejos al fil d'àudio), TaskPool.h (fils), MixerState.h. Vegeu core/mixer/README.md
+ui/                    WingLook.h (colors, caixes, mesuradors, fader de la WING), Graphs.h/.cpp (Knob, EqGraph,
+                       DynGraph), M32LookAndFeel.h, CpuMeter.h (ÀUDIO, BUFFER, INTERF.)
+tests/mixer_tests.cpp  les proves del nucli
+```
+
+## Proves que han de passar sempre
+
+| Prova | Què comprova |
+|---|---|
+| `mixer_tests` (des de `tests/`) | Model, so, dinàmica, latència, paral·lel = sèrie bit a bit, canvis mentre sona. "TOT CORRECTE" |
+| `"Console Lab Mixer" --plugin-selftest` | Plugins: AUPeakLimiter i AUDelay d'Apple (so, latència compensada, estat, treure'n un). "TOT CORRECTE" |
+
+Captures per revisar el disseny: `"Console Lab Mixer" --shot carpeta` (es poden fer amb el mesclador obert).
+Fils: després de tocar MixerEngine o TaskPool, passa també `mixer_tests` amb `-fsanitize=thread` (ha de sortir net).
+
+## Regles del motor (no les trenquis)
+
+- Al fil d'àudio: res de memòria nova, res d'alliberar, cap bloqueig. Els plans es fan al fil de missatges i es
+  retiren allà (`collect`).
+- Cada canal només escriu els seus buffers i llegeix els de les seves fonts (per això els d'un nivell van en paral·lel).
+- El processat d'un canal només es reconfigura si canvia `sig` (tot menys envios, nom, color, fader, pan, mute i
+  l'estat dels plugins).
+
+## Estat (23-11-2026)
+
+Fet: canals sense límit, GATE / EQ / COMP, envios en graf lliure, E/S, latència compensada, càlcul en paral·lel,
+plugins VST3 / AU, aspecte de la WING (pàgines CANALS / CANAL / E/S, bancs, ordre arrossegant), escenes.
+
+Pendent: efectes nostres (WING / M32) com a inserts, solo i monitor, DCA, enllaç de faders, escenes amb noms, RTA a
+l'EQ, workgroup d'àudio del Mac per als fils (ara QoS USER_INTERACTIVE), proves amb UAD i Waves des de diversos fils.

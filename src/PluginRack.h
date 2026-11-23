@@ -1,0 +1,192 @@
+// PluginRack.h - Els plugins externs (VST3 / AU) dels inserts del Console Lab Mixer.
+//
+// Cada insert de l'escena porta: "uid" (únic), "name", "desc" (la PluginDescription de JUCE en XML) i "state" (l'estat
+// del plugin, base64). El rack obre cada plugin (fil de missatges), el prepara a la freqüència de la targeta i el dona
+// al motor com a mixer::InsertProcessor (resolve, des de Model::state). Si canvia la freqüència, en fa un de nou amb
+// el mateix estat (l'antic acaba de sonar amb el pla vell i s'esborra quan es retira).
+//
+// Al fil d'àudio: process() d'un plugin el crida una sola tira (la seva), des del fil que li toca (TaskPool).
+// Les tires mono passen la mateixa senyal als dos canals del plugin i en prenen la mitjana.
+#pragma once
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <map>
+#include <set>
+#include "mixer/MixerModel.h"
+#include "mixer/MixerEngine.h"
+
+class PluginInsert : public mixer::InsertProcessor
+{
+public:
+    PluginInsert (std::unique_ptr<juce::AudioPluginInstance> p, double fs) : inst (std::move (p)), rate (fs)
+    {
+        // el bus principal estèreo (si el plugin ho accepta) i la resta (sidechain...) apagats
+        auto lay = inst->getBusesLayout();
+        for (int i = 0; i < lay.inputBuses.size(); ++i)  lay.inputBuses.getReference (i)  = i == 0 ? juce::AudioChannelSet::stereo() : juce::AudioChannelSet::disabled();
+        for (int i = 0; i < lay.outputBuses.size(); ++i) lay.outputBuses.getReference (i) = i == 0 ? juce::AudioChannelSet::stereo() : juce::AudioChannelSet::disabled();
+        if (inst->checkBusesLayoutSupported (lay)) inst->setBusesLayout (lay);
+        inst->prepareToPlay (fs, mixer::Engine::kChunk);
+        nch = std::max (2, std::max (inst->getTotalNumInputChannels(), inst->getTotalNumOutputChannels()));
+        buf.setSize (nch, mixer::Engine::kChunk);
+        midi.ensureSize (256);
+        lat = inst->getLatencySamples();
+    }
+    ~PluginInsert() override { inst->releaseResources(); }
+
+    void process (float* L, float* R, int n) override
+    {
+        buf.setSize (nch, n, false, false, true);                 // (sense memòria nova: n <= kChunk)
+        buf.copyFrom (0, 0, L, n);
+        buf.copyFrom (1, 0, R != nullptr ? R : L, n);
+        for (int c = 2; c < nch; ++c) buf.clear (c, 0, n);
+        midi.clear();
+        inst->processBlock (buf, midi);
+        if (R != nullptr) { std::copy (buf.getReadPointer (0), buf.getReadPointer (0) + n, L); std::copy (buf.getReadPointer (1), buf.getReadPointer (1) + n, R); }
+        else { const float* a = buf.getReadPointer (0); const float* b = buf.getReadPointer (1); for (int i = 0; i < n; ++i) L[i] = 0.5f * (a[i] + b[i]); }
+    }
+    int latency() const override { return lat.load(); }
+    // (fil de missatges) torna true si la latència ha canviat
+    bool pollLatency() { const int l = inst->getLatencySamples(); return lat.exchange (l) != l; }
+
+    std::unique_ptr<juce::AudioPluginInstance> inst;
+    double rate;
+
+private:
+    int nch = 2;
+    juce::AudioBuffer<float> buf;
+    juce::MidiBuffer midi;
+    std::atomic<int> lat { 0 };
+};
+
+class PluginRack : private juce::ChangeListener
+{
+public:
+    explicit PluginRack (juce::PropertiesFile& s) : settings (s)
+    {
+        juce::addDefaultFormatsToManager (formats);
+        if (auto xml = settings.getXmlValue ("knownPlugins")) known.recreateFromXml (*xml);
+        known.addChangeListener (this);
+    }
+    ~PluginRack() override
+    {
+        known.removeChangeListener (this);
+        editors.clear();
+    }
+
+    juce::AudioPluginFormatManager formats;
+    juce::KnownPluginList known;
+    juce::File deadMansPedal() const { return settings.getFile().getSiblingFile ("plugins_scan.txt"); }
+
+    void setRate (double fs) { rate = fs; }
+
+    // Model::state -> el processador d'un insert (nullptr: buit o no s'ha pogut obrir)
+    std::shared_ptr<mixer::InsertProcessor> resolve (int stripId, int slot, const wing::JValue& ins)
+    {
+        const std::string uid = mixer::Model::text (&ins, "uid");
+        if (uid.empty()) return nullptr;
+        alive.insert (uid);
+        auto it = plugins.find (uid);
+        if (it != plugins.end() && it->second->rate == rate) return it->second;
+        // nou, o a una freqüència nova: l'estat del vell (si n'hi ha) o el de l'escena
+        juce::MemoryBlock state;
+        if (it != plugins.end()) it->second->inst->getStateInformation (state);
+        else state.fromBase64Encoding (S (mixer::Model::text (&ins, "state")));
+        juce::PluginDescription d;
+        const auto xml = juce::XmlDocument::parse (S (mixer::Model::text (&ins, "desc")));
+        if (xml == nullptr || ! d.loadFromXml (*xml)) { failed[uid] = "sense descripció"; return nullptr; }
+        juce::String err;
+        auto inst = formats.createPluginInstance (d, rate, mixer::Engine::kChunk, err);
+        if (inst == nullptr) { failed[uid] = err.isEmpty() ? juce::String ("no s'ha pogut obrir") : err; return nullptr; }
+        failed.erase (uid);
+        if (state.getSize() > 0) inst->setStateInformation (state.getData(), (int) state.getSize());
+        const bool hadEditor = editors.count (uid) > 0;
+        editors.erase (uid);                                         // (la finestra era del plugin vell)
+        auto p = std::make_shared<PluginInsert> (std::move (inst), rate);
+        plugins[uid] = p;
+        (void) stripId; (void) slot;
+        if (hadEditor) openEditor (uid);
+        return p;
+    }
+    // Després de fer l'estat: treu els plugins que ja no són a l'escena (el pla vell en guarda una còpia)
+    void beginResolve() { alive.clear(); }
+    void endResolve()
+    {
+        for (auto it = plugins.begin(); it != plugins.end();)
+            if (alive.count (it->first) == 0) { editors.erase (it->first); it = plugins.erase (it); }
+            else ++it;
+    }
+    // Copia l'estat de cada plugin a l'escena (abans de desar)
+    void captureStates (mixer::Model& m)
+    {
+        for (int id : m.stripIds())
+            for (int k = 0; k < m.insertCount (id); ++k)
+            {
+                const std::string p = "ins/" + std::to_string (k);
+                auto it = plugins.find (m.getText (id, p + "/uid"));
+                if (it == plugins.end()) continue;
+                juce::MemoryBlock mb;
+                it->second->inst->getStateInformation (mb);
+                m.setQuiet (id, p + "/state", mb.toBase64Encoding().toStdString());
+            }
+    }
+    // Algun plugin ha canviat de latència? (cal tornar a fer el pla)
+    bool latencyChanged()
+    {
+        bool any = false;
+        for (auto& [uid, p] : plugins) any = p->pollLatency() || any;
+        return any;
+    }
+    PluginInsert* find (const std::string& uid) { auto it = plugins.find (uid); return it != plugins.end() ? it->second.get() : nullptr; }
+    juce::String error (const std::string& uid) const { auto it = failed.find (uid); return it != failed.end() ? it->second : juce::String(); }
+
+    // Els camps d'un insert nou per a un plugin
+    static std::vector<std::pair<std::string, std::string>> fieldsFor (const juce::PluginDescription& d)
+    {
+        return { { "uid", juce::Uuid().toString().toStdString() }, { "type", "plugin" }, { "name", d.name.toStdString() },
+                 { "maker", d.manufacturerName.toStdString() }, { "format", d.pluginFormatName.toStdString() },
+                 { "desc", d.createXml()->toString (juce::XmlElement::TextFormat().singleLine().withoutHeader()).toStdString() } };
+    }
+
+    void openEditor (const std::string& uid)
+    {
+        if (auto it = editors.find (uid); it != editors.end()) { it->second->toFront (true); return; }
+        PluginInsert* p = find (uid);
+        if (p == nullptr) return;
+        auto* ed = p->inst->createEditorIfNeeded();
+        if (ed == nullptr) ed = new juce::GenericAudioProcessorEditor (*p->inst);
+        editors[uid] = std::make_unique<EditorWindow> (p->inst->getName(), ed, [this, uid] { juce::MessageManager::callAsync ([this, uid] { editors.erase (uid); }); });
+    }
+    void closeEditors() { editors.clear(); }
+
+private:
+    static juce::String S (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+    void changeListenerCallback (juce::ChangeBroadcaster*) override
+    {
+        if (auto xml = known.createXml()) settings.setValue ("knownPlugins", xml.get());
+        settings.saveIfNeeded();
+    }
+
+    class EditorWindow : public juce::DocumentWindow
+    {
+    public:
+        EditorWindow (const juce::String& name, juce::AudioProcessorEditor* ed, std::function<void()> onClose)
+            : juce::DocumentWindow (name, juce::Colour (0xff22252a), juce::DocumentWindow::closeButton), closed (std::move (onClose))
+        {
+            setUsingNativeTitleBar (true);
+            setContentOwned (ed, true);
+            setResizable (ed->isResizable(), false);
+            centreWithSize (getWidth(), getHeight());
+            setVisible (true);
+        }
+        ~EditorWindow() override { clearContentComponent(); }
+        void closeButtonPressed() override { if (closed) closed(); }
+    private:
+        std::function<void()> closed;
+    };
+
+    juce::PropertiesFile& settings;
+    double rate = 48000.0;
+    std::map<std::string, std::shared_ptr<PluginInsert>> plugins;
+    std::map<std::string, std::unique_ptr<EditorWindow>> editors;
+    std::map<std::string, juce::String> failed;
+    std::set<std::string> alive;
+};

@@ -1,0 +1,1748 @@
+// MixerMain.cpp - Console Lab Mixer: un mesclador independent amb la targeta de so, amb l'aspecte de la WING.
+//
+// Tires sense límit (canals, busos, matrius i mains: totes iguals), envios lliures entre tires (sense bucles), entrades
+// físiques a qualsevol tira, qualsevol tira (o sortida directa) a qualsevol sortida física i plugins VST3 / AU als
+// inserts. El so és a core/mixer/ (MixerModel: l'escena; MixerEngine: el motor, repartit entre els nuclis).
+//
+// Pàgines (com la WING): TIRES (totes les tires: fader, pan, mute, mesuradors), TIRA (la tira triada: ENTRADA, GATE,
+// EQ, DINÀMICA, ENVIAMENTS, INSERTS i CANAL) i E/S (entrades de cada tira i sortides físiques).
+// Menús: Arxiu, Tira, Configuració (targeta, plugins).
+#include <juce_audio_utils/juce_audio_utils.h>
+#include "mixer/MixerModel.h"
+#include "mixer/MixerEngine.h"
+#include "CpuMeter.h"
+#include "WingLook.h"
+#include "PluginRack.h"
+#if JUCE_MAC
+ #include <pthread.h>
+ #include <sys/qos.h>
+#endif
+
+using namespace wingui;
+
+namespace
+{
+juce::String U (const char* s) { return juce::String::fromUTF8 (s); }
+juce::String S (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+using mixer::Kind;
+
+juce::Colour kindColour (Kind k)
+{
+    switch (k)
+    {
+        case Kind::Channel: return wingAccent;
+        case Kind::Bus:     return busCol;
+        case Kind::Matrix:  return mtxCol;
+        case Kind::Main:    return mainCol;
+    }
+    return dimText;
+}
+juce::String kindName (Kind k)
+{
+    switch (k)
+    {
+        case Kind::Channel: return "CANAL";
+        case Kind::Bus:     return "BUS";
+        case Kind::Matrix:  return "MATRIU";
+        case Kind::Main:    return "MAIN";
+    }
+    return {};
+}
+juce::String hzText (double f) { return f >= 1000.0 ? juce::String (f / 1000.0, 2) + " kHz" : juce::String (f, 1) + " Hz"; }
+
+// ============================================================================================================
+// Sessió: l'escena (model), el motor, els fils, la targeta i els plugins
+// ============================================================================================================
+class Session : private juce::Timer, public juce::AudioIODeviceCallback
+{
+public:
+    // shot: per a les captures (--shot): sense targeta i sense desar res
+    explicit Session (bool shotMode = false) : shot (shotMode)
+    {
+        juce::PropertiesFile::Options opt;
+        opt.applicationName = "Console Lab Mixer"; opt.filenameSuffix = ".settings"; opt.folderName = "Console Lab Mixer";
+        opt.osxLibrarySubFolder = "Application Support";
+        settings = std::make_unique<juce::PropertiesFile> (opt);
+        rack = std::make_unique<PluginRack> (*settings);
+
+        // Fils per a les tires: els nuclis menys dos (un per a l'àudio, un per a la resta), fins a 8
+        const int hw = (int) std::thread::hardware_concurrency();
+        pool = std::make_unique<mixer::TaskPool> (juce::jlimit (1, 8, hw - 2), [] (int)
+        {
+           #if JUCE_MAC
+            pthread_set_qos_class_self_np (QOS_CLASS_USER_INTERACTIVE, 0);
+           #endif
+            juce::FloatVectorOperations::disableDenormalisedNumberSupport();
+        });
+        engine.setRunner (pool.get());
+
+        // L'última escena (o una de nova)
+        currentFile = juce::File (settings->getValue ("mixerFile"));
+        const juce::File last = autosaveFile();
+        if (shot || ! (last.existsAsFile() && model.load (last.loadFileAsString().toStdString()))) model.newScene (8);
+        unsaved = ! shot && settings->getBoolValue ("mixerUnsaved", false);
+        savedVer = model.version();
+
+        if (! shot)
+        {
+            auto xml = settings->getXmlValue ("audioDevice");
+            dm.initialise (mixer::Engine::kMaxPhys, mixer::Engine::kMaxPhys, xml.get(), true);
+            dm.addAudioCallback (this);
+        }
+        startTimerHz (30);
+    }
+    ~Session() override
+    {
+        stopTimer();
+        if (! shot) dm.removeAudioCallback (this);
+        saveState();
+        rack->closeEditors();
+    }
+
+    mixer::Model model;
+    mixer::Engine engine;
+    juce::AudioDeviceManager dm;
+    AudioBlockLoad blockLoad;
+    std::unique_ptr<juce::PropertiesFile> settings;
+    std::unique_ptr<PluginRack> rack;
+    juce::File currentFile;
+    bool unsaved = false;
+    std::function<void()> onChanged;                 // la interfície es refà (estructura o valors)
+    int selected = -1;                               // tira oberta a la pàgina TIRA
+
+    int numIns() const { return physIns.load(); }
+    // Quantes entrades mostrar als desplegables: les de la targeta, i fins a la més alta que fa servir alguna tira
+    int inChoices() const
+    {
+        int n = std::max (2, numIns());
+        for (int id : model.stripIds()) n = std::max (n, 1 + (int) std::max (model.getNum (id, "in/l", -1), model.getNum (id, "in/r", -1)));
+        return n;
+    }
+    int numOuts() const { return physOuts.load(); }
+    double sampleRate() const { return rate; }
+    juce::String sceneName() const { return currentFile.existsAsFile() ? currentFile.getFileNameWithoutExtension() : U ("escena sense desar"); }
+
+    void changed() { if (onChanged) onChanged(); }
+    void select (int id) { selected = id; changed(); }
+
+    // ---- Arxiu --------------------------------------------------------------------------------------------
+    void newScene() { rack->closeEditors(); model.newScene (8); currentFile = juce::File(); selected = -1; savedVer = model.version(); unsaved = false; changed(); }
+    bool open (const juce::File& f)
+    {
+        std::string err;
+        rack->closeEditors();
+        if (! model.load (f.loadFileAsString().toStdString(), &err))
+        {
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("No s'ha pogut obrir"), S (err));
+            return false;
+        }
+        currentFile = f; selected = -1; savedVer = model.version(); unsaved = false; changed();
+        return true;
+    }
+    bool saveTo (const juce::File& f)
+    {
+        rack->captureStates (model);
+        if (! f.replaceWithText (S (model.save()), false, false, "\n")) return false;
+        currentFile = f; unsaved = false; savedVer = model.version();
+        changed();
+        return true;
+    }
+    void saveState()
+    {
+        if (shot) return;
+        rack->captureStates (model);
+        autosaveFile().replaceWithText (S (model.save()), false, false, "\n");
+        settings->setValue ("mixerFile", currentFile.getFullPathName());
+        settings->setValue ("mixerUnsaved", unsaved);
+        if (auto xml = dm.createStateXml()) settings->setValue ("audioDevice", xml.get());
+        settings->saveIfNeeded();
+    }
+
+    // ---- Àudio --------------------------------------------------------------------------------------------
+    void audioDeviceAboutToStart (juce::AudioIODevice* dev) override
+    {
+        const auto ai = dev->getActiveInputChannels(), ao = dev->getActiveOutputChannels();
+        physIn.clear(); physOut.clear();
+        for (int k = 0; k < mixer::Engine::kMaxPhys; ++k) if (ai[k]) physIn.push_back (k);
+        for (int k = 0; k < mixer::Engine::kMaxPhys; ++k) if (ao[k]) physOut.push_back (k);
+        nIn = physIn.empty() ? 0 : physIn.back() + 1;
+        nOut = physOut.empty() ? 0 : physOut.back() + 1;
+        physIns = nIn; physOuts = nOut;
+        newRate = dev->getCurrentSampleRate() > 0 ? dev->getCurrentSampleRate() : 48000.0;
+        needPrepare = true;                           // (el pla nou es fa al fil de missatges)
+    }
+    void audioDeviceStopped() override {}
+    void audioDeviceIOCallbackWithContext (const float* const* input, int numInputChannels, float* const* output, int numOutputChannels,
+                                           int numSamples, const juce::AudioIODeviceCallbackContext&) override
+    {
+        const juce::int64 t0 = juce::Time::getHighResolutionTicks();
+        juce::ScopedNoDenormals noDenormals;
+        std::fill (inPtr.begin(), inPtr.end(), nullptr);
+        std::fill (outPtr.begin(), outPtr.end(), nullptr);
+        for (int i = 0; i < numInputChannels && i < (int) physIn.size(); ++i)   inPtr[(size_t) physIn[(size_t) i]] = input[i];
+        for (int i = 0; i < numOutputChannels && i < (int) physOut.size(); ++i) outPtr[(size_t) physOut[(size_t) i]] = output[i];
+        engine.process (inPtr.data(), nIn, outPtr.data(), nOut, numSamples);
+        for (int i = (int) physOut.size(); i < numOutputChannels; ++i) juce::FloatVectorOperations::clear (output[i], numSamples);
+        if (numSamples > 0)
+            blockLoad.report ((float) (juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0) * newRate.load() / numSamples));
+    }
+
+    // El pla nou ara mateix (també per a les captures)
+    void publishNow()
+    {
+        rack->beginResolve();
+        engine.publish (model.state ([this] (int id, int k, const wing::JValue& v) { return rack->resolve (id, k, v); }));
+        rack->endResolve();
+        published = model.version();
+    }
+
+private:
+    juce::File autosaveFile() const { return settings->getFile().getSiblingFile ("mixer_actual.json"); }
+
+    void timerCallback() override
+    {
+        if (needPrepare.exchange (false))
+        {
+            rate = newRate.load();
+            engine.prepare (rate);
+            rack->setRate (rate);
+            published = 0;
+            changed();
+        }
+        if (rack->latencyChanged()) published = 0;                    // un plugin ha canviat de latència: pla nou
+        if (model.version() != published)
+        {
+            publishNow();
+            if (published != savedVer) unsaved = true;
+            dirty = true;
+        }
+        engine.collect();
+        if (dirty && ++tick % 300 == 0) { dirty = false; saveState(); }   // (l'escena actual es desa cada ~10 s si hi ha canvis)
+    }
+
+    bool shot = false;
+    std::unique_ptr<mixer::TaskPool> pool;
+    uint64_t published = 0, savedVer = 0;
+    int tick = 0;
+    bool dirty = false;
+    std::atomic<bool> needPrepare { false };
+    std::atomic<int> physIns { 2 }, physOuts { 2 };
+    std::atomic<double> newRate { 48000.0 };
+    double rate = 48000.0;
+    std::vector<int> physIn, physOut;
+    int nIn = 0, nOut = 0;
+    std::array<const float*, mixer::Engine::kMaxPhys> inPtr {};
+    std::array<float*, mixer::Engine::kMaxPhys> outPtr {};
+};
+
+// ============================================================================================================
+// Controls lligats a un valor d'una tira (la funció id diu quina): camí dins la tira
+// ============================================================================================================
+struct Bound { virtual ~Bound() = default; virtual void refresh() = 0; };
+using IdFn = std::function<int()>;
+
+// Potenciòmetre (com els de la WING)
+struct MKnob : public Knob, public Bound
+{
+    MKnob (Session& s, IdFn i, std::string p, const juce::String& title, juce::Colour c, double lo, double hi, double def, const juce::String& unit, bool logScale)
+        : Knob (title, c), ses (s), id (std::move (i)), path (std::move (p))
+    {
+        slider.setRange (lo, hi, 0.0);
+        if (logScale && lo > 0) slider.setSkewFactorFromMidPoint (std::sqrt (lo * hi));
+        slider.setDoubleClickReturnValue (true, def);
+        const juce::String u = unit;
+        slider.textFromValueFunction = [u] (double v)
+        {
+            if (u == "Hz") return hzText (v);
+            return juce::String (v, std::abs (v) < 10.0 ? 1 : 0) + (u.isEmpty() ? juce::String() : " " + u);
+        };
+        slider.onValueChange = [this] { if (! updating) { ses.model.setNum (id(), path, slider.getValue()); ses.changed(); } };
+        refresh();
+    }
+    void refresh() override
+    {
+        if (slider.isMouseButtonDown()) return;
+        updating = true;
+        slider.setValue (ses.model.getNum (id(), path, slider.getMinimum()), juce::dontSendNotification);
+        slider.updateText();
+        updating = false;
+    }
+    Session& ses; IdFn id; std::string path; bool updating = false;
+};
+
+// Botó que s'encén (true / false)
+struct MToggle : public juce::TextButton, public Bound
+{
+    MToggle (Session& s, IdFn i, std::string p, const juce::String& t, juce::Colour on) : juce::TextButton (t), ses (s), id (std::move (i)), path (std::move (p))
+    {
+        styleToggle (*this, on);
+        onClick = [this] { ses.model.setFlag (id(), path, getToggleState()); ses.changed(); };
+        refresh();
+    }
+    void refresh() override { setToggleState (ses.model.getFlag (id(), path), juce::dontSendNotification); }
+    Session& ses; IdFn id; std::string path;
+};
+
+// Desplegable: opcions de text ("A|B|C") o números (values), amb un títol petit a dalt (si n'hi ha)
+struct MChoice : public juce::Component, public Bound
+{
+    MChoice (Session& s, IdFn i, std::string p, const juce::String& title, juce::StringArray opts, std::vector<double> values = {}, juce::StringArray shown = {})
+        : ses (s), id (std::move (i)), path (std::move (p)), options (std::move (opts)), nums (std::move (values))
+    {
+        caption.setText (title, juce::dontSendNotification);
+        caption.setFont (font (11.0f, true)); caption.setColour (juce::Label::textColourId, dimText);
+        caption.setJustificationType (juce::Justification::centred);
+        if (title.isNotEmpty()) addAndMakeVisible (caption);
+        const auto& labels = shown.isEmpty() ? options : shown;
+        for (int k = 0; k < labels.size(); ++k) box.addItem (labels[k], k + 1);
+        box.onChange = [this]
+        {
+            if (updating) return;
+            const int k = box.getSelectedId() - 1;
+            if (k < 0) return;
+            if (! nums.empty()) ses.model.setNum (id(), path, nums[(size_t) k]);
+            else ses.model.setText (id(), path, options[k].toStdString());
+            ses.changed();
+        };
+        addAndMakeVisible (box);
+        refresh();
+    }
+    void refresh() override
+    {
+        if (box.isPopupActive()) return;
+        updating = true;
+        int sel = 0;
+        if (! nums.empty())
+        {
+            const double v = ses.model.getNum (id(), path, -1e9);
+            for (size_t k = 0; k < nums.size(); ++k) if (std::abs (nums[k] - v) < 1e-6) sel = (int) k + 1;
+        }
+        else sel = options.indexOf (S (ses.model.getText (id(), path))) + 1;
+        box.setSelectedId (sel, juce::dontSendNotification);
+        updating = false;
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        if (caption.isVisible()) caption.setBounds (r.removeFromTop (13));
+        box.setBounds (r.withSizeKeepingCentre (r.getWidth(), std::min (24, r.getHeight())));
+    }
+    Session& ses; IdFn id; std::string path;
+    juce::StringArray options; std::vector<double> nums;
+    juce::Label caption; juce::ComboBox box; bool updating = false;
+};
+
+// Barra de nivell (fader de la WING, -oo a +10 dB): l'envio a una tira
+struct MLevel : public juce::Slider, public Bound
+{
+    MLevel (Session& s, IdFn i, std::string p, juce::Colour c) : ses (s), id (std::move (i)), path (std::move (p))
+    {
+        setSliderStyle (juce::Slider::LinearBar);
+        setTextBoxStyle (juce::Slider::TextBoxBelow, true, 60, 18);
+        setRange (0.0, 1.0, 0.0);
+        setDoubleClickReturnValue (true, 0.75);
+        setColour (juce::Slider::trackColourId, c.withAlpha (0.55f));
+        textFromValueFunction = [] (double v) { return dbText (posToDb (v)); };
+        onValueChange = [this] { if (! updating) { ses.model.setNum (id(), path, posToDb (getValue())); ses.changed(); } };
+        refresh();
+    }
+    void refresh() override
+    {
+        if (isMouseButtonDown()) return;
+        updating = true;
+        setValue (dbToPos (ses.model.getNum (id(), path, -144)), juce::dontSendNotification);
+        updating = false;
+    }
+    Session& ses; IdFn id; std::string path; bool updating = false;
+};
+
+// ============================================================================================================
+// Pàgina: es refà quan canvia l'estructura (sync) i es mou amb els mesuradors (tick)
+// ============================================================================================================
+class Page : public juce::Component
+{
+public:
+    explicit Page (Session& s) : ses (s) { setOpaque (true); }
+    virtual void sync() = 0;
+    virtual void tick() {}
+    std::function<void (int)> openStrip;              // (TIRES -> TIRA)
+    Session& ses;
+};
+
+// ============================================================================================================
+// TIRES: totes les tires, com la pàgina CANALS de la WING
+// ============================================================================================================
+class StripsPage : public Page
+{
+public:
+    // Els bancs (com a la WING): tots, o només una mena de canal
+    enum Bank { All = 0, Channels, Buses, MainsMtx, NumBanks };
+
+    explicit StripsPage (Session& s) : Page (s)
+    {
+        bank = juce::jlimit (0, NumBanks - 1, ses.settings->getIntValue ("mixerBank", All));
+        for (int k = 0; k < NumBanks; ++k)
+        {
+            bankBtn[k].setColour (juce::TextButton::buttonOnColourId, wingAccent);
+            bankBtn[k].onClick = [this, k] { bank = k; ses.settings->setValue ("mixerBank", k); sync(); };
+            addAndMakeVisible (bankBtn[k]);
+        }
+        hint.setText (U ("Arrossega el nom d'un canal per canviar-ne l'ordre; clic per obrir-lo."), juce::dontSendNotification);
+        hint.setFont (font (11.0f)); hint.setColour (juce::Label::textColourId, dimText);
+        hint.setJustificationType (juce::Justification::centredRight);
+        addAndMakeVisible (hint);
+        view.setViewedComponent (&content, false);
+        view.setScrollBarsShown (false, true);
+        addAndMakeVisible (view);
+    }
+    void paint (juce::Graphics& g) override { g.fillAll (bg); }
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (6, 4);
+        auto row = r.removeFromTop (28);
+        for (int k = 0; k < NumBanks; ++k) { bankBtn[k].setBounds (row.removeFromLeft (150)); row.removeFromLeft (4); }
+        hint.setBounds (row);
+        r.removeFromTop (4);
+        view.setBounds (r);
+        layout();
+    }
+
+    void sync() override
+    {
+        // els noms dels bancs, amb quants canals hi ha
+        int n[NumBanks] {};
+        for (int id : ses.model.stripIds()) { ++n[All]; ++n[bankOf (ses.model.kind (id))]; }
+        static const char* names[NumBanks] = { "TOTS", "CANALS", "BUSOS", "MAINS · MATRIUS" };
+        for (int k = 0; k < NumBanks; ++k)
+        {
+            bankBtn[k].setButtonText (U (names[k]) + "  (" + juce::String (n[k]) + ")");
+            bankBtn[k].setToggleState (k == bank, juce::dontSendNotification);
+        }
+        std::string sig = std::to_string (bank) + ":";
+        for (int id : visible()) sig += std::to_string (id) + ",";
+        if (sig != built)
+        {
+            built = sig;
+            strips.clear();
+            content.removeAllChildren();
+            for (int id : visible())
+            {
+                auto c = std::make_unique<Strip> (*this, id);
+                content.addAndMakeVisible (*c);
+                strips.push_back (std::move (c));
+            }
+            layout();
+        }
+        for (auto& c : strips) c->refresh();
+    }
+    void tick() override { for (auto& c : strips) c->tick(); }
+    void setBank (int b) { bank = juce::jlimit (0, NumBanks - 1, b); sync(); }
+    // Un canal nou: si el banc d'ara no el mostra, el banc on surt
+    void reveal (int id)
+    {
+        if (ses.model.strip (id) == nullptr || bank == All || bankOf (ses.model.kind (id)) == bank) return;
+        bank = bankOf (ses.model.kind (id));
+        ses.settings->setValue ("mixerBank", bank);
+    }
+
+private:
+    static constexpr int kW = 86;
+    static int bankOf (Kind k) { return k == Kind::Channel ? Channels : k == Kind::Bus ? Buses : MainsMtx; }
+    std::vector<int> visible() const
+    {
+        std::vector<int> v;
+        for (int id : ses.model.stripIds()) if (bank == All || bankOf (ses.model.kind (id)) == bank) v.push_back (id);
+        return v;
+    }
+    void layout()
+    {
+        const int h = std::max (300, view.getHeight() - 10);
+        int x = 0;
+        for (auto& c : strips) { c->setBounds (x, 0, kW - 2, h); x += kW; }
+        content.setSize (std::max (x + kW, 10), h);
+    }
+
+    // Arrossegar un canal: la línia on anirà (x dins del contingut) i deixar-lo anar
+    void dragTo (float x) { content.marker = juce::jlimit (0, (int) strips.size(), juce::roundToInt (x / (float) kW)); content.repaint(); }
+    void dropAt (int id, float x)
+    {
+        content.marker = -1; content.repaint();
+        const auto v = visible();
+        const int k = juce::jlimit (0, (int) v.size(), juce::roundToInt (x / (float) kW));
+        const int from = ses.model.indexOf (id);
+        if (from < 0 || v.empty()) return;
+        int pos = k < (int) v.size() ? ses.model.indexOf (v[(size_t) k]) : ses.model.indexOf (v.back()) + 1;
+        if (from < pos) --pos;
+        if (pos == from) return;
+        juce::MessageManager::callAsync ([this, id, pos] { ses.model.moveStrip (id, pos); ses.changed(); });
+    }
+    struct Content : public juce::Component
+    {
+        int marker = -1;
+        void paintOverChildren (juce::Graphics& g) override
+        {
+            if (marker < 0) return;
+            g.setColour (wingAccent);
+            g.fillRect ((float) (marker * kW) - 2.0f, 0.0f, 3.0f, (float) getHeight());
+        }
+    };
+
+    class Strip : public juce::Component
+    {
+    public:
+        Strip (StripsPage& p, int i) : page (p), ses (p.ses), id (i)
+        {
+            fader.setSliderStyle (juce::Slider::LinearVertical);
+            fader.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+            fader.setRange (0.0, 1.0, 0.0);
+            fader.setDoubleClickReturnValue (true, 0.75);
+            fader.onValueChange = [this] { if (! updating) { ses.model.setNum (id, "fdr", posToDb (fader.getValue())); ses.changed(); repaint (dbArea); } };
+            addAndMakeVisible (fader);
+            pan.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+            pan.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+            pan.setRange (-100.0, 100.0, 1.0);
+            pan.setDoubleClickReturnValue (true, 0.0);
+            pan.setColour (juce::Slider::rotarySliderFillColourId, wingAccent);
+            pan.onValueChange = [this] { if (! updating) { ses.model.setNum (id, "pan", pan.getValue()); ses.changed(); } };
+            addAndMakeVisible (pan);
+            styleToggle (muteBtn, mute);
+            muteBtn.onClick = [this] { ses.model.setFlag (id, "mute", muteBtn.getToggleState()); ses.changed(); repaint(); };
+            addAndMakeVisible (muteBtn);
+        }
+        void refresh()
+        {
+            updating = true;
+            if (! fader.isMouseButtonDown()) fader.setValue (dbToPos (ses.model.getNum (id, "fdr", 0)), juce::dontSendNotification);
+            if (! pan.isMouseButtonDown()) pan.setValue (ses.model.getNum (id, "pan", 0), juce::dontSendNotification);
+            muteBtn.setToggleState (ses.model.getFlag (id, "mute"), juce::dontSendNotification);
+            updating = false;
+            repaint();
+        }
+        void tick()
+        {
+            if (auto m = ses.engine.meters (id))
+            {
+                hold = std::max (takePeak (m->postL), hold * 0.85f);
+                holdR = std::max (takePeak (m->postR), holdR * 0.85f);
+                const float d = takePeak (m->dynGr), gt = takePeak (m->gateGr);
+                dynGr = std::max (d, dynGr * 0.85f);
+                gateGr = std::max (gt, gateGr * 0.85f);
+            }
+            repaint (meterArea.getUnion (flagArea));
+        }
+        void paint (juce::Graphics& g) override
+        {
+            const Kind k = ses.model.kind (id);
+            const auto col = kindColour (k);
+            const bool sel = ses.selected == id;
+            g.setColour (panel);
+            g.fillRoundedRectangle (getLocalBounds().toFloat(), 5.0f);
+            if (sel) { g.setColour (col.withAlpha (0.7f)); g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (0.5f), 5.0f, 1.5f); }
+            g.setColour (col);
+            g.fillRoundedRectangle (getLocalBounds().toFloat().removeFromTop (3.0f), 1.5f);
+            auto h = header;
+            g.setColour (text); g.setFont (font (11.0f, true));
+            g.drawFittedText (S (ses.model.name (id)), h.removeFromTop (16), juce::Justification::centred, 1);
+            g.setColour (col); g.setFont (font (10.0f));
+            g.drawText (kindName (k) + (ses.model.stereo (id) ? " ST" : ""), h, juce::Justification::centred);
+            // entrades
+            g.setColour (dimText); g.setFont (font (10.0f));
+            const int l = (int) ses.model.getNum (id, "in/l", -1), r = (int) ses.model.getNum (id, "in/r", -1);
+            juce::String src = l < 0 ? juce::String ("-") : "IN " + juce::String (l + 1) + (ses.model.stereo (id) && r >= 0 ? "-" + juce::String (r + 1) : juce::String());
+            g.drawText (src, info, juce::Justification::centred);
+            paintMini (g);
+            drawMeterPair (g, meterArea.toFloat(), hold, holdR, true, muteBtn.getToggleState());
+            drawFaderScale (g, fader);
+            g.setColour (text); g.setFont (font (10.0f));
+            g.drawText (dbText (posToDb (fader.getValue())), dbArea, juce::Justification::centred);
+        }
+        // La tira en petit: la corba d'EQ (amb els filtres) i GATE / COMP / INS
+        void paintMini (juce::Graphics& g)
+        {
+            auto& m = ses.model;
+            std::vector<m32::EqBand> bands;
+            if (m.getFlag (id, "eq/on"))
+                for (int b = 0; b < 8 && m.has (id, "eq/bands/" + std::to_string (b)); ++b)
+                {
+                    const std::string p = "eq/bands/" + std::to_string (b);
+                    const int t = mixer::eqTypeOf (m.getText (id, p + "/type"));
+                    bands.emplace_back();
+                    bands.back().set (t, t == m32::map::LCut, 48000.0, m.getNum (id, p + "/f", 1000), m.getNum (id, p + "/g", 0), m.getNum (id, p + "/q", 1));
+                }
+            m32::Biquad lcq, hcq;
+            if (m.getFlag (id, "lc/on")) lcq.setPass (true, 48000.0, m.getNum (id, "lc/f", 80), 0.7071);
+            if (m.getFlag (id, "hc/on")) hcq.setPass (false, 48000.0, m.getNum (id, "hc/f", 18000), 0.7071);
+            auto e = eqArea.toFloat();
+            g.setColour (graphBg);
+            g.fillRoundedRectangle (e, 3.0f);
+            juce::Path p;
+            bool any = false;
+            for (int k = 0; k <= 32; ++k)
+            {
+                const double f = 20.0 * std::pow (1000.0, (double) k / 32.0);
+                double db = lcq.magnitudeDb (f, 48000.0) + hcq.magnitudeDb (f, 48000.0);
+                for (auto& bd : bands) db += bd.magnitudeDb (f, 48000.0);
+                any = any || std::abs (db) > 0.05;
+                const float x = e.getX() + e.getWidth() * (float) k / 32.0f;
+                const float y = e.getCentreY() - e.getHeight() * 0.5f * (float) juce::jlimit (-1.0, 1.0, db / 15.0);
+                if (k == 0) p.startNewSubPath (x, y); else p.lineTo (x, y);
+            }
+            g.setColour (any ? m32ui::eq : dimText.withAlpha (0.5f));
+            g.strokePath (p, juce::PathStrokeType (1.3f));
+            auto f = flagArea.toFloat();
+            const float hh = f.getHeight() / 3.0f;
+            bool insOn = false;
+            for (int k = 0; k < m.insertCount (id); ++k) insOn = insOn || m.getFlag (id, "ins/" + std::to_string (k) + "/on");
+            const char* names[3] = { "GATE", "COMP", "INS" };
+            const bool on[3] = { m.getFlag (id, "gate/on"), m.getFlag (id, "dyn/on"), insOn };
+            const juce::Colour cols[3] = { m32ui::gate, m32ui::dyn, juce::Colour (0xff9b7be0) };
+            const float red[3] = { gateGr, dynGr, 0.0f };
+            for (int k = 0; k < 3; ++k)
+            {
+                auto box = f.removeFromTop (hh).reduced (1.0f, 1.0f);
+                g.setColour (on[k] ? cols[k].withAlpha (0.25f) : graphBg);
+                g.fillRoundedRectangle (box, 2.0f);
+                if (on[k] && red[k] > 0.05f)
+                {
+                    g.setColour (cols[k].withAlpha (0.7f));
+                    g.fillRect (box.withWidth (box.getWidth() * juce::jlimit (0.0f, 1.0f, red[k] / (k == 0 ? 60.0f : 30.0f))));
+                }
+                g.setColour (on[k] ? cols[k] : dimText.withAlpha (0.5f));
+                g.setFont (font (9.0f, true));
+                g.drawText (names[k], box, juce::Justification::centred);
+            }
+        }
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced (3);
+            header = r.removeFromTop (34);
+            info = r.removeFromTop (16);
+            r.removeFromTop (2);
+            eqArea = r.removeFromTop (34);
+            r.removeFromTop (3);
+            flagArea = r.removeFromTop (48);
+            r.removeFromTop (3);
+            pan.setBounds (r.removeFromTop (38).withSizeKeepingCentre (38, 38));
+            r.removeFromTop (2);
+            muteBtn.setBounds (r.removeFromTop (22).reduced (2, 0));
+            r.removeFromTop (6);
+            dbArea = r.removeFromBottom (16);
+            meterArea = r.removeFromRight (10);
+            r.removeFromRight (1);
+            fader.setBounds (r);
+        }
+        // Clic al nom (o a la part de dalt): obre el canal. Arrossegar-lo: el canvia de lloc.
+        bool onTop (juce::Point<int> p) const { return header.contains (p) || info.contains (p) || eqArea.contains (p) || flagArea.contains (p); }
+        void mouseDown (const juce::MouseEvent& e) override { pressed = onTop (e.getPosition()); dragging = false; }
+        void mouseDrag (const juce::MouseEvent& e) override
+        {
+            if (! pressed) return;
+            if (! dragging && e.getDistanceFromDragStart() < 8) return;
+            dragging = true;
+            setMouseCursor (juce::MouseCursor::DraggingHandCursor);
+            page.dragTo (e.getEventRelativeTo (&page.content).position.x);
+        }
+        void mouseUp (const juce::MouseEvent& e) override
+        {
+            setMouseCursor (juce::MouseCursor::NormalCursor);
+            if (dragging) page.dropAt (id, e.getEventRelativeTo (&page.content).position.x);
+            else if (pressed && onTop (e.getPosition()))
+            {
+                ses.select (id);
+                if (page.openStrip) page.openStrip (id);
+            }
+            pressed = dragging = false;
+        }
+
+    private:
+        StripsPage& page;
+        Session& ses;
+        int id;
+        juce::Slider fader, pan;
+        juce::TextButton muteBtn { "MUTE" };
+        juce::Rectangle<int> header, info, eqArea, flagArea, meterArea, dbArea;
+        float hold = 0, holdR = 0, dynGr = 0, gateGr = 0;
+        bool updating = false, pressed = false, dragging = false;
+    };
+
+    int bank = All;
+    juce::TextButton bankBtn[NumBanks];
+    juce::Label hint;
+    juce::Viewport view;
+    Content content;
+    std::vector<std::unique_ptr<Strip>> strips;
+    std::string built;
+};
+
+// ============================================================================================================
+// TIRA: la tira oberta, com la pàgina CANAL de la WING
+// ============================================================================================================
+class StripPage : public Page
+{
+public:
+    explicit StripPage (Session& s) : Page (s)
+    {
+        stripBox.onChange = [this] { const int id = stripBox.getSelectedId(); if (id > 0 && id != ses.selected) ses.select (id); };
+        addAndMakeVisible (stripBox);
+        // ◀ ▶: el canal obert, un lloc abans o després (l'ordre de la pàgina CANALS)
+        for (int k = 0; k < 2; ++k)
+        {
+            moveBtn[k].setButtonText (U (k == 0 ? "◀" : "▶"));
+            moveBtn[k].setTooltip (U (k == 0 ? "Mou el canal un lloc a l'esquerra" : "Mou el canal un lloc a la dreta"));
+            moveBtn[k].onClick = [this, k]
+            {
+                const int id = cur();
+                if (id < 0) return;
+                ses.model.moveStrip (id, ses.model.indexOf (id) + (k == 0 ? -1 : 1));
+                ses.changed();
+            };
+            addAndMakeVisible (moveBtn[k]);
+        }
+        title.setFont (font (16.0f, true));
+        addAndMakeVisible (title);
+        nameEd.setTextToShowWhenEmpty (U ("nom del canal"), dimText);
+        nameEd.onReturnKey = nameEd.onFocusLost = [this]
+        {
+            if (cur() < 0 || nameEd.getText().toStdString() == ses.model.name (cur())) return;
+            ses.model.setText (cur(), "name", nameEd.getText().toStdString()); ses.changed();
+        };
+        addAndMakeVisible (nameEd);
+        stereoBtn.setButtonText ("ST");
+        styleToggle (stereoBtn, m32ui::input);
+        stereoBtn.onClick = [this] { const bool v = stereoBtn.getToggleState(); const int id = cur(); juce::MessageManager::callAsync ([this, id, v] { ses.model.setStereo (id, v); ses.changed(); }); };
+        delBtn.setButtonText (U ("ESBORRA EL CANAL"));
+        delBtn.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff5a2420));
+        delBtn.onClick = [this] { const int id = cur(); juce::MessageManager::callAsync ([this, id] { ses.model.removeStrip (id); ses.selected = -1; ses.changed(); }); };
+        addAndMakeVisible (delBtn);
+
+        fader.setSliderStyle (juce::Slider::LinearVertical);
+        fader.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+        fader.setRange (0.0, 1.0, 0.0);
+        fader.setDoubleClickReturnValue (true, 0.75);
+        fader.onValueChange = [this] { if (! updating && cur() >= 0) { ses.model.setNum (cur(), "fdr", posToDb (fader.getValue())); ses.changed(); repaint (dbArea); } };
+
+        gateGraph.backdrop = dynGraph.backdrop = eqGraph.backdrop = panel;
+        gateGraph.colour = m32ui::gate;
+        dynGraph.colour = m32ui::dyn;
+        auto slotFns = [this] (DynGraph& gph, const char* slot)
+        {
+            const std::string sl = slot;
+            gph.outDb = [this, sl] (float in) { return slotCfg (sl).emulated ? wing::dyn::curveDb (slotCfg (sl).cfg, in) : in; };
+            gph.thresholdDb = [this, sl] { return wing::dyn::thresholdDb (slotCfg (sl).cfg); };
+            gph.levelDb = [this] { return m32::map::gainToDb (inLevel); };
+            gph.enabled = [this, sl] { return cur() >= 0 && ses.model.getFlag (cur(), sl + "/on") && slotCfg (sl).emulated; };
+        };
+        slotFns (gateGraph, "gate");
+        slotFns (dynGraph, "dyn");
+
+        eqGraph.numBands = 4;
+        eqGraph.bandType = [this] (int b) { return mixer::eqTypeOf (ses.model.getText (cur(), band (b) + "/type")); };
+        eqGraph.bandRaw = [this] (int b, int field) -> float
+        {
+            const std::string p = band (b);
+            if (field == 1) return (float) (std::log (ses.model.getNum (cur(), p + "/f", 1000) / 20.0) / std::log (1000.0));
+            if (field == 2) return (float) ((ses.model.getNum (cur(), p + "/g", 0) + 15.0) / 30.0);
+            return (float) (std::log (ses.model.getNum (cur(), p + "/q", 1) / 10.0) / std::log (0.03));
+        };
+        eqGraph.setBandRaw = [this] (int b, int field, float raw)
+        {
+            const std::string p = band (b);
+            raw = juce::jlimit (0.0f, 1.0f, raw);
+            if (field == 1) ses.model.setNum (cur(), p + "/f", 20.0 * std::pow (1000.0, (double) raw));
+            else if (field == 2) ses.model.setNum (cur(), p + "/g", (double) raw * 30.0 - 15.0);
+            else ses.model.setNum (cur(), p + "/q", 10.0 * std::pow (0.03, (double) raw));
+            ses.changed();
+        };
+        eqGraph.bandDb = [this] (int b, double f) { return b < (int) eqBands.size() ? eqBands[(size_t) b].magnitudeDb (f, 48000.0) : 0.0; };
+        eqGraph.totalDb = [this] (double f)
+        {
+            double db = lcCurve.magnitudeDb (f, 48000.0) + hcCurve.magnitudeDb (f, 48000.0);
+            if (cur() >= 0 && ses.model.getFlag (cur(), "eq/on")) for (auto& b : eqBands) db += b.magnitudeDb (f, 48000.0);
+            return db;
+        };
+        eqGraph.isOn = [this] { return cur() >= 0 && ses.model.getFlag (cur(), "eq/on"); };
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (bg);
+        if (cur() < 0) { g.setColour (dimText); g.setFont (font (14.0f)); g.drawText (U ("Tria un canal a CANALS (clic al nom) o al desplegable de dalt."), getLocalBounds(), juce::Justification::centred); return; }
+        const auto col = kindColour (ses.model.kind (cur()));
+        drawBox (g, boxIn, "ENTRADA", m32ui::input);
+        drawBox (g, boxGate, "GATE", m32ui::gate);
+        drawBox (g, boxEq, "EQ", m32ui::eq);
+        drawBox (g, boxDyn, U ("DINÀMICA"), m32ui::dyn);
+        drawBox (g, boxSend, "ENVIAMENTS", busCol);
+        drawBox (g, boxIns, "INSERTS (plugins)", juce::Colour (0xff9b7be0));
+        drawBox (g, boxFader, kindName (ses.model.kind (cur())), col);
+        if (insNote.isNotEmpty()) { g.setColour (dimText); g.setFont (font (11.0f)); g.drawFittedText (insNote, insNoteArea, juce::Justification::topLeft, 3); }
+        drawMeterPair (g, meterArea.toFloat(), hold, holdR, true, ses.model.getFlag (cur(), "mute"));
+        drawFaderScale (g, fader);
+        g.setColour (text); g.setFont (font (10.0f));
+        g.drawText (dbText (posToDb (fader.getValue())), dbArea, juce::Justification::centred);
+        if (gateGraph.isVisible()) drawGrBar (g, grBarOf (gateGraph), gateOnNow() ? 1.0f - m32::map::dbToGain (-gateGr) : 0.0f, m32ui::gate, 60.0f);
+        if (dynGraph.isVisible()) drawGrBar (g, grBarOf (dynGraph), dynOnNow() ? 1.0f - m32::map::dbToGain (-dynGr) : 0.0f, m32ui::dyn);
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (8, 6);
+        auto top = r.removeFromTop (30);
+        stripBox.setBounds (top.removeFromLeft (220).reduced (0, 2));
+        top.removeFromLeft (4);
+        moveBtn[0].setBounds (top.removeFromLeft (30).reduced (0, 2));
+        moveBtn[1].setBounds (top.removeFromLeft (30).reduced (0, 2));
+        top.removeFromLeft (14);
+        title.setBounds (top.removeFromLeft (160));
+        nameEd.setBounds (top.removeFromLeft (260).reduced (0, 3));
+        delBtn.setBounds (top.removeFromRight (150).reduced (0, 2));
+        r.removeFromTop (8);
+        auto row1 = r.removeFromTop ((int) ((float) r.getHeight() * 0.6f));
+        r.removeFromTop (6);
+        boxIn = row1.removeFromLeft (206);   row1.removeFromLeft (6);
+        boxGate = row1.removeFromLeft (260); row1.removeFromLeft (6);
+        boxDyn = row1.removeFromRight (330); row1.removeFromRight (6);
+        boxEq = row1;
+        boxFader = r.removeFromRight (120);  r.removeFromRight (6);
+        boxIns = r.removeFromRight (300);    r.removeFromRight (6);
+        boxSend = r;
+        layoutContent();
+    }
+
+    void sync() override
+    {
+        stripsCombo();
+        const std::string sig = structure();
+        if (sig != built) { built = sig; rebuild(); }
+        for (auto* b : bound) b->refresh();
+        if (cur() >= 0)
+        {
+            updating = true;
+            if (! fader.isMouseButtonDown()) fader.setValue (dbToPos (ses.model.getNum (cur(), "fdr", 0)), juce::dontSendNotification);
+            updating = false;
+            if (! nameEd.hasKeyboardFocus (true)) nameEd.setText (S (ses.model.name (cur())), false);
+            title.setText (S (ses.model.name (cur())), juce::dontSendNotification);
+            title.setColour (juce::Label::textColourId, kindColour (ses.model.kind (cur())));
+            stereoBtn.setToggleState (ses.model.stereo (cur()), juce::dontSendNotification);
+            curves();
+        }
+        repaint();
+    }
+    void tick() override
+    {
+        if (cur() < 0) return;
+        if (auto m = ses.engine.meters (cur()))
+        {
+            hold = std::max (takePeak (m->postL), hold * 0.85f);
+            holdR = std::max (takePeak (m->postR), holdR * 0.85f);
+            const float a = takePeak (m->inL), b = takePeak (m->inR);
+            inLevel = std::max (std::max (a, b), inLevel * 0.85f);
+            dynGr = std::max (takePeak (m->dynGr), dynGr * 0.85f);
+            gateGr = std::max (takePeak (m->gateGr), gateGr * 0.85f);
+        }
+        gateGraph.update();
+        dynGraph.update();
+        eqGraph.update();
+        repaint (meterArea);
+        repaint (grBarOf (gateGraph).toNearestInt().expanded (1));
+        repaint (grBarOf (dynGraph).toNearestInt().expanded (1));
+    }
+
+private:
+    int cur() const { return ses.model.strip (ses.selected) != nullptr ? ses.selected : -1; }
+    IdFn idFn() { return [this] { return cur(); }; }
+    static std::string band (int b) { return "eq/bands/" + std::to_string (b); }
+    bool gateOnNow() const { return cur() >= 0 && ses.model.getFlag (cur(), "gate/on"); }
+    bool dynOnNow() const { return cur() >= 0 && ses.model.getFlag (cur(), "dyn/on"); }
+    juce::Rectangle<float> grBarOf (const juce::Component& gph) const { return { (float) gph.getRight() + 3.0f, (float) gph.getY(), 6.0f, (float) gph.getHeight() }; }
+
+    // La configuració de dinàmica d'un lloc (per als gràfics), feta quan canvien els valors
+    const mixer::DynSlotCfg& slotCfg (const std::string& sl) const { return sl == "gate" ? gateCfg : dynCfg; }
+    void curves()
+    {
+        const int id = cur();
+        auto make = [&] (const char* sl, mixer::DynSlotCfg& c)
+        {
+            c = mixer::DynSlotCfg();
+            const wing::JValue* v = mixer::Model::node (ses.model.strip (id), sl);
+            c.mdl = ses.model.getText (id, std::string (sl) + "/mdl");
+            const wing::DynModel* m = mixer::findDyn (c.mdl);
+            c.emulated = v != nullptr && m != nullptr && m->make != nullptr && m->make (wing::FxRead { v }, c.cfg);
+        };
+        make ("gate", gateCfg);
+        make ("dyn", dynCfg);
+        eqBands.clear();
+        for (int b = 0; b < 8 && ses.model.has (id, band (b)); ++b)
+        {
+            const int t = mixer::eqTypeOf (ses.model.getText (id, band (b) + "/type"));
+            eqBands.emplace_back();
+            eqBands.back().set (t, t == m32::map::LCut, 48000.0, ses.model.getNum (id, band (b) + "/f", 1000), ses.model.getNum (id, band (b) + "/g", 0), ses.model.getNum (id, band (b) + "/q", 1));
+        }
+        eqGraph.numBands = (int) eqBands.size();
+        lcCurve = m32::Biquad(); hcCurve = m32::Biquad();
+        if (ses.model.getFlag (id, "lc/on")) lcCurve.setPass (true, 48000.0, ses.model.getNum (id, "lc/f", 80), 0.7071);
+        if (ses.model.getFlag (id, "hc/on")) hcCurve.setPass (false, 48000.0, ses.model.getNum (id, "hc/f", 18000), 0.7071);
+        gateGraph.repaint(); dynGraph.repaint(); eqGraph.repaint();
+    }
+
+    void stripsCombo()
+    {
+        std::string sig;
+        for (int id : ses.model.stripIds()) sig += std::to_string (id) + ses.model.name (id) + ",";
+        if (sig != comboSig)
+        {
+            comboSig = sig;
+            stripBox.clear (juce::dontSendNotification);
+            for (int id : ses.model.stripIds()) stripBox.addItem (kindName (ses.model.kind (id)) + "  " + S (ses.model.name (id)), id);
+        }
+        stripBox.setSelectedId (cur() > 0 ? cur() : 0, juce::dontSendNotification);
+    }
+
+    std::string structure() const
+    {
+        const int id = cur();
+        if (id < 0) return "-";
+        std::string s = std::to_string (id) + "|" + ses.model.getText (id, "gate/mdl") + "|" + ses.model.getText (id, "dyn/mdl") + "|"
+                      + (ses.model.stereo (id) ? "st" : "mono") + "|" + std::to_string (ses.inChoices()) + "|" + std::to_string (ses.rack->known.getNumTypes());
+        for (int t : ses.model.sendTargets (id)) s += "," + std::to_string (t) + ses.model.name (t);
+        for (int o : ses.model.stripIds()) s += ";" + std::to_string (o) + (ses.model.canSend (id, o) ? "y" : "n");
+        for (int k = 0; k < ses.model.insertCount (id); ++k) s += "/" + ses.model.getText (id, "ins/" + std::to_string (k) + "/uid");
+        return s;
+    }
+
+    // ---- Construcció dels controls de la tira oberta -----------------------------------------------------
+    template <typename T> T* own (std::unique_ptr<T> c, std::vector<juce::Component*>& group)
+    {
+        T* raw = c.get();
+        if (auto* b = dynamic_cast<Bound*> (raw)) bound.push_back (b);
+        addAndMakeVisible (*raw);
+        group.push_back (raw);
+        comps.push_back (std::move (c));
+        return raw;
+    }
+    juce::StringArray physNames() const
+    {
+        juce::StringArray a { U ("—") };
+        for (int k = 0; k < ses.inChoices(); ++k) a.add ("IN " + juce::String (k + 1));
+        return a;
+    }
+    std::vector<double> physValues() const
+    {
+        std::vector<double> v { -1.0 };
+        for (int k = 0; k < ses.inChoices(); ++k) v.push_back (k);
+        return v;
+    }
+
+    // El model d'un lloc de dinàmica (els de la WING i els circuits) i els seus controls
+    void dynControls (const char* slot, juce::Colour col, std::vector<juce::Component*>& head, std::vector<juce::Component*>& knobs)
+    {
+        const int id = cur();
+        const std::string sl = slot;
+        own (std::make_unique<MToggle> (ses, idFn(), sl + "/on", sl == "gate" ? "GATE" : "COMP", col), head);
+        auto box = std::make_unique<juce::ComboBox>();
+        const auto& lib = wing::dynLibrary();
+        const auto& circ = wing::circuitLibrary();
+        const std::string curM = ses.model.getText (id, sl + "/mdl");
+        for (size_t k = 0; k < lib.size(); ++k) box->addItem (S (lib[k].name) + (lib[k].make == nullptr ? U ("  · sense so") : juce::String()), (int) k + 1);
+        box->addSectionHeading (U ("Circuits (Console Lab)"));
+        for (size_t k = 0; k < circ.size(); ++k) box->addItem (S (circ[k].name), 1000 + (int) k);
+        for (size_t k = 0; k < lib.size(); ++k) if (curM == lib[k].code) box->setSelectedId ((int) k + 1, juce::dontSendNotification);
+        for (size_t k = 0; k < circ.size(); ++k) if (curM == circ[k].code) box->setSelectedId (1000 + (int) k, juce::dontSendNotification);
+        auto* b = box.get();
+        box->onChange = [this, b, id, sl]
+        {
+            const int sel = b->getSelectedId();
+            const std::string code = sel >= 1000 ? wing::circuitLibrary()[(size_t) (sel - 1000)].code : wing::dynLibrary()[(size_t) sel - 1].code;
+            juce::MessageManager::callAsync ([this, id, sl, code] { ses.model.setDynModel (id, sl, code); ses.changed(); });
+        };
+        own (std::move (box), head);
+        if (const wing::DynModel* dm = mixer::findDyn (curM))
+            for (const auto& p : dm->params)
+            {
+                const std::string path = sl + "/" + p.key;
+                if (p.isBool) own (std::make_unique<MToggle> (ses, idFn(), path, S (p.label), col), knobs);
+                else if (p.opts != nullptr) own (std::make_unique<MChoice> (ses, idFn(), path, S (p.label), juce::StringArray::fromTokens (p.opts, "|", "")), knobs);
+                else if (p.specials != nullptr) continue;          // (número o opció especial: encara no)
+                else own (std::make_unique<MKnob> (ses, idFn(), path, S (p.label), col, p.lo, p.hi, p.def, S (p.unit ? p.unit : ""), p.log), knobs);
+            }
+    }
+
+    void rebuild()
+    {
+        bound.clear(); comps.clear();
+        for (auto* g : { &gIn, &gGateHead, &gGate, &gEqHead, &gEq, &gDynHead, &gDyn, &gSend, &gIns, &gFader }) g->clear();
+        addSendBox = addPluginBtn = nullptr;
+        for (auto* c : std::initializer_list<juce::Component*> { &gateGraph, &dynGraph, &eqGraph, &fader, &stereoBtn }) removeChildComponent (c);
+        insNote.clear();
+        const int id = cur();
+        for (auto* c : std::initializer_list<juce::Component*> { &title, &nameEd, &delBtn, &moveBtn[0], &moveBtn[1] }) c->setVisible (id >= 0);
+        if (id >= 0)
+        {
+            // ENTRADA
+            addAndMakeVisible (stereoBtn);
+            gIn.push_back (&stereoBtn);
+            own (std::make_unique<MToggle> (ses, idFn(), "inv", U ("Ø"), m32ui::input), gIn);
+            own (std::make_unique<MToggle> (ses, idFn(), "lc/on", "LC", m32ui::input), gIn);
+            own (std::make_unique<MToggle> (ses, idFn(), "hc/on", "HC", m32ui::input), gIn);
+            own (std::make_unique<MChoice> (ses, idFn(), "in/l", ses.model.stereo (id) ? "ENTRADA L" : "ENTRADA", physNames(), physValues()), gIn);
+            if (ses.model.stereo (id)) own (std::make_unique<MChoice> (ses, idFn(), "in/r", "ENTRADA R", physNames(), physValues()), gIn);
+            own (std::make_unique<MKnob> (ses, idFn(), "trim", "TRIM", m32ui::input, -24, 24, 0, "dB", false), gIn);
+            own (std::make_unique<MKnob> (ses, idFn(), "lc/f", "LO CUT", m32ui::input, 20, 1000, 80, "Hz", true), gIn);
+            own (std::make_unique<MKnob> (ses, idFn(), "hc/f", "HI CUT", m32ui::input, 1000, 20000, 18000, "Hz", true), gIn);
+            // GATE i DINÀMICA
+            dynControls ("gate", m32ui::gate, gGateHead, gGate);
+            addAndMakeVisible (gateGraph);
+            dynControls ("dyn", m32ui::dyn, gDynHead, gDyn);
+            addAndMakeVisible (dynGraph);
+            // EQ
+            own (std::make_unique<MToggle> (ses, idFn(), "eq/on", "EQ", m32ui::eq), gEqHead);
+            addAndMakeVisible (eqGraph);
+            for (int b = 0; b < 8 && ses.model.has (id, band (b)); ++b)
+            {
+                own (std::make_unique<MChoice> (ses, idFn(), band (b) + "/type", juce::String(), juce::StringArray { "LCUT", "LSHV", "PEQ", "VEQ", "HSHV", "HCUT" }), gEq);
+                own (std::make_unique<MKnob> (ses, idFn(), band (b) + "/g", juce::String (b + 1) + " G", m32ui::eq, -15, 15, 0, "dB", false), gEq);
+                own (std::make_unique<MKnob> (ses, idFn(), band (b) + "/f", juce::String (b + 1) + " F", m32ui::eq, 20, 20000, 1000, "Hz", true), gEq);
+                own (std::make_unique<MKnob> (ses, idFn(), band (b) + "/q", juce::String (b + 1) + " Q", m32ui::eq, 0.3, 10, 1, "", true), gEq);
+            }
+            // ENVIAMENTS: una cel·la per envio (destí, nivell, presa, ON, treu) i "+ Envia a..."
+            for (int t : ses.model.sendTargets (id))
+            {
+                const std::string p = ses.model.sendPath (id, t);
+                const juce::Colour kc = kindColour (ses.model.kind (t));
+                auto name = std::make_unique<juce::TextButton> (S (ses.model.name (t)));
+                name->setColour (juce::TextButton::buttonColourId, kc.withAlpha (0.25f));
+                name->setTooltip (U ("Obre ") + S (ses.model.name (t)));
+                name->onClick = [this, t] { juce::MessageManager::callAsync ([this, t] { ses.select (t); }); };
+                own (std::move (name), gSend);
+                own (std::make_unique<MLevel> (ses, idFn(), p + "/lvl", kc), gSend);
+                own (std::make_unique<MChoice> (ses, idFn(), p + "/tap", juce::String(), juce::StringArray { "in", "pre", "post" }, std::vector<double> {}, juce::StringArray { "IN", "PRE", "POST" }), gSend);
+                own (std::make_unique<MToggle> (ses, idFn(), p + "/on", "ON", kc), gSend);
+                auto rm = std::make_unique<juce::TextButton> (U ("×"));
+                rm->setTooltip (U ("Treu l'envio"));
+                rm->onClick = [this, id, t] { juce::MessageManager::callAsync ([this, id, t] { ses.model.removeSend (id, t); ses.changed(); }); };
+                own (std::move (rm), gSend);
+            }
+            {
+                auto box = std::make_unique<juce::ComboBox>();
+                box->setTextWhenNothingSelected (U ("+ Envia a..."));
+                for (int o : ses.model.stripIds())
+                    if (ses.model.canSend (id, o)) box->addItem (kindName (ses.model.kind (o)) + "  " + S (ses.model.name (o)), o);
+                if (box->getNumItems() == 0) box->setTextWhenNothingSelected (U ("(cap canal on enviar sense fer un bucle)"));
+                auto* b = box.get();
+                box->onChange = [this, b, id] { const int to = b->getSelectedId(); juce::MessageManager::callAsync ([this, id, to] { ses.model.addSend (id, to, 0.0f, mixer::TapPost); ses.changed(); }); };
+                addSendBox = own (std::move (box), gSend);
+            }
+            // INSERTS: plugins (ON, nom -> finestra, amunt, treu) i "+ PLUGIN"
+            for (int k = 0; k < ses.model.insertCount (id); ++k)
+            {
+                const std::string p = "ins/" + std::to_string (k);
+                const std::string uid = ses.model.getText (id, p + "/uid");
+                own (std::make_unique<MToggle> (ses, idFn(), p + "/on", "ON", juce::Colour (0xff9b7be0)), gIns);
+                const juce::String err = ses.rack->error (uid);
+                auto name = std::make_unique<juce::TextButton> (S (ses.model.getText (id, p + "/name")) + (err.isNotEmpty() ? U (" (no s'obre)") : juce::String()));
+                name->setTooltip (err.isNotEmpty() ? err : U ("Obre la finestra del plugin") + U ("  ·  ") + S (ses.model.getText (id, p + "/maker")) + " " + S (ses.model.getText (id, p + "/format")));
+                name->onClick = [this, uid] { ses.rack->openEditor (uid); };
+                own (std::move (name), gIns);
+                auto up = std::make_unique<juce::TextButton> (U ("▲"));
+                up->setTooltip (U ("Abans (l'ordre dels inserts)"));
+                up->setEnabled (k > 0);
+                up->onClick = [this, id, k] { juce::MessageManager::callAsync ([this, id, k] { ses.model.moveInsert (id, k, k - 1); ses.changed(); }); };
+                own (std::move (up), gIns);
+                auto rm = std::make_unique<juce::TextButton> (U ("×"));
+                rm->setTooltip (U ("Treu el plugin"));
+                rm->onClick = [this, id, k] { juce::MessageManager::callAsync ([this, id, k] { ses.model.removeInsert (id, k); ses.changed(); }); };
+                own (std::move (rm), gIns);
+            }
+            {
+                auto add = std::make_unique<juce::TextButton> ("+ PLUGIN");
+                add->onClick = [this, id] { pluginMenu (id); };
+                addPluginBtn = own (std::move (add), gIns);
+                if (ses.rack->known.getNumTypes() == 0) insNote = U ("Encara no hi ha plugins a la llista: Configuració → Plugins... per buscar-los.");
+                else if (ses.model.insertCount (id) == 0) insNote = U ("Van després del COMP, abans del fader. La latència es compensa.");
+            }
+            // CANAL: PAN, MUTE i fader
+            own (std::make_unique<MKnob> (ses, idFn(), "pan", "PAN", wingAccent, -100, 100, 0, "", false), gFader);
+            own (std::make_unique<MToggle> (ses, idFn(), "mute", "MUTE", mute), gFader);
+            addAndMakeVisible (fader);
+            curves();
+        }
+        layoutContent();
+    }
+
+    void pluginMenu (int id)
+    {
+        juce::PopupMenu m;
+        auto types = ses.rack->known.getTypes();
+        if (types.isEmpty()) m.addItem (1, U ("No hi ha plugins: Configuració → Plugins..."), false);
+        else juce::KnownPluginList::addToMenu (m, types, juce::KnownPluginList::sortByManufacturer);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (addPluginBtn), [this, id, types] (int r)
+        {
+            const int k = juce::KnownPluginList::getIndexChosenByMenu (types, r);
+            if (k < 0) return;
+            ses.model.addInsert (id, PluginRack::fieldsFor (types.getReference (k)));
+            ses.changed();
+        });
+    }
+
+    // ---- Disposició ---------------------------------------------------------------------------------------
+    static void grid (const std::vector<juce::Component*>& cs, juce::Rectangle<int> a, int cols, int h)
+    {
+        if (cs.empty() || cols <= 0) return;
+        const int w = a.getWidth() / cols;
+        for (size_t k = 0; k < cs.size(); ++k)
+        {
+            juce::Rectangle<int> cell (a.getX() + (int) (k % (size_t) cols) * w, a.getY() + (int) (k / (size_t) cols) * h, w, h);
+            if (dynamic_cast<juce::Button*> (cs[k]) != nullptr) cell = cell.withSizeKeepingCentre (w - 8, std::min (24, h));   // (un botó, de l'alçada d'un botó)
+            cs[k]->setBounds (cell);
+        }
+    }
+    // Controls d'un model de dinàmica: una graella a baix, i el que queda per al gràfic
+    static juce::Rectangle<int> knobGrid (const std::vector<juce::Component*>& cs, juce::Rectangle<int> a, int cols)
+    {
+        const int n = (int) cs.size();
+        if (n == 0) return a;
+        const int rows = (n + cols - 1) / cols;
+        const int kh = juce::jlimit (40, 56, (a.getHeight() - 90) / rows);
+        auto g = a.removeFromBottom (std::min (a.getHeight() - 40, rows * kh));
+        grid (cs, g, cols, kh);
+        return a;
+    }
+    void layoutContent()
+    {
+        if (cur() < 0) return;
+        // ENTRADA: ST, Ø, LC, HC; les entrades; TRIM, LO CUT, HI CUT
+        {
+            auto a = boxIn.reduced (8).withTrimmedTop (22);
+            auto tg = a.removeFromTop (26);
+            const int w = tg.getWidth() / 4;
+            for (int k = 0; k < 4 && k < (int) gIn.size(); ++k) gIn[(size_t) k]->setBounds (tg.removeFromLeft (w).reduced (2, 0));
+            a.removeFromTop (6);
+            size_t k = 4;
+            const int nIn = ses.model.stereo (cur()) ? 2 : 1;
+            for (int i = 0; i < nIn && k < gIn.size(); ++i, ++k) gIn[k]->setBounds (a.removeFromTop (40));
+            a.removeFromTop (6);
+            std::vector<juce::Component*> kn (gIn.begin() + (long) k, gIn.end());
+            grid (kn, a.removeFromTop (64), 3, 64);
+        }
+        // GATE / DINÀMICA: el botó i el model a dalt, el gràfic al mig, els controls a baix
+        auto dynBox = [] (juce::Rectangle<int> box, std::vector<juce::Component*>& head, std::vector<juce::Component*>& knobs, DynGraph& gph, int cols)
+        {
+            auto a = box.reduced (8).withTrimmedTop (22);
+            auto h = a.removeFromTop (26);
+            if (head.size() >= 2) { head[0]->setBounds (h.removeFromLeft (70)); h.removeFromLeft (6); head[1]->setBounds (h); }
+            a.removeFromTop (6);
+            auto g = knobGrid (knobs, a, cols);
+            g.removeFromRight (12);
+            const int s = std::min (g.getWidth(), g.getHeight());
+            gph.setBounds (g.withSizeKeepingCentre (s, s));
+            gph.setVisible (s >= 40);
+        };
+        dynBox (boxGate, gGateHead, gGate, gateGraph, 3);
+        dynBox (boxDyn, gDynHead, gDyn, dynGraph, 4);
+        // EQ: botó, gràfic i una columna per banda (tipus, G, F, Q)
+        {
+            auto a = boxEq.reduced (8).withTrimmedTop (22);
+            if (! gEqHead.empty()) gEqHead[0]->setBounds (a.removeFromTop (26).removeFromLeft (70));
+            a.removeFromTop (6);
+            const int nb = (int) gEq.size() / 4;
+            auto knobs = a.removeFromBottom (std::min (a.getHeight() / 2, 24 + 3 * 50));
+            eqGraph.setBounds (a.withTrimmedBottom (4));
+            if (nb > 0)
+            {
+                const int w = knobs.getWidth() / nb;
+                for (int b = 0; b < nb; ++b)
+                {
+                    auto col = knobs.withX (knobs.getX() + b * w).withWidth (w).reduced (2, 0);
+                    gEq[(size_t) b * 4]->setBounds (col.removeFromTop (24));
+                    const int kh = col.getHeight() / 3;
+                    for (int k = 1; k < 4; ++k) gEq[(size_t) b * 4 + (size_t) k]->setBounds (col.removeFromTop (kh));
+                }
+            }
+        }
+        // ENVIAMENTS: cel·les de 5 controls (nom, nivell, presa, ON, ×) i el "+"
+        {
+            auto a = boxSend.reduced (8).withTrimmedTop (24);
+            const int cellW = 124, cellH = 96, cols = std::max (1, a.getWidth() / cellW);
+            const int n = gSend.empty() ? 0 : (int) (gSend.size() - 1) / 5;
+            for (int c = 0; c < n; ++c)
+            {
+                auto cell = juce::Rectangle<int> (a.getX() + (c % cols) * cellW, a.getY() + (c / cols) * cellH, cellW - 6, cellH - 6);
+                gSend[(size_t) c * 5]->setBounds (cell.removeFromTop (22));
+                cell.removeFromTop (3);
+                gSend[(size_t) c * 5 + 1]->setBounds (cell.removeFromTop (24));
+                cell.removeFromTop (3);
+                auto row = cell.removeFromTop (24);
+                gSend[(size_t) c * 5 + 2]->setBounds (row.removeFromLeft (58));
+                row.removeFromLeft (3);
+                gSend[(size_t) c * 5 + 4]->setBounds (row.removeFromRight (24));
+                row.removeFromRight (3);
+                gSend[(size_t) c * 5 + 3]->setBounds (row);
+            }
+            if (addSendBox != nullptr)
+                addSendBox->setBounds (juce::Rectangle<int> (a.getX() + (n % cols) * cellW, a.getY() + (n / cols) * cellH, std::min (a.getWidth(), cellW * 2 - 6), 24));
+        }
+        // INSERTS: una fila per plugin (ON, nom, ▲, ×) i el "+"
+        {
+            auto a = boxIns.reduced (8).withTrimmedTop (24);
+            const int n = gIns.empty() ? 0 : (int) (gIns.size() - 1) / 4;
+            for (int k = 0; k < n; ++k)
+            {
+                auto row = a.removeFromTop (26);
+                a.removeFromTop (4);
+                gIns[(size_t) k * 4]->setBounds (row.removeFromLeft (40));
+                row.removeFromLeft (4);
+                gIns[(size_t) k * 4 + 3]->setBounds (row.removeFromRight (26));
+                row.removeFromRight (2);
+                gIns[(size_t) k * 4 + 2]->setBounds (row.removeFromRight (26));
+                row.removeFromRight (4);
+                gIns[(size_t) k * 4 + 1]->setBounds (row);
+            }
+            if (addPluginBtn != nullptr) addPluginBtn->setBounds (a.removeFromTop (26).removeFromLeft (120));
+            a.removeFromTop (6);
+            insNoteArea = a.removeFromTop (48);
+        }
+        // CANAL
+        {
+            auto a = boxFader.reduced (8).withTrimmedTop (22);
+            if (gFader.size() >= 2)
+            {
+                gFader[0]->setBounds (a.removeFromTop (64).withSizeKeepingCentre (80, 64));
+                a.removeFromTop (4);
+                gFader[1]->setBounds (a.removeFromTop (24).reduced (4, 0));
+            }
+            a.removeFromTop (8);
+            dbArea = a.removeFromBottom (16);
+            meterArea = a.removeFromRight (12);
+            a.removeFromRight (2);
+            fader.setBounds (a);
+        }
+        repaint();
+    }
+
+    juce::ComboBox stripBox;
+    juce::TextButton moveBtn[2];
+    juce::Label title;
+    juce::TextEditor nameEd;
+    juce::TextButton stereoBtn, delBtn;
+    juce::Slider fader;
+    DynGraph gateGraph, dynGraph;
+    EqGraph eqGraph;
+    std::vector<m32::EqBand> eqBands;
+    m32::Biquad lcCurve, hcCurve;
+    mixer::DynSlotCfg gateCfg, dynCfg;
+    std::vector<std::unique_ptr<juce::Component>> comps;
+    std::vector<Bound*> bound;
+    std::vector<juce::Component*> gIn, gGateHead, gGate, gEqHead, gEq, gDynHead, gDyn, gSend, gIns, gFader;
+    juce::Component* addSendBox = nullptr;
+    juce::Component* addPluginBtn = nullptr;
+    juce::Rectangle<int> boxIn, boxGate, boxEq, boxDyn, boxSend, boxIns, boxFader, meterArea, dbArea, insNoteArea;
+    juce::String insNote;
+    std::string built, comboSig;
+    float hold = 0, holdR = 0, inLevel = 0, dynGr = 0, gateGr = 0;
+    bool updating = false;
+};
+
+// ============================================================================================================
+// E/S: les entrades de cada tira i què surt per cada sortida física
+// ============================================================================================================
+class IoPage : public Page
+{
+public:
+    explicit IoPage (Session& s) : Page (s)
+    {
+        inView.setViewedComponent (&inContent, false);
+        outView.setViewedComponent (&outContent, false);
+        addAndMakeVisible (inView);
+        addAndMakeVisible (outView);
+    }
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (bg);
+        drawBox (g, boxIn, U ("ENTRADES: les entrades físiques de cada canal"), m32ui::input);
+        drawBox (g, boxOut, U ("SORTIDES FÍSIQUES: què surt per cada una"), wingAccent);
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (8, 6);
+        boxIn = r.removeFromLeft (r.getWidth() / 2 - 3);
+        r.removeFromLeft (6);
+        boxOut = r;
+        inView.setBounds (boxIn.reduced (8).withTrimmedTop (24));
+        outView.setBounds (boxOut.reduced (8).withTrimmedTop (24));
+        layout();
+    }
+    void sync() override
+    {
+        std::string sig = std::to_string (ses.inChoices()) + "/" + std::to_string (ses.numOuts());
+        for (int id : ses.model.stripIds()) sig += "," + std::to_string (id) + ses.model.name (id) + (ses.model.stereo (id) ? "s" : "m");
+        if (sig != built) { built = sig; rebuild(); }
+        for (auto* b : bound) b->refresh();
+        updating = true;
+        for (size_t k = 0; k < outBoxes.size(); ++k)
+        {
+            int sel = 1;
+            if (const auto* o = ses.model.findOut ((int) k))
+            {
+                const int strip = (int) mixer::Model::num (o, "strip", -1), tap = mixer::tapOf (mixer::Model::text (o, "tap")), side = mixer::Model::text (o, "side") == "R" ? 1 : 0;
+                for (size_t i = 0; i < codes.size(); ++i) if (codes[i].strip == strip && codes[i].tap == tap && codes[i].side == side) sel = (int) i + 1;
+            }
+            if (! outBoxes[k]->isPopupActive()) outBoxes[k]->setSelectedId (sel, juce::dontSendNotification);
+        }
+        updating = false;
+    }
+
+private:
+    struct Code { int strip, tap, side; };
+    void rebuild()
+    {
+        bound.clear(); inRows.clear(); inContent.removeAllChildren();
+        outBoxes.clear(); outLabels.clear(); outContent.removeAllChildren(); codes.clear(); items.clear();
+        juce::StringArray phys { U ("—") };
+        std::vector<double> vals { -1.0 };
+        for (int k = 0; k < ses.inChoices(); ++k) { phys.add ("IN " + juce::String (k + 1)); vals.push_back (k); }
+        for (int id : ses.model.stripIds())
+        {
+            auto l = std::make_unique<juce::Label> (juce::String(), kindName (ses.model.kind (id)) + "  " + S (ses.model.name (id)));
+            l->setColour (juce::Label::textColourId, kindColour (ses.model.kind (id)));
+            inContent.addAndMakeVisible (*l);
+            inRows.push_back (std::move (l));
+            for (const char* side : { "in/l", "in/r" })
+            {
+                const bool use = std::string (side) == "in/l" || ses.model.stereo (id);
+                auto c = std::make_unique<MChoice> (ses, [id] { return id; }, side, juce::String(), phys, vals);
+                bound.push_back (c.get());
+                if (use) inContent.addAndMakeVisible (*c); else inContent.addChildComponent (*c);
+                inRows.push_back (std::move (c));
+            }
+        }
+        items.add (U ("—")); codes.push_back ({ -1, 0, 0 });
+        for (int id : ses.model.stripIds())
+        {
+            const juce::String n = S (ses.model.name (id));
+            const bool st = ses.model.stereo (id);
+            items.add (n + "  post L"); codes.push_back ({ id, mixer::TapPost, 0 });
+            items.add (n + "  post R"); codes.push_back ({ id, mixer::TapPost, 1 });
+            items.add (n + (st ? "  pre L" : "  pre")); codes.push_back ({ id, mixer::TapPre, 0 });
+            if (st) { items.add (n + "  pre R"); codes.push_back ({ id, mixer::TapPre, 1 }); }
+            items.add (n + (st ? "  entrada L" : "  entrada")); codes.push_back ({ id, mixer::TapInput, 0 });
+            if (st) { items.add (n + "  entrada R"); codes.push_back ({ id, mixer::TapInput, 1 }); }
+        }
+        for (int k = 0; k < std::max (2, ses.numOuts()); ++k)
+        {
+            auto l = std::make_unique<juce::Label> (juce::String(), "OUT " + juce::String (k + 1));
+            l->setColour (juce::Label::textColourId, dimText);
+            outContent.addAndMakeVisible (*l);
+            outLabels.push_back (std::move (l));
+            auto b = std::make_unique<juce::ComboBox>();
+            for (int i = 0; i < items.size(); ++i) b->addItem (items[i], i + 1);
+            auto* raw = b.get();
+            b->onChange = [this, raw, k]
+            {
+                const int i = raw->getSelectedId() - 1;
+                if (i < 0 || updating) return;
+                const auto c = codes[(size_t) i];
+                if (c.strip < 0) ses.model.clearOut (k); else ses.model.setOut (k, c.strip, c.tap, c.side);
+                ses.changed();
+            };
+            outContent.addAndMakeVisible (*b);
+            outBoxes.push_back (std::move (b));
+        }
+        layout();
+    }
+    void layout()
+    {
+        const int wi = std::max (300, inView.getWidth() - 14);
+        int y = 0;
+        for (size_t k = 0; k + 2 < inRows.size(); k += 3)
+        {
+            inRows[k]->setBounds (0, y, wi - 240, 26);
+            inRows[k + 1]->setBounds (wi - 236, y + 1, 112, 24);
+            inRows[k + 2]->setBounds (wi - 118, y + 1, 112, 24);
+            y += 30;
+        }
+        inContent.setSize (wi, y);
+        const int wo = std::max (300, outView.getWidth() - 14);
+        y = 0;
+        for (size_t k = 0; k < outBoxes.size(); ++k)
+        {
+            outLabels[k]->setBounds (0, y, 70, 26);
+            outBoxes[k]->setBounds (74, y + 1, std::min (360, wo - 74), 24);
+            y += 30;
+        }
+        outContent.setSize (wo, y);
+    }
+    juce::Rectangle<int> boxIn, boxOut;
+    juce::Viewport inView, outView;
+    juce::Component inContent, outContent;
+    std::vector<std::unique_ptr<juce::Component>> inRows;
+    std::vector<Bound*> bound;
+    std::vector<std::unique_ptr<juce::ComboBox>> outBoxes;
+    std::vector<std::unique_ptr<juce::Label>> outLabels;
+    juce::StringArray items;
+    std::vector<Code> codes;
+    std::string built;
+    bool updating = false;
+};
+
+// ============================================================================================================
+// La finestra: barra (nom, escena, CPU), pestanyes, botons per crear tires, i la pàgina
+// ============================================================================================================
+class MixerView : public juce::Component, private juce::Timer
+{
+public:
+    explicit MixerView (Session& s) : ses (s), cpu (s.dm, s.blockLoad)
+    {
+        setLookAndFeel (&laf);
+        pages.push_back (std::make_unique<StripsPage> (s));
+        pages.push_back (std::make_unique<StripPage> (s));
+        pages.push_back (std::make_unique<IoPage> (s));
+        const char* names[] = { "CANALS", "CANAL", "E/S" };
+        for (int k = 0; k < 3; ++k)
+        {
+            tabs[k].setButtonText (names[k]);
+            tabs[k].setColour (juce::TextButton::buttonOnColourId, wingAccent);
+            tabs[k].onClick = [this, k] { setPage (k); };
+            addAndMakeVisible (tabs[k]);
+            addChildComponent (*pages[(size_t) k]);
+            pages[(size_t) k]->openStrip = [this] (int) { setPage (1); };
+        }
+        for (auto [label, kind, st] : { std::tuple<const char*, Kind, bool> { "+ CANAL", Kind::Channel, false }, { "+ CANAL ST", Kind::Channel, true },
+                                        { "+ BUS", Kind::Bus, true }, { "+ MATRIU", Kind::Matrix, true }, { "+ MAIN", Kind::Main, true } })
+        {
+            auto b = std::make_unique<juce::TextButton> (label);
+            b->setColour (juce::TextButton::buttonColourId, kindColour (kind).withAlpha (0.28f));
+            const Kind k = kind; const bool stereo = st;
+            b->onClick = [this, k, stereo] { ses.selected = ses.model.addStrip (k, stereo); revealNew(); ses.changed(); };
+            addAndMakeVisible (*b);
+            addButtons.push_back (std::move (b));
+        }
+        addAndMakeVisible (cpu);
+        ses.onChanged = [this] { pendingSync = true; };
+        setPage (0);
+        startTimerHz (30);
+    }
+    ~MixerView() override { stopTimer(); ses.onChanged = nullptr; setLookAndFeel (nullptr); }
+
+    void setPage (int k)
+    {
+        page = k;
+        for (int i = 0; i < 3; ++i) { tabs[i].setToggleState (i == k, juce::dontSendNotification); pages[(size_t) i]->setVisible (i == k); }
+        pages[(size_t) k]->sync();
+    }
+    void step() { pendingSync = true; timerCallback(); }       // (les captures: sense esperar el temporitzador)
+    void revealNew() { if (auto* sp = dynamic_cast<StripsPage*> (pages[0].get())) sp->reveal (ses.selected); }
+    void setBank (int b) { if (auto* sp = dynamic_cast<StripsPage*> (pages[0].get())) sp->setBank (b); }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (bg);
+        g.setColour (wingAccent); g.setFont (font (18.0f, true));
+        g.drawText ("MIXER", 12, 4, 80, 26, juce::Justification::centredLeft);
+        g.setColour (dimText); g.setFont (font (11.0f));
+        g.drawText (ses.sceneName() + (ses.unsaved ? U ("  (canvis sense desar)") : juce::String()) + U ("   ·   ") + juce::String ((int) ses.model.stripIds().size()) + " canals"
+                    + U ("   ·   ") + juce::String (ses.sampleRate() / 1000.0, 1) + " kHz",
+                    92, 4, 600, 26, juce::Justification::centredLeft);
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        auto top = r.removeFromTop (34);
+        cpu.setBounds (top.removeFromRight (290).reduced (6, 3));
+        auto tabRow = r.removeFromTop (34).reduced (10, 3);
+        for (int k = 0; k < 3; ++k) { tabs[k].setBounds (tabRow.removeFromLeft (106)); tabRow.removeFromLeft (4); }
+        for (auto it = addButtons.rbegin(); it != addButtons.rend(); ++it) { (*it)->setBounds (tabRow.removeFromRight (96)); tabRow.removeFromRight (4); }
+        for (auto& p : pages) p->setBounds (r);
+    }
+
+private:
+    void timerCallback() override
+    {
+        if (pendingSync) { pendingSync = false; pages[(size_t) page]->sync(); repaint (0, 0, getWidth() - 300, 34); }
+        pages[(size_t) page]->tick();
+    }
+
+    Session& ses;
+    m32ui::LookAndFeel laf;
+    CpuMeter cpu;
+    juce::TextButton tabs[3];
+    std::vector<std::unique_ptr<Page>> pages;
+    std::vector<std::unique_ptr<juce::TextButton>> addButtons;
+    int page = 0;
+    bool pendingSync = false;
+};
+
+} // namespace
+
+// ============================================================================================================
+// L'aplicació: finestra i menús
+// ============================================================================================================
+class MixerApp : public juce::JUCEApplication, public juce::MenuBarModel
+{
+public:
+    const juce::String getApplicationName() override    { return "Console Lab Mixer"; }
+    const juce::String getApplicationVersion() override { return JUCE_APPLICATION_VERSION_STRING; }
+    // (les captures i la prova dels plugins poden córrer amb el mesclador obert: no toquen la targeta ni desen res)
+    bool moreThanOneInstanceAllowed() override
+    {
+        const auto p = getCommandLineParameters();
+        return p.contains ("--shot") || p.contains ("--plugin-selftest");
+    }
+
+    void initialise (const juce::String& cmd) override
+    {
+        // --shot carpeta: captures de la finestra (per revisar el disseny) i surt
+        const auto args = juce::StringArray::fromTokens (cmd, true);
+        const int k = args.indexOf ("--shot");
+        if (k >= 0) { shots (juce::File::getCurrentWorkingDirectory().getChildFile (args[k + 1].unquoted())); quit(); return; }
+        // --plugin-selftest: obre plugins AU del sistema com a inserts i comprova el so, la latència i l'estat
+        if (args.contains ("--plugin-selftest")) { setApplicationReturnValue (pluginSelftest() ? 0 : 1); quit(); return; }
+        ses = std::make_unique<Session>();
+        window = std::make_unique<Window> (*ses);
+       #if JUCE_MAC
+        juce::MenuBarModel::setMacMainMenu (this);
+       #else
+        window->setMenuBar (this);
+       #endif
+    }
+    void shutdown() override
+    {
+       #if JUCE_MAC
+        juce::MenuBarModel::setMacMainMenu (nullptr);
+       #endif
+        pluginWindow = nullptr;
+        window = nullptr;
+        ses = nullptr;
+    }
+    void systemRequestedQuit() override { quit(); }
+
+    juce::StringArray getMenuBarNames() override { return { "Arxiu", "Canal", U ("Configuració") }; }
+    juce::PopupMenu getMenuForIndex (int idx, const juce::String&) override
+    {
+        juce::PopupMenu m;
+        if (idx == 0)
+        {
+            m.addItem (1, U ("Escena nova"));
+            m.addItem (2, U ("Obre..."));
+            m.addSeparator();
+            m.addItem (3, "Desa", ses->currentFile.existsAsFile());
+            m.addItem (4, "Desa com a...");
+        }
+        else if (idx == 1)
+        {
+            m.addItem (10, "Afegeix un canal mono");
+            m.addItem (11, U ("Afegeix un canal estèreo"));
+            m.addItem (12, "Afegeix un bus");
+            m.addItem (13, "Afegeix una matriu");
+            m.addItem (14, "Afegeix un main");
+            m.addSeparator();
+            m.addItem (15, "Esborra el canal obert", ses->model.strip (ses->selected) != nullptr);
+        }
+        else if (idx == 2)
+        {
+            m.addItem (20, U ("Targeta de so..."));
+            m.addItem (21, U ("Plugins..."));
+        }
+        return m;
+    }
+    void menuItemSelected (int id, int) override
+    {
+        Session& s = *ses;
+        switch (id)
+        {
+            case 1: s.newScene(); break;
+            case 2:
+                chooser = std::make_unique<juce::FileChooser> ("Obre una escena", s.currentFile.existsAsFile() ? s.currentFile.getParentDirectory() : juce::File(), "*.clmix;*.json");
+                chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                                      [this] (const juce::FileChooser& fc) { if (fc.getResult().existsAsFile()) ses->open (fc.getResult()); });
+                break;
+            case 3: if (s.currentFile.existsAsFile()) s.saveTo (s.currentFile); break;
+            case 4:
+                chooser = std::make_unique<juce::FileChooser> ("Desa l'escena", s.currentFile.existsAsFile() ? s.currentFile : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("escena.clmix"), "*.clmix");
+                chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
+                                      [this] (const juce::FileChooser& fc) { auto f = fc.getResult(); if (f != juce::File()) ses->saveTo (f.withFileExtension (".clmix")); });
+                break;
+            case 10: s.selected = s.model.addStrip (Kind::Channel, false); revealNew(); s.changed(); break;
+            case 11: s.selected = s.model.addStrip (Kind::Channel, true); revealNew(); s.changed(); break;
+            case 12: s.selected = s.model.addStrip (Kind::Bus, true); revealNew(); s.changed(); break;
+            case 13: s.selected = s.model.addStrip (Kind::Matrix, true); revealNew(); s.changed(); break;
+            case 14: s.selected = s.model.addStrip (Kind::Main, true); revealNew(); s.changed(); break;
+            case 15: s.model.removeStrip (s.selected); s.selected = -1; s.changed(); break;
+            case 20:
+            {
+                auto* sel = new juce::AudioDeviceSelectorComponent (s.dm, 0, mixer::Engine::kMaxPhys, 0, mixer::Engine::kMaxPhys, false, false, false, false);
+                sel->setSize (520, 460);
+                juce::DialogWindow::LaunchOptions o;
+                o.content.setOwned (sel);
+                o.dialogTitle = "Targeta de so";
+                o.dialogBackgroundColour = m32ui::panel;
+                o.escapeKeyTriggersCloseButton = true;
+                o.useNativeTitleBar = true;
+                o.resizable = false;
+                o.launchAsync();
+                break;
+            }
+            case 21:
+            {
+                // La llista de plugins: "Options..." -> "Scan for new or updated..." per buscar-los
+                if (pluginWindow != nullptr) { pluginWindow->toFront (true); break; }
+                auto* list = new juce::PluginListComponent (s.rack->formats, s.rack->known, s.rack->deadMansPedal(), s.settings.get(), true);
+                list->setSize (760, 520);
+                pluginWindow = std::make_unique<PluginWindow> (list, [this] { juce::MessageManager::callAsync ([this] { pluginWindow = nullptr; ses->changed(); }); });
+                break;
+            }
+            default: break;
+        }
+    }
+
+private:
+    void revealNew() { if (window != nullptr) if (auto* v = dynamic_cast<MixerView*> (window->getContentComponent())) v->revealNew(); }
+
+    void shots (const juce::File& dir)
+    {
+        dir.createDirectory();
+        Session s (true);
+        auto& m = s.model;
+        const auto ids = m.stripIds();
+        const int bus = m.addStrip (Kind::Bus, true), mtx = m.addStrip (Kind::Matrix, true);
+        m.addSend (ids[1], bus, -6.0f); m.addSend (ids[2], bus, -3.0f); m.addSend (ids[0], mtx);
+        m.setText (ids[1], "name", "Kick"); m.setText (ids[2], "name", "Caixa");
+        m.setFlag (ids[1], "dyn/on", true); m.setFlag (ids[1], "gate/on", true); m.setNum (ids[1], "eq/bands/1/g", 5);
+        m.setFlag (ids[1], "lc/on", true);
+        m.setDynModel (ids[2], "dyn", "LA2A-C"); m.setFlag (ids[2], "dyn/on", true);
+        m.setNum (ids[3], "fdr", -12); m.setNum (ids[4], "pan", -60); m.setFlag (ids[5], "mute", true);
+        s.publishNow();
+        MixerView v (s);
+        v.setSize (1400, 820);
+        auto snap = [&] (const juce::String& name)
+        {
+            v.step();
+            juce::File f = dir.getChildFile (name + ".png");
+            f.deleteFile();
+            juce::FileOutputStream out (f);
+            juce::PNGImageFormat().writeImageToStream (v.createComponentSnapshot (v.getLocalBounds(), true, 1.0f), out);
+        };
+        s.selected = ids[1];
+        v.setPage (0); v.setBank (0); snap ("mixer_canals");
+        v.setBank (2); snap ("mixer_canals_busos");
+        v.setBank (0);
+        v.setPage (1); snap ("mixer_canal");
+        s.selected = ids[2]; s.changed(); snap ("mixer_canal_la2a");
+        s.selected = bus; s.changed(); snap ("mixer_canal_bus");
+        v.setPage (2); snap ("mixer_es");
+    }
+
+    // Prova dels plugins: els AU d'Apple (sempre hi són al Mac). Escriu el resultat i torna si tot és correcte.
+    bool pluginSelftest()
+    {
+        int fails = 0;
+        auto check = [&] (bool ok, const juce::String& what) { std::printf ("%s  %s\n", ok ? "ok   " : "FALLA", what.toRawUTF8()); if (! ok) ++fails; };
+        Session s (true);
+        // els AU del sistema
+        juce::AudioPluginFormat* au = nullptr;
+        for (auto* f : s.rack->formats.getFormats()) if (f->getName() == "AudioUnit") au = f;
+        if (au == nullptr) { check (false, "no hi ha el format AudioUnit"); return false; }
+        juce::OwnedArray<juce::PluginDescription> found;
+        juce::PluginDescription delay, limiter;
+        for (const auto& id : au->searchPathsForPlugins ({}, true, false))
+        {
+            if (! (id.contains ("appl"))) continue;
+            found.clear();
+            au->findAllTypesForFile (found, id);
+            for (auto* d : found)
+            {
+                if (d->name == "AUDelay") delay = *d;
+                if (d->name == "AUPeakLimiter") limiter = *d;
+            }
+        }
+        check (delay.name.isNotEmpty() && limiter.name.isNotEmpty(), "AUDelay i AUPeakLimiter (Apple) trobats");
+        if (delay.name.isEmpty() || limiter.name.isEmpty()) return false;
+
+        auto& m = s.model;
+        m.newScene (2);
+        const auto ids = m.stripIds();
+        const int ch1 = ids[1], ch2 = ids[2];
+        m.addInsert (ch1, PluginRack::fieldsFor (limiter));
+        m.setOut (2, ch2, mixer::TapPre, 0);                         // sortida directa del canal 2 (per veure l'alineació)
+        s.engine.prepare (48000.0);
+        s.rack->setRate (48000.0);
+        s.publishNow();
+        const std::string uid = m.getText (ch1, "ins/0/uid");
+        PluginInsert* p = s.rack->find (uid);
+        check (p != nullptr, "AUPeakLimiter obert com a insert del canal 1" + (p ? juce::String() : "  (" + s.rack->error (uid) + ")"));
+        if (p == nullptr) return false;
+        const int lat = p->latency();
+        // un impuls a les entrades 1 i 2; el main ha de tenir els dos canals alineats
+        const int N = 256;
+        std::vector<float> in1 (N), in2 (N), o1 (N), o2 (N), o3 (N);
+        const float* ip[2] = { in1.data(), in2.data() };
+        float* op[3] = { o1.data(), o2.data(), o3.data() };
+        std::vector<float> L, D;
+        for (int b = 0; b < 40; ++b)
+        {
+            std::fill (in1.begin(), in1.end(), 0.0f); std::fill (in2.begin(), in2.end(), 0.0f);
+            if (b == 4) { in1[10] = 0.25f; in2[10] = 0.25f; }
+            s.engine.process (ip, 2, op, 3, N);
+            if (b >= 4) { L.insert (L.end(), o1.begin(), o1.end()); D.insert (D.end(), o3.begin(), o3.end()); }
+        }
+        auto peakAt = [] (const std::vector<float>& v) { int k = 0; for (int i = 0; i < (int) v.size(); ++i) if (std::abs (v[(size_t) i]) > std::abs (v[(size_t) k])) k = i; return k; };
+        const int pl = peakAt (L), pd = peakAt (D);
+        check (s.engine.latency() == lat, U ("latència del pla = la del plugin (") + juce::String (lat) + " mostres)");
+        check (std::abs (L[(size_t) pl]) > 0.2f && pl == 10 + lat, "el so passa pel plugin i el main arriba alineat (pic a " + juce::String (pl) + ", " + juce::String (L[(size_t) pl], 3) + ")");
+        check (pd == pl, "la sortida directa del canal 2 (sense plugin) s'alinea amb el main (pic a " + juce::String (pd) + ")");
+        // l'estat es desa a l'escena i es torna a obrir
+        s.rack->captureStates (m);
+        const std::string scene = m.save();
+        check (! m.getText (ch1, "ins/0/state").empty(), "l'estat del plugin es desa a l'escena (" + juce::String ((int) m.getText (ch1, "ins/0/state").size()) + U (" caràcters)"));
+        // un segon plugin, i treure'n un
+        m.addInsert (ch2, PluginRack::fieldsFor (delay));
+        s.publishNow();
+        check (s.rack->find (m.getText (ch2, "ins/0/uid")) != nullptr, "AUDelay al canal 2");
+        m.removeInsert (ch1, 0);
+        s.publishNow();
+        s.engine.process (ip, 2, op, 3, N);
+        s.engine.collect();
+        check (s.rack->find (uid) == nullptr, "treure el plugin el tanca");
+        mixer::Model m2;
+        check (m2.load (scene) && m2.insertCount (ch1) == 1 && m2.getText (ch1, "ins/0/name") == "AUPeakLimiter", "l'escena amb el plugin es torna a obrir");
+        std::printf (fails == 0 ? "TOT CORRECTE\n" : "HI HA ERRORS (%d)\n", fails);
+        return fails == 0;
+    }
+
+    class Window : public juce::DocumentWindow
+    {
+    public:
+        explicit Window (Session& s) : juce::DocumentWindow ("Console Lab Mixer", m32ui::bg, juce::DocumentWindow::allButtons)
+        {
+            setUsingNativeTitleBar (true);
+            setContentOwned (new MixerView (s), false);
+            setResizable (true, true);
+            setResizeLimits (1200, 720, 10000, 10000);
+            centreWithSize (1400, 820);
+            setVisible (true);
+        }
+        void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
+    };
+    class PluginWindow : public juce::DocumentWindow
+    {
+    public:
+        PluginWindow (juce::Component* c, std::function<void()> onClose)
+            : juce::DocumentWindow ("Plugins", m32ui::panel, juce::DocumentWindow::closeButton), closed (std::move (onClose))
+        {
+            setUsingNativeTitleBar (true);
+            setContentOwned (c, true);
+            setResizable (true, false);
+            centreWithSize (getWidth(), getHeight());
+            setVisible (true);
+        }
+        void closeButtonPressed() override { if (closed) closed(); }
+    private:
+        std::function<void()> closed;
+    };
+
+    std::unique_ptr<Session> ses;
+    std::unique_ptr<Window> window;
+    std::unique_ptr<PluginWindow> pluginWindow;
+    std::unique_ptr<juce::FileChooser> chooser;
+};
+
+START_JUCE_APPLICATION (MixerApp)

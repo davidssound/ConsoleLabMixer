@@ -1,0 +1,294 @@
+// mixer_tests.cpp - Proves del nucli del Console Lab Mixer (core/mixer/): el model (escena, tires, envios sense
+// bucles, sortides), el so (guanys, pan, mute, taps), els models de dinàmica, la compensació de latència, el càlcul
+// en paral·lel (ha de donar el mateix que en sèrie) i el canvi de pla mentre sona.
+#include "mixer/MixerModel.h"
+#include "mixer/MixerEngine.h"
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <thread>
+
+static int failures = 0;
+#define CHECK(cond, ...) do { const bool ok_ = (cond); std::printf ("%s  ", ok_ ? "ok   " : "FALLA"); std::printf (__VA_ARGS__); std::printf ("\n"); if (! ok_) ++failures; } while (0)
+
+using namespace mixer;
+
+// Una targeta de prova: NI entrades i NO sortides de N mostres
+struct Card
+{
+    int N, NI, NO;
+    std::vector<std::vector<float>> in, out;
+    std::vector<const float*> ip; std::vector<float*> op;
+    Card (int n, int ni, int no) : N (n), NI (ni), NO (no), in ((size_t) ni, std::vector<float> ((size_t) n, 0.0f)), out ((size_t) no, std::vector<float> ((size_t) n, 0.0f))
+    {
+        for (auto& v : in) ip.push_back (v.data());
+        for (auto& v : out) op.push_back (v.data());
+    }
+    void run (Engine& e, int blocks = 1) { for (int b = 0; b < blocks; ++b) e.process (ip.data(), NI, op.data(), NO, N); }
+};
+static bool near (double a, double b, double tol) { return std::abs (a - b) <= tol; }
+static double db (double x) { return 20.0 * std::log10 (std::max (1e-12, std::abs (x))); }
+
+// Un insert de prova: retarda (latència declarada) i multiplica
+struct FakeInsert : InsertProcessor
+{
+    int lat; float gain; std::vector<float> bl, br; int pos = 0;
+    FakeInsert (int l, float g) : lat (l), gain (g), bl ((size_t) std::max (1, l), 0.0f), br ((size_t) std::max (1, l), 0.0f) {}
+    void process (float* L, float* R, int n) override
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            if (lat > 0) { const float x = L[i]; L[i] = bl[(size_t) pos] * gain; bl[(size_t) pos] = x;
+                           if (R) { const float y = R[i]; R[i] = br[(size_t) pos] * gain; br[(size_t) pos] = y; } pos = (pos + 1) % lat; }
+            else { L[i] *= gain; if (R) R[i] *= gain; }
+        }
+    }
+    int latency() const override { return lat; }
+};
+
+int main()
+{
+    std::printf ("--- Model: escena nova, tires, envios ---\n");
+    {
+        Model m;
+        const auto ids = m.stripIds();
+        int mains = 0, chans = 0;
+        for (int id : ids) { if (m.kind (id) == Kind::Main) ++mains; if (m.kind (id) == Kind::Channel) ++chans; }
+        const int main = ids[0], ch1 = ids[1], ch8 = ids[8];
+        CHECK (mains == 1 && chans == 8 && m.getNum (ch1, "in/l", -9) == 0 && m.getNum (ch8, "in/l", -9) == 7 && m.sendIndex (ch1, main) == 0,
+               "escena nova: 1 main i 8 canals (entrades 1-8), cada canal al main");
+        CHECK (m.outs().size() == 2 && m.outs()[0].strip == main && m.outs()[1].side == 1, "el main surt per les sortides 1-2");
+        CHECK (m.getText (ch1, "gate/mdl") == "GATE" && m.getText (ch1, "dyn/mdl") == "COMP" && m.has (ch1, "dyn/thr") && m.has (ch1, "eq/bands/3/f"),
+               "cada tira porta GATE, EQ (4 bandes) i COMP amb els valors per defecte");
+        const int bus = m.addStrip (Kind::Bus, true), mtx = m.addStrip (Kind::Matrix, true);
+        CHECK (m.name (bus) == "BUS 1" && m.sendIndex (bus, main) == 0 && m.sendTargets (mtx).empty(), "un bus nou va al main; una matriu nova no envia enlloc");
+        CHECK (m.addSend (ch1, bus) && m.addSend (main, mtx), "canal -> bus; main -> matriu");
+        CHECK (! m.canSend (main, ch1) && ! m.canSend (mtx, ch1) && ! m.canSend (bus, bus) && ! m.canSend (ch1, bus),
+               "sense bucles: el main no pot enviar al canal, la matriu tampoc (main -> mtx), ni a si mateix, ni dues vegades");
+        CHECK (m.canSend (bus, mtx) && m.addSend (bus, mtx) && ! m.canSend (mtx, bus), "graf lliure: un bus a la matriu (i llavors la matriu no pot tornar al bus)");
+        const int ch9 = m.addStrip (Kind::Channel, true);
+        CHECK (m.getNum (ch9, "in/l", -9) == 8 && m.getNum (ch9, "in/r", -9) == 9, "un canal estèreo nou agafa les entrades lliures 9-10");
+        m.removeStrip (bus);
+        CHECK (m.sendIndex (ch1, bus) < 0 && m.strip (bus) == nullptr, "esborrar un bus treu els envios que hi anaven");
+        m.setDynModel (ch1, "dyn", "LA2A-C");
+        CHECK (m.getText (ch1, "dyn/mdl") == "LA2A-C" && m.has (ch1, "dyn/peak") && ! m.has (ch1, "dyn/thr"), "COMP -> LA-2A (circuit): les seves claus");
+        // canviar l'ordre
+        {
+            Model o; o.newScene (3);
+            const auto v = o.stripIds();                               // main, ch1, ch2, ch3
+            o.moveStrip (v[3], 0);
+            o.moveStrip (v[0], 99);
+            const auto w = o.stripIds();
+            Model o2; o2.load (o.save());
+            CHECK (w == std::vector<int> ({ v[3], v[1], v[2], v[0] }) && o2.stripIds() == w && o.sendIndex (v[1], v[0]) == 0,
+                   "canviar l'ordre dels canals: es desa a l'escena i els envios no canvien");
+        }
+        // desar i tornar a obrir
+        const std::string a = m.save();
+        Model m2;
+        CHECK (m2.load (a) && m2.save() == a && m2.stripIds() == m.stripIds(), "desar i tornar a obrir l'escena dona el mateix (%d bytes)", (int) a.size());
+        const int nx = m2.addStrip (Kind::Channel, false);
+        CHECK (nx > *std::max_element (ids.begin(), ids.end()) && m2.indexOf (nx) >= 0, "els ids nous no es repeteixen després d'obrir una escena");
+        Model m3;
+        CHECK (! m3.load ("{\"type\":\"snapshot.11\",\"ae_data\":{}}"), "una memòria de la WING no és una escena del mesclador");
+    }
+
+    std::printf ("--- So: guany, pan, mute, fader, taps ---\n");
+    {
+        Model m;
+        Engine e; e.prepare (48000);
+        Card c (512, 16, 16);
+        for (int i = 0; i < c.N; ++i) c.in[0][(size_t) i] = 0.5f;
+        const auto ids = m.stripIds();
+        const int main = ids[0], ch1 = ids[1];
+        e.publish (m.state()); c.run (e, 2);
+        CHECK (near (c.out[0].back(), 0.5 * 0.70710678, 1e-4) && near (c.out[1].back(), 0.5 * 0.70710678, 1e-4),
+               "canal 1 a 0 dB al main, pan al centre: -3 dB a cada costat (%.4f %.4f)", c.out[0].back(), c.out[1].back());
+        m.setNum (ch1, "pan", -100); e.publish (m.state()); c.run (e, 2);
+        CHECK (near (c.out[0].back(), 0.5, 1e-4) && near (c.out[1].back(), 0.0, 1e-4), "pan a l'esquerra (%.4f %.4f)", c.out[0].back(), c.out[1].back());
+        m.setNum (ch1, "pan", 0); m.setNum (ch1, "fdr", -6.0206); e.publish (m.state()); c.run (e, 2);
+        CHECK (near (c.out[0].back(), 0.25 * 0.70710678, 1e-4), "fader a -6 dB (%.4f)", c.out[0].back());
+        m.setNum (ch1, "fdr", 0); m.setNum (ch1, "trim", 6.0206); e.publish (m.state()); c.run (e, 2);
+        CHECK (near (c.out[0].back(), 0.70710678, 1e-3), "guany d'entrada +6 dB (%.4f)", c.out[0].back());
+        m.setNum (ch1, "trim", 0); m.setFlag (ch1, "mute", true); e.publish (m.state()); c.run (e, 2);
+        CHECK (std::abs (c.out[0].back()) < 1e-6, "mute");
+        m.setFlag (ch1, "mute", false); m.setNum (main, "fdr", -144); e.publish (m.state()); c.run (e, 2);
+        CHECK (std::abs (c.out[0].back()) < 1e-6, "el fader del main a baix");
+        m.setNum (main, "fdr", 0);
+        // sortida directa del canal 1 (abans del fader) per la sortida 3, amb el fader del canal a baix
+        m.setNum (ch1, "fdr", -144);
+        m.setOut (2, ch1, TapPre, 0);
+        e.publish (m.state()); c.run (e, 2);
+        CHECK (near (c.out[2].back(), 0.5, 1e-4) && std::abs (c.out[0].back()) < 1e-6, "sortida directa pre-fader (%.4f), amb el fader a baix", c.out[2].back());
+        // envio pre-fader a un bus: hi arriba encara que el fader del canal sigui a baix
+        const int bus = m.addStrip (Kind::Bus, false);
+        m.addSend (ch1, bus, 0.0f, TapPre);
+        m.setOut (3, bus, TapPost, 0);
+        e.publish (m.state()); c.run (e, 2);
+        CHECK (near (c.out[3].back(), 0.5 * 0.70710678, 1e-4), "envio pre-fader a un bus mono (%.4f)", c.out[3].back());
+        // estèreo: entrades 1 i 2 en un canal estèreo
+        Model s; s.newScene (0);
+        const int sc = s.addStrip (Kind::Channel, true);
+        for (int i = 0; i < c.N; ++i) c.in[1][(size_t) i] = 0.25f;
+        Engine e2; e2.prepare (48000); e2.publish (s.state()); c.run (e2, 2);
+        CHECK (near (c.out[0].back(), 0.5, 1e-4) && near (c.out[1].back(), 0.25, 1e-4) && s.getNum (sc, "in/r") == 1,
+               "canal estèreo (entrades 1-2) al main: L i R per separat (%.4f %.4f)", c.out[0].back(), c.out[1].back());
+    }
+
+    std::printf ("--- Dinàmica als llocs GATE / COMP ---\n");
+    {
+        Model m; m.newScene (1);
+        const int ch = m.stripIds()[1];
+        Engine e; e.prepare (48000);
+        Card c (480, 2, 2);
+        auto level = [&]
+        {
+            e.publish (m.state());
+            double sq = 0; int n = 0;
+            for (int b = 0; b < 100; ++b)
+            {
+                for (int i = 0; i < c.N; ++i) c.in[0][(size_t) i] = 0.5f * (float) std::sin (2 * M_PI * 1000.0 * (b * c.N + i) / 48000.0);
+                c.run (e);
+                if (b >= 80) for (float v : c.out[0]) { sq += (double) v * v; ++n; }
+            }
+            return 10 * std::log10 (sq / n);
+        };
+        const double ref = level();
+        m.setFlag (ch, "dyn/on", true); m.setNum (ch, "dyn/thr", -30); m.setNum (ch, "dyn/ratio", 4);
+        const double comp = level();
+        CHECK (comp < ref - 6.0, "WING Compressor al COMP: comprimeix (%.1f -> %.1f dB)", ref, comp);
+        m.setDynModel (ch, "dyn", "LA2A-C"); m.setNum (ch, "dyn/peak", 70);
+        const double la = level();
+        CHECK (la < ref - 3.0 && e.meters (ch) && e.meters (ch)->dynGr.load() > 1.0f, "LA-2A (circuit) al COMP: comprimeix (%.1f dB, GR %.1f)", la, e.meters (ch)->dynGr.load());
+        m.setFlag (ch, "dyn/on", false); m.setFlag (ch, "gate/on", true); m.setNum (ch, "gate/thr", 0); m.setNum (ch, "gate/range", 60); m.setText (ch, "gate/ratio", "GATE");
+        const double g = level();
+        CHECK (g < ref - 20.0, "WING Gate al GATE, llindar per sobre del senyal: tanca (%.1f dB)", g);
+    }
+
+    std::printf ("--- Latència: envios i sortides alineats ---\n");
+    {
+        Model m; m.newScene (2);
+        const auto ids = m.stripIds();
+        const int ch1 = ids[1], ch2 = ids[2];
+        auto& ins = *Model::node (m.strip (ch1), "ins");
+        wing::JValue slot; slot.type = wing::JValue::Object; slot.make ("type")->setString ("test");
+        ins.items.push_back (slot);
+        auto fake = std::make_shared<FakeInsert> (100, 1.0f);
+        InsertResolver res = [&] (int id, int k, const wing::JValue&) -> std::shared_ptr<InsertProcessor> { return id == ch1 && k == 0 ? fake : nullptr; };
+        Engine e; e.prepare (48000); e.publish (m.state (res));
+        m.setOut (2, ch2, TapPre, 0);                              // sortida directa del canal 2
+        e.publish (m.state (res));
+        Card c (256, 2, 3);
+        c.run (e);                                                 // (una tira nova entra amb una rampa curta)
+        c.in[0][10] = 1.0f; c.in[1][10] = 1.0f;                    // impuls a les dues entrades
+        std::vector<float> L, D;
+        for (int b = 0; b < 2; ++b) { c.run (e); L.insert (L.end(), c.out[0].begin(), c.out[0].end()); D.insert (D.end(), c.out[2].begin(), c.out[2].end()); c.in[0][10] = c.in[1][10] = 0.0f; }
+        int pk = 0; for (int i = 0; i < (int) L.size(); ++i) if (std::abs (L[(size_t) i]) > std::abs (L[(size_t) pk])) pk = i;
+        int pd = 0; for (int i = 0; i < (int) D.size(); ++i) if (std::abs (D[(size_t) i]) > std::abs (D[(size_t) pd])) pd = i;
+        CHECK (pk == 110 && near (L[(size_t) pk], 2 * 0.70710678, 1e-4) && e.latency() == 100,
+               "insert amb 100 mostres de latència al canal 1: al main els dos canals arriben junts (pic a %d, %.3f = la suma)", pk, L[(size_t) pk]);
+        CHECK (pd == 110, "la sortida directa del canal 2 (sense latència) s'alinea amb el main (pic a %d)", pd);
+        // el 1176 (circuit) també té latència (31 mostres)
+        Model f; f.newScene (2);
+        const int a = f.stripIds()[1];
+        f.setDynModel (a, "dyn", "1176-C"); f.setFlag (a, "dyn/on", true); f.setNum (a, "dyn/in", -48); f.setNum (a, "dyn/out", 0);
+        Engine e2; e2.prepare (48000); e2.publish (f.state());
+        Card c2 (256, 2, 2); c2.run (e2);
+        CHECK (e2.latency() == wing::Fet1176Circuit::kLatency, "1176 (circuit) al COMP: %d mostres de latència compensades", e2.latency());
+    }
+
+    std::printf ("--- En paral·lel: el mateix que en sèrie ---\n");
+    {
+        Model m; m.newScene (48);
+        std::vector<int> buses;
+        for (int k = 0; k < 8; ++k) buses.push_back (m.addStrip (Kind::Bus, true));
+        const auto ids = m.stripIds();
+        for (int id : ids)
+            if (m.kind (id) == Kind::Channel)
+            {
+                m.addSend (id, buses[(size_t) (id % 8)], -6.0f, TapPost);
+                m.setFlag (id, "dyn/on", true); m.setNum (id, "dyn/thr", -20);
+                m.setNum (id, "eq/bands/1/g", 4);
+                m.setNum (id, "pan", (id * 37) % 200 - 100);
+            }
+        const int mtx = m.addStrip (Kind::Matrix, true);
+        m.addSend (ids[0], mtx);
+        m.setOut (4, mtx, TapPost, 1);
+        Card c (512, 48, 8);
+        auto fill = [&] (int b) { for (int k = 0; k < 48; ++k) for (int i = 0; i < c.N; ++i) c.in[(size_t) k][(size_t) i] = 0.3f * (float) std::sin (0.001 * (k + 1) * (b * c.N + i) + k); };
+        auto render = [&] (Engine& e, int blocks)
+        {
+            std::vector<float> o;
+            for (int b = 0; b < blocks; ++b) { fill (b); c.run (e); for (int k : { 0, 1, 4 }) o.insert (o.end(), c.out[(size_t) k].begin(), c.out[(size_t) k].end()); }
+            return o;
+        };
+        Engine s; s.prepare (48000); s.publish (m.state());
+        const auto a = render (s, 20);
+        TaskPool pool (3);
+        Engine p; p.prepare (48000); p.setRunner (&pool); p.publish (m.state());
+        const auto b = render (p, 20);
+        double diff = 0; for (size_t i = 0; i < a.size(); ++i) diff = std::max (diff, (double) std::abs (a[i] - b[i]));
+        double peak = 0; for (float v : a) peak = std::max (peak, (double) std::abs (v));
+        CHECK (diff == 0.0 && peak > 0.01, "48 canals, 8 busos, una matriu: amb 3 fils més surt igual bit a bit (pic %.2f)", peak);
+    }
+
+    std::printf ("--- Canvis mentre sona (fils) ---\n");
+    {
+        Model m; m.newScene (16);
+        Engine e; e.prepare (48000); e.publish (m.state());
+        TaskPool pool (2);
+        e.setRunner (&pool);
+        std::atomic<bool> stop { false };
+        std::atomic<int> blocks { 0 };
+        std::thread audio ([&]
+        {
+            Card c (256, 16, 2);
+            for (auto& v : c.in) for (auto& x : v) x = 0.1f;
+            while (! stop.load()) { c.run (e); ++blocks; }
+        });
+        int changes = 0;
+        for (int k = 0; k < 300; ++k)
+        {
+            const auto ids = m.stripIds();
+            if (k % 3 == 0) m.addStrip (k % 2 ? Kind::Bus : Kind::Channel, k % 4 == 0);
+            else if (k % 3 == 1 && ids.size() > 4) m.removeStrip (ids.back());
+            else m.setNum (ids[1], "fdr", -(k % 30));
+            e.publish (m.state());
+            ++changes;
+            if (k % 10 == 0) std::this_thread::sleep_for (std::chrono::milliseconds (1));
+        }
+        std::this_thread::sleep_for (std::chrono::milliseconds (20));
+        stop = true; audio.join();
+        e.collect();
+        CHECK (blocks.load() > 10, "300 canvis (crear i esborrar tires) mentre sona amb 2 fils: sense errors (%d blocs)", blocks.load());
+    }
+
+    std::printf ("--- Rendiment (informatiu) ---\n");
+    {
+        Model m; m.newScene (128);
+        for (int k = 0; k < 16; ++k) m.addStrip (Kind::Bus, true);
+        for (int id : m.stripIds())
+            if (m.kind (id) == Kind::Channel) { m.setFlag (id, "dyn/on", true); m.setFlag (id, "gate/on", true); }
+        const int N = 512;
+        Card c (N, 128, 2);
+        for (auto& v : c.in) for (size_t i = 0; i < v.size(); ++i) v[i] = 0.1f * (float) std::sin (0.01 * (double) i);
+        auto time = [&] (TaskRunner* r)
+        {
+            Engine e; e.prepare (96000); e.setRunner (r); e.publish (m.state());
+            c.run (e, 10);
+            const auto t0 = std::chrono::steady_clock::now();
+            const int blocks = 96000 * 2 / N;
+            c.run (e, blocks);
+            const double t = std::chrono::duration<double> (std::chrono::steady_clock::now() - t0).count();
+            return 100.0 * t / (blocks * (double) N / 96000.0);
+        };
+        const double serial = time (nullptr);
+        const int hw = (int) std::max (2u, std::thread::hardware_concurrency());
+        TaskPool pool (std::min (hw - 1, 7));
+        const double par = time (&pool);
+        std::printf ("       128 canals (GATE i COMP), 16 busos a 96 kHz, buffer 512: %.1f %% en un fil, %.1f %% amb %d fils\n", serial, par, pool.workers() + 1);
+    }
+
+    std::printf (failures == 0 ? "TOT CORRECTE\n" : "HI HA ERRORS (%d)\n", failures);
+    return failures == 0 ? 0 : 1;
+}

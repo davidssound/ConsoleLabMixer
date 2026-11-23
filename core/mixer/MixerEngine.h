@@ -1,0 +1,516 @@
+// mixer/MixerEngine.h - El so del Console Lab Mixer.
+//
+// Cada tira (canal, bus, matriu o main: totes iguals) fa: entrada (entrades físiques i els envios que li arriben) ->
+// guany i fase -> LO CUT / HI CUT -> GATE -> EQ -> COMP -> inserts -> [pre] -> mute, fader i pan -> [post].
+// Els llocs GATE i COMP fan servir el processador propi de la WING (wing::Engine::NativeChain) amb qualsevol model de
+// dinàmica (wingdyn/) o circuit de Console Lab.
+//
+// El graf és lliure: qualsevol tira pot enviar a qualsevol altra mentre no faci un bucle (el model no ho deixa; si en
+// arriba un, aquí es descarta l'envio). Cada tira LLEGEIX el que li arriba de les seves fonts i només escriu els seus
+// buffers: les tires d'un mateix nivell del graf (que no depenen l'una de l'altra) es fan en paral·lel (TaskPool).
+//
+// Latència: cada tira en té una (circuit 1176, plugins); cada envio es retarda perquè tot arribi alineat a la tira
+// que el rep, i les sortides físiques també s'alineen entre elles.
+//
+// Fils: publish() (fil de missatges) fa un pla nou (ordre, nivells, retards, objectes de cada tira) i el passa al fil
+// d'àudio sense bloquejar; el fil d'àudio el pren a l'inici del bloc i torna el vell, que s'esborra al fil de
+// missatges (collect). El fil d'àudio no demana memòria ni n'allibera.
+#pragma once
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <map>
+#include <memory>
+#include <vector>
+#include "MixerState.h"
+#include "TaskPool.h"
+#include "../WingEngine.h"
+
+namespace mixer {
+
+class Engine
+{
+public:
+    static constexpr int kChunk = 256;               // el bloc es fa a trossos d'aquesta mida
+    static constexpr int kMaxEq = 8;
+    static constexpr int kMaxPhys = 256;             // entrades i sortides físiques
+
+    // Mesuradors d'una tira (el fil d'àudio hi escriu el pic; la interfície el llegeix i el posa a zero)
+    struct Meters
+    {
+        std::atomic<float> inL { 0 }, inR { 0 };       // després del guany d'entrada (el nivell que veuen GATE i COMP)
+        std::atomic<float> preL { 0 }, preR { 0 }, postL { 0 }, postR { 0 }, gateGr { 0 }, dynGr { 0 };   // GR en dB (positiu)
+    };
+
+    Engine() = default;
+    ~Engine() { delete pending.exchange (nullptr); delete current; collect(); }
+
+    // Fil de missatges. Després d'un canvi de freqüència cal tornar a publicar (els filtres es tornen a fer).
+    void prepare (double sampleRate)
+    {
+        fs.store (sampleRate > 0 ? sampleRate : 48000.0);
+        reg.clear();
+    }
+    void setRunner (TaskRunner* r) { runner.store (r != nullptr ? r : &serial); }
+
+    // Fil de missatges: el pla per a aquest estat
+    void publish (const MixState& st)
+    {
+        collect();
+        const double rate = fs.load();
+        auto* p = new Plan();
+        p->fs = rate;
+        std::map<int, int> index;                     // id -> posició al pla
+        for (const auto& s : st.strips) index[s.id] = (int) p->strips.size(), p->strips.emplace_back();
+        const int n = (int) p->strips.size();
+
+        // Envios (arestes) i ordre: Kahn; el que fa bucle es descarta
+        struct E { int src, dst; const SendCfg* s; };
+        std::vector<E> edges;
+        for (const auto& s : st.strips)
+            for (const auto& snd : s.sends)
+            {
+                auto it = index.find (snd.to);
+                if (it != index.end() && it->second != index[s.id]) edges.push_back ({ index[s.id], it->second, &snd });
+            }
+        std::vector<int> indeg ((size_t) n, 0), level ((size_t) n, 0), order;
+        std::vector<std::vector<int>> outE ((size_t) n);
+        for (int k = 0; k < (int) edges.size(); ++k) { indeg[(size_t) edges[(size_t) k].dst]++; outE[(size_t) edges[(size_t) k].src].push_back (k); }
+        for (int i = 0; i < n; ++i) if (indeg[(size_t) i] == 0) order.push_back (i);
+        for (size_t h = 0; h < order.size(); ++h)
+            for (int k : outE[(size_t) order[h]])
+            {
+                const int d = edges[(size_t) k].dst;
+                level[(size_t) d] = std::max (level[(size_t) d], level[(size_t) order[h]] + 1);
+                if (--indeg[(size_t) d] == 0) order.push_back (d);
+            }
+        std::vector<bool> placed ((size_t) n, false);
+        for (int i : order) placed[(size_t) i] = true;
+
+        // Latència de cada tira i arribada (A: quan arriba el senyal a l'entrada, respecte a les entrades físiques)
+        std::vector<int> lat ((size_t) n, 0), arr ((size_t) n, 0);
+        for (const auto& s : st.strips)
+        {
+            int l = 0;
+            if (s.gate.on && s.gate.cfg.fet.on) l += wing::Fet1176Circuit::kLatency;
+            if (s.dyn.on && s.dyn.cfg.fet.on) l += wing::Fet1176Circuit::kLatency;
+            for (const auto& in : s.ins) if (in.on && in.proc) l += std::max (0, in.proc->latency());
+            lat[(size_t) index[s.id]] = l;
+        }
+        auto tapT = [&] (int i, int tap) { return arr[(size_t) i] + (tap == TapInput ? 0 : lat[(size_t) i]); };
+        for (int i : order)
+            for (int k : outE[(size_t) i])
+            {
+                const E& e = edges[(size_t) k];
+                arr[(size_t) e.dst] = std::max (arr[(size_t) e.dst], tapT (e.src, e.s->tap));
+            }
+
+        // Les tires
+        int maxLevel = 0;
+        for (const auto& s : st.strips)
+        {
+            const int i = index[s.id];
+            if (! placed[(size_t) i]) continue;
+            PlanStrip& ps = p->strips[(size_t) i];
+            auto& r = reg.strips[s.id];
+            if (r.dsp == nullptr) { r.dsp = std::make_shared<StripDsp>(); r.sig.clear(); }
+            if (r.sig != s.sig || r.cfg == nullptr) { r.sig = s.sig; ++r.ver; }
+            r.cfg = std::make_shared<StripCfg> (s);
+            r.cfg->sends.clear();
+            ps.dsp = r.dsp; ps.cfg = r.cfg; ps.ver = r.ver;
+            ps.latency = lat[(size_t) i];
+            ps.physDelay = arr[(size_t) i];
+            ps.physDl = needDelay (r.physDl, ps.physDelay, 2);
+            ps.meters = r.meters != nullptr ? r.meters : (r.meters = std::make_shared<Meters>());
+            maxLevel = std::max (maxLevel, level[(size_t) i]);
+        }
+        std::map<std::pair<int, int>, bool> keepEdges;
+        for (const auto& e : edges)
+        {
+            if (! placed[(size_t) e.src] || ! placed[(size_t) e.dst]) continue;
+            const int srcId = st.strips[(size_t) e.src].id, dstId = st.strips[(size_t) e.dst].id;
+            auto& r = reg.edges[{ srcId, dstId }];
+            keepEdges[{ srcId, dstId }] = true;
+            if (r.dsp == nullptr) r.dsp = std::make_shared<EdgeDsp>();
+            PlanEdge pe;
+            pe.src = e.src; pe.tap = e.s->tap; pe.dsp = r.dsp;
+            pe.delay = arr[(size_t) e.dst] - tapT (e.src, e.s->tap);
+            pe.dl = needDelay (r.dl, pe.delay, 2);
+            const StripCfg& src = st.strips[(size_t) e.src];
+            const StripCfg& dst = st.strips[(size_t) e.dst];
+            pe.srcMono = ! src.stereo && e.s->tap != TapPost;
+            gains (pe, e.s->on ? e.s->lvl : -200.0f, e.s->pan, pe.srcMono, dst.stereo);
+            p->strips[(size_t) e.dst].in.push_back (pe);
+        }
+        // Nivells
+        p->levels.assign ((size_t) maxLevel + 1, {});
+        for (int i : order) p->levels[(size_t) level[(size_t) i]].push_back (i);
+
+        // Sortides físiques: alineades al senyal que arriba més tard
+        int maxT = 0;
+        std::vector<std::pair<OutCfg, int>> outs;
+        for (const auto& o : st.outs)
+        {
+            auto it = index.find (o.strip);
+            if (it == index.end() || ! placed[(size_t) it->second] || o.phys < 0 || o.phys >= kMaxPhys) continue;
+            outs.push_back ({ o, it->second });
+            maxT = std::max (maxT, tapT (it->second, o.tap));
+        }
+        std::map<int, bool> keepOuts;
+        for (const auto& [o, i] : outs)
+        {
+            auto& r = reg.outs[o.phys];
+            keepOuts[o.phys] = true;
+            PlanOut po;
+            po.phys = o.phys; po.src = i; po.tap = o.tap;
+            po.side = (! st.strips[(size_t) i].stereo && o.tap != TapPost) ? 0 : std::clamp (o.side, 0, 1);
+            po.delay = maxT - tapT (i, o.tap);
+            po.dl = needDelay (r.dl, po.delay, 1);
+            p->outs.push_back (po);
+        }
+        p->latency = maxT;
+
+        // El que ja no hi és surt del registre (el pla vell en guarda una còpia fins que es retira)
+        for (auto it = reg.strips.begin(); it != reg.strips.end();)
+            it = index.count (it->first) ? std::next (it) : reg.strips.erase (it);
+        for (auto it = reg.edges.begin(); it != reg.edges.end();)
+            it = keepEdges.count (it->first) ? std::next (it) : reg.edges.erase (it);
+        for (auto it = reg.outs.begin(); it != reg.outs.end();)
+            it = keepOuts.count (it->first) ? std::next (it) : reg.outs.erase (it);
+
+        delete pending.exchange (p);                  // (si el fil d'àudio encara no havia pres l'anterior)
+    }
+
+    // Fil de missatges: esborra els plans que el fil d'àudio ja no fa servir
+    void collect()
+    {
+        for (auto& r : retired)
+            if (Plan* p = r.exchange (nullptr)) delete p;
+    }
+
+    // Mesuradors d'una tira (fil de missatges; nullptr si no hi és)
+    std::shared_ptr<Meters> meters (int id) const
+    {
+        auto it = reg.strips.find (id);
+        return it != reg.strips.end() ? it->second.meters : nullptr;
+    }
+    int latency() const { return publishedLatency.load(); }    // la latència de les sortides (mostres)
+
+    // Fil d'àudio. in[k] / out[k]: canals de la targeta (nullptr = no n'hi ha)
+    void process (const float* const* in, int numIn, float* const* out, int numOut, int n)
+    {
+        if (Plan* p = pending.exchange (nullptr))
+        {
+            if (current == nullptr || retire (current)) current = p;
+            else
+            {
+                // No hi ha lloc per retirar el vell (el fil de missatges no ha fet collect): es queda el vell i el nou
+                // torna a esperar (si mentrestant n'ha arribat un altre, el nou es retira sense fer-se servir)
+                Plan* expected = nullptr;
+                if (! pending.compare_exchange_strong (expected, p)) retire (p);
+            }
+            publishedLatency.store (current->latency);
+        }
+        for (int k = 0; k < numOut; ++k) if (out[k] != nullptr) std::fill (out[k], out[k] + n, 0.0f);
+        Plan* p = current;
+        if (p == nullptr || p->fs != fs.load (std::memory_order_relaxed)) return;
+        TaskRunner* run = runner.load (std::memory_order_relaxed);
+        for (int off = 0; off < n; off += kChunk)
+        {
+            Ctx c { this, p, nullptr, in, numIn, off, std::min (kChunk, n - off) };
+            for (const auto& lv : p->levels)
+            {
+                c.level = &lv;
+                run->parallelFor ((int) lv.size(), &Engine::task, &c);
+            }
+            for (auto& o : p->outs)
+            {
+                if (o.phys >= numOut || out[o.phys] == nullptr) continue;
+                const StripDsp& d = *p->strips[(size_t) o.src].dsp;
+                const float* s = d.tap (o.tap, o.side);
+                float* dst = out[o.phys] + off;
+                if (o.delay > 0) o.dl->run (0, s, dst, c.len, o.delay);
+                else std::copy (s, s + c.len, dst);
+            }
+        }
+    }
+
+private:
+    // ---- Peces --------------------------------------------------------------------------------------------
+    struct Ramp
+    {
+        float cur = 0.0f;
+        void add (float* dst, const float* src, int len, float target)
+        {
+            if (cur == 0.0f && target == 0.0f) return;
+            if (cur == target) { const float g = cur; for (int i = 0; i < len; ++i) dst[i] += src[i] * g; return; }
+            const float step = (target - cur) / (float) len, g0 = cur;
+            for (int i = 0; i < len; ++i) dst[i] += src[i] * (g0 + step * (float) (i + 1));
+            cur = target;
+        }
+        void mul (const float* src, float* dst, int len, float target)
+        {
+            if (cur == target) { const float g = cur; for (int i = 0; i < len; ++i) dst[i] = src[i] * g; return; }
+            const float step = (target - cur) / (float) len, g0 = cur;
+            for (int i = 0; i < len; ++i) dst[i] = src[i] * (g0 + step * (float) (i + 1));
+            cur = target;
+        }
+    };
+
+    // Retard de 1 o 2 canals (capacitat fixa, potència de 2)
+    struct Delay
+    {
+        std::vector<float> buf[2];
+        int mask = 0, w[2] {};
+        explicit Delay (int capacity, int chans)
+        {
+            int c = 1; while (c < capacity + kChunk) c <<= 1;
+            mask = c - 1;
+            for (int k = 0; k < chans; ++k) buf[k].assign ((size_t) c, 0.0f);
+        }
+        int capacity() const { return mask + 1 - kChunk; }
+        void run (int ch, const float* in, float* out, int n, int d)
+        {
+            float* b = buf[ch].data();
+            int p = w[ch];
+            for (int i = 0; i < n; ++i) { b[p] = in[i]; out[i] = b[(p - d) & mask]; p = (p + 1) & mask; }
+            w[ch] = p;
+        }
+    };
+    static Delay* needDelay (std::shared_ptr<Delay>& d, int samples, int chans)
+    {
+        if (samples <= 0) return d.get();
+        if (d == nullptr || d->capacity() < samples) d = std::make_shared<Delay> (samples * 2, chans);
+        return d.get();
+    }
+
+    // ---- Una tira -----------------------------------------------------------------------------------------
+    struct StripDsp
+    {
+        std::array<float, kChunk> inL {}, inR {}, tinL {}, tinR {}, preL {}, preR {}, postL {}, postR {}, tmpL {}, tmpR {};
+        bool stereo = false;
+        m32::Biquad lc[2], hc[2];
+        std::array<m32::EqBand, kMaxEq> eqL, eqR;
+        int neq = 0;
+        bool eqOn = false;
+        wing::Engine::NativeChain gate, dyn;
+        bool gateOn = false, dynOn = false;
+        Ramp trimL { 1.0f }, trimR { 1.0f }, fdrL, fdrR;
+        uint64_t applied = 0;
+
+        // L'entrada d'un envio o d'una sortida: el buffer de la presa (mono: L)
+        const float* tap (int t, int side) const
+        {
+            if (t == TapPost) return side == 0 ? postL.data() : postR.data();
+            const bool r = side == 1 && stereo;
+            if (t == TapInput) return r ? tinR.data() : tinL.data();
+            return r ? preR.data() : preL.data();
+        }
+
+        void apply (const StripCfg& c, double fs)
+        {
+            const bool wasStereo = stereo;
+            stereo = c.stereo;
+            for (int k = 0; k < 2; ++k)
+            {
+                if (c.lc) lc[k].setPass (true, fs, c.lcf, 0.7071); else lc[k].bypass = true;
+                if (c.hc) hc[k].setPass (false, fs, c.hcf, 0.7071); else hc[k].bypass = true;
+            }
+            eqOn = c.eqOn;
+            neq = std::min ((int) c.eq.size(), kMaxEq);
+            for (int k = 0; k < neq; ++k)
+            {
+                const auto& b = c.eq[(size_t) k];
+                eqL[(size_t) k].set (b.type, b.type == m32::map::LCut, fs, b.f, b.g, b.q);
+                eqR[(size_t) k].set (b.type, b.type == m32::map::LCut, fs, b.f, b.g, b.q);
+            }
+            gateOn = c.gate.on && c.gate.emulated;
+            dynOn = c.dyn.on && c.dyn.emulated;
+            if (gateOn) gate.configure (c.gate.cfg, fs);
+            if (dynOn) dyn.configure (c.dyn.cfg, fs);
+            if (wasStereo != stereo) { for (auto& b : lc) b.reset(); for (auto& b : hc) b.reset(); }
+        }
+
+        void run (const StripCfg& c, int len, Meters& m)
+        {
+            float* L = inL.data();
+            float* R = stereo ? inR.data() : nullptr;
+            // guany d'entrada i fase
+            const float g = wing::Engine::dbGain (c.trim) * (c.inv ? -1.0f : 1.0f);
+            trimL.mul (L, L, len, g);
+            if (R) trimR.mul (R, R, len, g);
+            std::copy (L, L + len, tinL.data());
+            if (R) std::copy (R, R + len, tinR.data());
+            raise (m.inL, peakOf (L, len));
+            raise (m.inR, R ? peakOf (R, len) : 0.0f);
+            // LO CUT / HI CUT
+            if (! lc[0].bypass || ! hc[0].bypass)
+            {
+                for (int i = 0; i < len; ++i) L[i] = hc[0].process (lc[0].process (L[i]));
+                if (R) for (int i = 0; i < len; ++i) R[i] = hc[1].process (lc[1].process (R[i]));
+            }
+            // GATE
+            if (gateOn) { gate.process (L, R, len); raise (m.gateGr, gate.grDb); }
+            // EQ
+            if (eqOn && neq > 0)
+                for (int i = 0; i < len; ++i)
+                {
+                    float x = L[i];
+                    for (int k = 0; k < neq; ++k) x = eqL[(size_t) k].process (x);
+                    L[i] = x;
+                    if (R) { float y = R[i]; for (int k = 0; k < neq; ++k) y = eqR[(size_t) k].process (y); R[i] = y; }
+                }
+            // COMP
+            if (dynOn) { dyn.process (L, R, len); raise (m.dynGr, dyn.grDb); }
+            // inserts
+            for (const auto& in : c.ins) if (in.on && in.proc) in.proc->process (L, R, len);
+            // pre-fader
+            std::copy (L, L + len, preL.data());
+            std::copy (R ? R : L, (R ? R : L) + len, preR.data());
+            // mute, fader i pan -> post (L/R)
+            const float f = c.mute ? 0.0f : wing::Engine::dbGain (c.fdr);
+            float gl, gr;
+            if (stereo) wing::Engine::balance (c.pan, gl, gr); else wing::Engine::monoPan (c.pan, gl, gr);
+            fdrL.mul (preL.data(), postL.data(), len, f * gl);
+            fdrR.mul (preR.data(), postR.data(), len, f * gr);
+            raise (m.preL, peakOf (preL.data(), len)); raise (m.preR, peakOf (preR.data(), len));
+            raise (m.postL, peakOf (postL.data(), len)); raise (m.postR, peakOf (postR.data(), len));
+        }
+    };
+
+    struct EdgeDsp { Ramp g[4]; };                     // L->L, R->L, L->R, R->R
+
+    // ---- El pla -------------------------------------------------------------------------------------------
+    struct PlanEdge
+    {
+        int src = 0, tap = TapPost, delay = 0;
+        bool srcMono = false;
+        float gain[4] {};                              // L->L, R->L, L->R, R->R
+        std::shared_ptr<EdgeDsp> dsp;
+        Delay* dl = nullptr;
+    };
+    struct PlanStrip
+    {
+        std::shared_ptr<StripDsp> dsp;
+        std::shared_ptr<const StripCfg> cfg;
+        std::shared_ptr<Meters> meters;
+        uint64_t ver = 0;
+        int latency = 0, physDelay = 0;
+        Delay* physDl = nullptr;
+        std::vector<PlanEdge> in;
+    };
+    struct PlanOut { int phys = 0, src = 0, tap = TapPost, side = 0, delay = 0; Delay* dl = nullptr; };
+    struct Plan
+    {
+        double fs = 48000.0;
+        int latency = 0;
+        std::vector<PlanStrip> strips;
+        std::vector<std::vector<int>> levels;
+        std::vector<PlanOut> outs;
+    };
+
+    // Guanys d'un envio segons si la font i el destí són mono o estèreo
+    static void gains (PlanEdge& e, float db, float pan, bool srcMono, bool dstStereo)
+    {
+        const float g = wing::Engine::dbGain (db);
+        float* k = e.gain;
+        k[0] = k[1] = k[2] = k[3] = 0.0f;
+        if (! dstStereo) { if (srcMono) k[0] = g; else k[0] = k[1] = 0.5f * g; return; }
+        float gl, gr;
+        if (srcMono) { wing::Engine::monoPan (pan, gl, gr); k[0] = g * gl; k[2] = g * gr; }
+        else         { wing::Engine::balance (pan, gl, gr); k[0] = g * gl; k[3] = g * gr; }
+    }
+
+    static float peakOf (const float* x, int n) { float p = 0.0f; for (int i = 0; i < n; ++i) p = std::max (p, std::abs (x[i])); return p; }
+    static void raise (std::atomic<float>& a, float v)
+    {
+        float cur = a.load (std::memory_order_relaxed);
+        while (v > cur && ! a.compare_exchange_weak (cur, v, std::memory_order_relaxed)) {}
+    }
+
+    struct Ctx
+    {
+        Engine* e; Plan* p; const std::vector<int>* level;
+        const float* const* in; int numIn, off, len;
+    };
+    static void task (void* c, int k)
+    {
+        Ctx& x = *static_cast<Ctx*> (c);
+        x.e->runStrip (*x.p, (*x.level)[(size_t) k], x);
+    }
+
+    void runStrip (Plan& p, int i, const Ctx& x)
+    {
+        PlanStrip& ps = p.strips[(size_t) i];
+        StripDsp& d = *ps.dsp;
+        const StripCfg& c = *ps.cfg;
+        if (d.applied != ps.ver) { d.apply (c, p.fs); d.applied = ps.ver; }
+        const int len = x.len;
+        float* L = d.inL.data();
+        float* R = d.stereo ? d.inR.data() : nullptr;
+        std::fill (L, L + len, 0.0f);
+        if (R) std::fill (R, R + len, 0.0f);
+        // entrades físiques (retardades si a la tira també hi arriba algun envio amb latència)
+        auto phys = [&] (int k, int ch, float* dst)
+        {
+            if (k < 0 || k >= x.numIn || x.in[k] == nullptr) return;
+            const float* s = x.in[k] + x.off;
+            if (ps.physDelay > 0) ps.physDl->run (ch, s, dst, len, ps.physDelay);
+            else std::copy (s, s + len, dst);
+        };
+        phys (c.inL, 0, L);
+        if (R) phys (c.inR >= 0 ? c.inR : c.inL, 1, R);
+        // envios que hi arriben
+        for (auto& e : ps.in)
+        {
+            const StripDsp& s = *p.strips[(size_t) e.src].dsp;
+            const float* sl = s.tap (e.tap, 0);
+            const float* sr = e.srcMono ? sl : s.tap (e.tap, 1);
+            if (e.delay > 0)
+            {
+                e.dl->run (0, sl, d.tmpL.data(), len, e.delay);
+                if (! e.srcMono) e.dl->run (1, sr, d.tmpR.data(), len, e.delay);
+                sl = d.tmpL.data(); sr = e.srcMono ? sl : d.tmpR.data();
+            }
+            EdgeDsp& g = *e.dsp;
+            g.g[0].add (L, sl, len, e.gain[0]);
+            if (! e.srcMono) g.g[1].add (L, sr, len, e.gain[1]);
+            if (R) { g.g[2].add (R, sl, len, e.gain[2]); if (! e.srcMono) g.g[3].add (R, sr, len, e.gain[3]); }
+        }
+        d.run (c, len, *ps.meters);
+    }
+
+    bool retire (Plan* p)
+    {
+        for (auto& r : retired)
+        {
+            Plan* expected = nullptr;
+            if (r.compare_exchange_strong (expected, p)) return true;
+        }
+        return false;
+    }
+
+    // Registre (fil de missatges): els objectes de cada tira, envio i sortida, per id
+    struct RegStrip { std::shared_ptr<StripDsp> dsp; std::shared_ptr<StripCfg> cfg; std::shared_ptr<Meters> meters; std::shared_ptr<Delay> physDl; std::string sig; uint64_t ver = 0; };
+    struct RegEdge { std::shared_ptr<EdgeDsp> dsp; std::shared_ptr<Delay> dl; };
+    struct RegOut { std::shared_ptr<Delay> dl; };
+    struct Registry
+    {
+        std::map<int, RegStrip> strips;
+        std::map<std::pair<int, int>, RegEdge> edges;
+        std::map<int, RegOut> outs;
+        void clear() { strips.clear(); edges.clear(); outs.clear(); }
+    };
+    Registry reg;
+
+    std::atomic<double> fs { 48000.0 };
+    std::atomic<Plan*> pending { nullptr };
+    Plan* current = nullptr;                           // (fil d'àudio)
+    std::array<std::atomic<Plan*>, 32> retired {};
+    std::atomic<int> publishedLatency { 0 };
+    TaskRunner serial;
+    std::atomic<TaskRunner*> runner { &serial };
+};
+
+} // namespace mixer

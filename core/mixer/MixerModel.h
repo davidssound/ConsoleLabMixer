@@ -1,0 +1,476 @@
+// mixer/MixerModel.h - L'escena del Console Lab Mixer (JSON) i els canvis des de la interfície.
+//
+//   { "type": "consolelab.mixer", "version": 1, "nextId": 12,
+//     "strips": [ { "id": 1, "kind": "ch" | "bus" | "mtx" | "main", "name": "CH 1", "color": 0, "stereo": false,
+//                   "in": { "l": 0, "r": -1 },                       entrades físiques (0 = la 1; -1 = cap)
+//                   "trim": 0, "inv": false, "lc": { "on": false, "f": 80 }, "hc": { "on": false, "f": 18000 },
+//                   "gate": { "mdl": "GATE", "on": false, ...les claus del model },     wingdyn/ o un circuit
+//                   "eq": { "on": true, "bands": [ { "type": "PEQ", "f": 1000, "g": 0, "q": 1 }, ... ] },
+//                   "dyn": { "mdl": "COMP", "on": false, ... },
+//                   "ins": [ { "on": true, "type": "plugin", ... } ],    (l'app els omple; vegeu InsertResolver)
+//                   "mute": false, "fdr": 0, "pan": 0,
+//                   "sends": [ { "to": 9, "on": true, "lvl": 0, "tap": "in" | "pre" | "post", "pan": 0 } ] } ],
+//     "outs": [ { "phys": 0, "strip": 9, "tap": "post", "side": "L" } ] }  sortides físiques (0 = la 1)
+//
+// Totes les tires són iguals; la mena (canal, bus, matriu, main) només canvia els valors de quan es creen i com es
+// mostren. Els envios fan un graf lliure: qualsevol tira a qualsevol altra, mentre no faci un bucle (canSend).
+#pragma once
+#include <algorithm>
+#include <cstdlib>
+#include <functional>
+#include <string>
+#include <vector>
+#include "MixerState.h"
+#include "../WingSnap.h"
+#include "../wingdyn/All.h"
+#include "../WingModel.h"                           // Model::optionAt, numberText
+
+namespace mixer {
+
+// L'app hi dona el processador de cada insert (un plugin obert); nullptr: buit
+using InsertResolver = std::function<std::shared_ptr<InsertProcessor> (int stripId, int slot, const wing::JValue& ins)>;
+
+inline const char* eqTypeKey (int t)
+{
+    static const char* k[] = { "LCUT", "LSHV", "PEQ", "VEQ", "HSHV", "HCUT" };
+    return t >= 0 && t < 6 ? k[t] : "PEQ";
+}
+inline int eqTypeOf (const std::string& s)
+{
+    static const char* k[] = { "LCUT", "LSHV", "PEQ", "VEQ", "HSHV", "HCUT" };
+    for (int i = 0; i < 6; ++i) if (s == k[i]) return i;
+    return 2;
+}
+// Un model de dinàmica: de la WING (wingdyn/) o un circuit de Console Lab
+inline const wing::DynModel* findDyn (const std::string& code)
+{
+    if (const wing::DynModel* m = wing::findDynModel (code)) return m;
+    return wing::findCircuit (code);
+}
+
+class Model
+{
+public:
+    using JValue = wing::JValue;
+
+    Model() { newScene(); }
+
+    // ---- Escena -------------------------------------------------------------------------------------------
+    // Una escena nova: el main (estèreo, a les sortides 1-2) i "channels" canals mono (entrades 1..n) al main
+    void newScene (int channels = 8)
+    {
+        root = JValue();
+        root.make ("type")->setString ("consolelab.mixer");
+        root.make ("version")->setNumber (1);
+        root.make ("nextId")->setNumber (1);
+        arr (root, "strips");
+        arr (root, "outs");
+        addStrip (Kind::Main, true);
+        for (int k = 0; k < channels; ++k) addStrip (Kind::Channel, false);
+        changed();
+    }
+    bool load (const std::string& text, std::string* err = nullptr)
+    {
+        JValue v;
+        wing::Parser p (text);
+        if (! p.parse (v) || ! v.isObject()) { if (err) *err = "no és un JSON"; return false; }
+        const JValue* t = v.child ("type");
+        if (t == nullptr || t->str() != "consolelab.mixer") { if (err) *err = "no és una escena del Console Lab Mixer"; return false; }
+        root = std::move (v);
+        if (root.child ("strips") == nullptr) arr (root, "strips");
+        if (root.child ("outs") == nullptr) arr (root, "outs");
+        int top = 0;
+        for (const auto& s : strips()->items) top = std::max (top, (int) num (&s, "id", 0));
+        if (root.child ("nextId") == nullptr || root.child ("nextId")->number() <= top) root.make ("nextId")->setNumber (top + 1);
+        changed();
+        return true;
+    }
+    std::string save() const { std::string out; wing::serializePretty (root, out, "\n", 2, 0); return out + "\n"; }
+    uint64_t version() const { return ver; }                 // puja a cada canvi
+
+    // ---- Tires --------------------------------------------------------------------------------------------
+    // Crea una tira (a la posició "at", o al final) i en torna l'id
+    int addStrip (Kind k, bool stereo, int at = -1)
+    {
+        const int id = (int) root.child ("nextId")->number (1);
+        root.make ("nextId")->setNumber (id + 1);
+        JValue s; s.type = JValue::Object;
+        s.make ("id")->setNumber (id);
+        s.make ("kind")->setString (kindKey (k));
+        int n = 1;
+        for (const auto& x : strips()->items) if (text (&x, "kind") == kindKey (k)) ++n;
+        static const char* prefix[] = { "CH", "BUS", "MTX", "MAIN" };
+        s.make ("name")->setString (std::string (prefix[(int) k]) + " " + std::to_string (n));
+        s.make ("color")->setNumber ((int) k);
+        s.make ("stereo")->setBool (stereo);
+        // entrada: els canals, la primera entrada física que no fa servir cap altre canal
+        int inL = -1, inR = -1;
+        if (k == Kind::Channel)
+        {
+            std::vector<bool> used (512, false);
+            for (const auto& x : strips()->items)
+                for (const char* side : { "in/l", "in/r" }) { const int u = (int) num (&x, side, -1); if (u >= 0 && u < 512) used[(size_t) u] = true; }
+            int f = 0;
+            while (f < 511 && (used[(size_t) f] || (stereo && used[(size_t) f + 1]))) ++f;
+            inL = f; inR = stereo ? f + 1 : -1;
+        }
+        s.make ("in/l")->setNumber (inL);
+        s.make ("in/r")->setNumber (inR);
+        s.make ("trim")->setNumber (0);
+        s.make ("inv")->setBool (false);
+        s.make ("lc/on")->setBool (false); s.make ("lc/f")->setNumber (80);
+        s.make ("hc/on")->setBool (false); s.make ("hc/f")->setNumber (18000);
+        s.make ("gate");
+        s.make ("eq/on")->setBool (true);
+        JValue& bands = arr (*s.child ("eq"), "bands");
+        const struct { const char* t; double f, q; } def[] = { { "LSHV", 100, 0.7 }, { "PEQ", 400, 1.0 }, { "PEQ", 2000, 1.0 }, { "HSHV", 8000, 0.7 } };
+        for (const auto& d : def)
+        {
+            JValue b; b.type = JValue::Object;
+            b.make ("type")->setString (d.t); b.make ("f")->setNumber (d.f); b.make ("g")->setNumber (0); b.make ("q")->setNumber (d.q);
+            bands.items.push_back (b);
+        }
+        s.make ("dyn");
+        arr (s, "ins");
+        s.make ("mute")->setBool (false);
+        s.make ("fdr")->setNumber (0);
+        s.make ("pan")->setNumber (0);
+        arr (s, "sends");
+        auto& list = strips()->items;
+        if (at < 0 || at > (int) list.size()) list.push_back (s); else list.insert (list.begin() + at, s);
+        JValue* sj = strip (id);
+        slotModel (*sj->child ("gate"), "GATE");
+        slotModel (*sj->child ("dyn"), "COMP");
+        // canals i busos: al primer main; el main, a les sortides 1-2 si són lliures
+        if (k == Kind::Channel || k == Kind::Bus)
+            for (const auto& x : strips()->items)
+                if (text (&x, "kind") == "main") { addSend (id, (int) num (&x, "id", 0), 0.0f, TapPost); break; }
+        if (k == Kind::Main && findOut (0) == nullptr && findOut (1) == nullptr) { setOut (0, id, TapPost, 0); setOut (1, id, TapPost, 1); }
+        changed();
+        return id;
+    }
+    bool removeStrip (int id)
+    {
+        auto& list = strips()->items;
+        const auto it = std::find_if (list.begin(), list.end(), [&] (const JValue& x) { return (int) num (&x, "id", 0) == id; });
+        if (it == list.end()) return false;
+        list.erase (it);
+        for (auto& x : list) if (JValue* sn = x.child ("sends")) eraseIf (*sn, [&] (const JValue& s) { return (int) num (&s, "to", -1) == id; });
+        eraseIf (*root.child ("outs"), [&] (const JValue& o) { return (int) num (&o, "strip", -1) == id; });
+        changed();
+        return true;
+    }
+    bool moveStrip (int id, int pos)
+    {
+        auto& list = strips()->items;
+        const int from = indexOf (id);
+        if (from < 0) return false;
+        pos = std::clamp (pos, 0, (int) list.size() - 1);
+        JValue s = list[(size_t) from];
+        list.erase (list.begin() + from);
+        list.insert (list.begin() + pos, s);
+        changed();
+        return true;
+    }
+    std::vector<int> stripIds() const
+    {
+        std::vector<int> ids;
+        for (const auto& x : strips()->items) ids.push_back ((int) num (&x, "id", 0));
+        return ids;
+    }
+    int indexOf (int id) const
+    {
+        const auto& list = strips()->items;
+        for (size_t k = 0; k < list.size(); ++k) if ((int) num (&list[k], "id", 0) == id) return (int) k;
+        return -1;
+    }
+    JValue* strip (int id) { const int k = indexOf (id); return k < 0 ? nullptr : &strips()->items[(size_t) k]; }
+    const JValue* strip (int id) const { const int k = indexOf (id); return k < 0 ? nullptr : &strips()->items[(size_t) k]; }
+    Kind kind (int id) const { return kindOf (getText (id, "kind")); }
+    bool stereo (int id) const { return getFlag (id, "stereo"); }
+    std::string name (int id) const { return getText (id, "name"); }
+    // Mono <-> estèreo: un canal agafa (o deixa) l'entrada del costat
+    void setStereo (int id, bool st)
+    {
+        JValue* s = strip (id);
+        if (s == nullptr || getFlag (id, "stereo") == st) return;
+        s->make ("stereo")->setBool (st);
+        const int l = (int) num (s, "in/l", -1);
+        s->make ("in/r")->setNumber (st && l >= 0 ? l + 1 : -1);
+        changed();
+    }
+
+    // ---- Valors d'una tira (camí: "fdr", "gate/thr", "eq/bands/2/g", "sends/0/lvl") ----------------------
+    bool has (int id, const std::string& path) const { return node (strip (id), path) != nullptr; }
+    double getNum (int id, const std::string& path, double def = 0.0) const { return num (strip (id), path, def); }
+    bool getFlag (int id, const std::string& path) const { const JValue* v = node (strip (id), path); return v && v->boolean(); }
+    std::string getText (int id, const std::string& path) const { return text (strip (id), path); }
+    void setNum (int id, const std::string& path, double v) { if (JValue* j = make (strip (id), path)) { j->setNumber (v); changed(); } }
+    void setFlag (int id, const std::string& path, bool b) { if (JValue* j = make (strip (id), path)) { j->setBool (b); changed(); } }
+    void setText (int id, const std::string& path, const std::string& s) { if (JValue* j = make (strip (id), path)) { j->setString (s); changed(); } }
+
+    // GATE o COMP (slot "gate" / "dyn"): un model nou, amb els seus valors per defecte (es queda l'ON)
+    void setDynModel (int id, const std::string& slot, const std::string& code)
+    {
+        JValue* s = strip (id);
+        JValue* v = s ? s->child (slot) : nullptr;
+        if (v == nullptr || findDyn (code) == nullptr) return;
+        const bool on = v->child ("on") && v->child ("on")->boolean();
+        *v = JValue();
+        slotModel (*v, code);
+        v->make ("on")->setBool (on);
+        changed();
+    }
+
+    // ---- Inserts (plugins): el que l'app hi posa ("uid", "name", "desc", "state"...) ---------------------
+    int insertCount (int id) const { const JValue* v = node (strip (id), "ins"); return v ? (int) v->items.size() : 0; }
+    // Afegeix un insert al final (fields: claus de text) i en torna la posició
+    int addInsert (int id, const std::vector<std::pair<std::string, std::string>>& fields)
+    {
+        JValue* s = strip (id);
+        if (s == nullptr) return -1;
+        JValue* v = s->child ("ins");
+        if (v == nullptr || v->type != JValue::Array) v = &arr (*s, "ins");
+        JValue e; e.type = JValue::Object;
+        e.make ("on")->setBool (true);
+        for (const auto& [k, t] : fields) e.make (k)->setString (t);
+        v->items.push_back (e);
+        changed();
+        return (int) v->items.size() - 1;
+    }
+    bool removeInsert (int id, int k)
+    {
+        JValue* v = node (strip (id), "ins");
+        if (v == nullptr || k < 0 || k >= (int) v->items.size()) return false;
+        v->items.erase (v->items.begin() + k);
+        changed();
+        return true;
+    }
+    bool moveInsert (int id, int from, int to)
+    {
+        JValue* v = node (strip (id), "ins");
+        if (v == nullptr || from < 0 || from >= (int) v->items.size() || to < 0 || to >= (int) v->items.size() || from == to) return false;
+        JValue e = v->items[(size_t) from];
+        v->items.erase (v->items.begin() + from);
+        v->items.insert (v->items.begin() + to, e);
+        changed();
+        return true;
+    }
+    // Un text sense comptar-ho com a canvi (l'estat dels plugins, que l'app hi copia abans de desar)
+    void setQuiet (int id, const std::string& path, const std::string& t) { if (JValue* j = make (strip (id), path)) j->setString (t); }
+
+    // ---- Envios -------------------------------------------------------------------------------------------
+    // src pot enviar a dst si no és ella mateixa, no hi envia ja i dst no arriba (pels seus envios) a src
+    bool canSend (int src, int dst) const
+    {
+        if (src == dst || strip (src) == nullptr || strip (dst) == nullptr || sendIndex (src, dst) >= 0) return false;
+        return ! reaches (dst, src);
+    }
+    bool addSend (int src, int dst, float lvl = 0.0f, int tap = TapPost)
+    {
+        if (! canSend (src, dst)) return false;
+        JValue e; e.type = JValue::Object;
+        e.make ("to")->setNumber (dst); e.make ("on")->setBool (true); e.make ("lvl")->setNumber (lvl);
+        e.make ("tap")->setString (tapKey (tap)); e.make ("pan")->setNumber (0);
+        JValue* sn = strip (src)->child ("sends");
+        if (sn == nullptr || sn->type != JValue::Array) sn = &arr (*strip (src), "sends");
+        sn->items.push_back (e);
+        changed();
+        return true;
+    }
+    bool removeSend (int src, int dst)
+    {
+        const int k = sendIndex (src, dst);
+        if (k < 0) return false;
+        auto& it = strip (src)->child ("sends")->items;
+        it.erase (it.begin() + k);
+        changed();
+        return true;
+    }
+    int sendIndex (int src, int dst) const
+    {
+        const JValue* s = node (strip (src), "sends");
+        if (s == nullptr) return -1;
+        for (size_t k = 0; k < s->items.size(); ++k) if ((int) num (&s->items[k], "to", -1) == dst) return (int) k;
+        return -1;
+    }
+    std::string sendPath (int src, int dst) const { return "sends/" + std::to_string (sendIndex (src, dst)); }
+    std::vector<int> sendTargets (int src) const
+    {
+        std::vector<int> t;
+        if (const JValue* s = node (strip (src), "sends")) for (const auto& e : s->items) t.push_back ((int) num (&e, "to", -1));
+        return t;
+    }
+
+    // ---- Sortides físiques (una font per sortida) --------------------------------------------------------
+    void setOut (int phys, int stripId, int tap, int side)
+    {
+        clearOutNoChange (phys);
+        JValue o; o.type = JValue::Object;
+        o.make ("phys")->setNumber (phys); o.make ("strip")->setNumber (stripId);
+        o.make ("tap")->setString (tapKey (tap)); o.make ("side")->setString (side == 1 ? "R" : "L");
+        root.child ("outs")->items.push_back (o);
+        changed();
+    }
+    void clearOut (int phys) { clearOutNoChange (phys); changed(); }
+    const JValue* findOut (int phys) const
+    {
+        for (const auto& o : root.child ("outs")->items) if ((int) num (&o, "phys", -1) == phys) return &o;
+        return nullptr;
+    }
+    std::vector<OutCfg> outs() const
+    {
+        std::vector<OutCfg> r;
+        for (const auto& o : root.child ("outs")->items)
+            r.push_back ({ (int) num (&o, "phys", 0), (int) num (&o, "strip", -1), tapOf (text (&o, "tap")), text (&o, "side") == "R" ? 1 : 0 });
+        return r;
+    }
+
+    // ---- L'estat per al motor -----------------------------------------------------------------------------
+    MixState state (const InsertResolver& ins = {}) const
+    {
+        MixState st;
+        for (const auto& x : strips()->items)
+        {
+            StripCfg c;
+            c.id = (int) num (&x, "id", 0);
+            c.kind = kindOf (text (&x, "kind"));
+            c.name = text (&x, "name");
+            c.stereo = flag (&x, "stereo");
+            c.inL = (int) num (&x, "in/l", -1);
+            c.inR = (int) num (&x, "in/r", -1);
+            c.trim = (float) num (&x, "trim", 0);
+            c.inv = flag (&x, "inv");
+            c.lc = flag (&x, "lc/on"); c.lcf = (float) num (&x, "lc/f", 80);
+            c.hc = flag (&x, "hc/on"); c.hcf = (float) num (&x, "hc/f", 18000);
+            slotCfg (node (&x, "gate"), c.gate);
+            slotCfg (node (&x, "dyn"), c.dyn);
+            c.eqOn = flag (&x, "eq/on");
+            if (const JValue* b = node (&x, "eq/bands"))
+                for (const auto& e : b->items)
+                    c.eq.push_back ({ eqTypeOf (text (&e, "type")), (float) num (&e, "f", 1000), (float) num (&e, "g", 0), (float) num (&e, "q", 1) });
+            if (const JValue* in = node (&x, "ins"))
+                for (size_t k = 0; k < in->items.size(); ++k)
+                {
+                    InsertCfg ic;
+                    ic.on = in->items[k].child ("on") == nullptr || flag (&in->items[k], "on");
+                    if (ins) ic.proc = ins (c.id, (int) k, in->items[k]);
+                    c.ins.push_back (ic);
+                }
+            c.mute = flag (&x, "mute");
+            c.fdr = (float) num (&x, "fdr", 0);
+            c.pan = (float) num (&x, "pan", 0);
+            if (const JValue* s = node (&x, "sends"))
+                for (const auto& e : s->items)
+                    c.sends.push_back ({ (int) num (&e, "to", -1), e.child ("on") == nullptr || flag (&e, "on"), (float) num (&e, "lvl", 0),
+                                         tapOf (text (&e, "tap")), (float) num (&e, "pan", 0) });
+            // el que canvia el processat: tot menys els envios, el nom, el color, el fader, el pan i el mute
+            // (i l'estat dels plugins: el plugin ja el té)
+            JValue sig = x;
+            for (const char* k : { "sends", "name", "color", "fdr", "pan", "mute" })
+                sig.members.erase (std::remove_if (sig.members.begin(), sig.members.end(), [k] (const auto& m) { return m.first == k; }), sig.members.end());
+            if (JValue* in = sig.child ("ins"))
+                for (auto& e : in->items)
+                    e.members.erase (std::remove_if (e.members.begin(), e.members.end(), [] (const auto& m) { return m.first == "state"; }), e.members.end());
+            c.sig = wing::serialize (sig);
+            st.strips.push_back (std::move (c));
+        }
+        st.outs = outs();
+        return st;
+    }
+
+    // ---- Lectura de qualsevol node (camí amb barres; els números entren als vectors) ----------------------
+    static const JValue* node (const JValue* v, const std::string& path)
+    {
+        size_t a = 0;
+        while (v != nullptr && a <= path.size())
+        {
+            const size_t b = path.find ('/', a);
+            const std::string key = path.substr (a, b == std::string::npos ? std::string::npos : b - a);
+            if (! key.empty())
+            {
+                if (v->type == JValue::Array)
+                {
+                    char* e = nullptr;
+                    const long k = std::strtol (key.c_str(), &e, 10);
+                    v = (e != nullptr && *e == 0 && k >= 0 && k < (long) v->items.size()) ? &v->items[(size_t) k] : nullptr;
+                }
+                else v = v->child (key);
+            }
+            if (b == std::string::npos) break;
+            a = b + 1;
+        }
+        return v;
+    }
+    static JValue* node (JValue* v, const std::string& path) { return const_cast<JValue*> (node (static_cast<const JValue*> (v), path)); }
+    static double num (const JValue* v, const std::string& path, double def) { const JValue* n = node (v, path); return n && n->type == JValue::Number ? n->number (def) : def; }
+    static bool flag (const JValue* v, const std::string& path) { const JValue* n = node (v, path); return n && n->boolean(); }
+    static std::string text (const JValue* v, const std::string& path) { const JValue* n = node (v, path); return n ? n->str() : std::string(); }
+
+private:
+    JValue root;
+    uint64_t ver = 0;
+
+    void changed() { ++ver; }
+    JValue* strips() { return root.child ("strips"); }
+    const JValue* strips() const { return root.child ("strips"); }
+    static JValue& arr (JValue& parent, const std::string& key)
+    {
+        JValue* v = parent.make (key);
+        v->type = JValue::Array; v->raw.clear(); v->members.clear();
+        return *v;
+    }
+    template <typename F> static void eraseIf (JValue& a, F f) { a.items.erase (std::remove_if (a.items.begin(), a.items.end(), f), a.items.end()); }
+    // Com node(), però crea el que falti (si el camí passa per un vector, l'element ja hi ha de ser)
+    static JValue* make (JValue* v, const std::string& path)
+    {
+        if (v == nullptr) return nullptr;
+        if (JValue* n = node (v, path)) return n;
+        const size_t sl = path.rfind ('/');
+        JValue* parent = sl == std::string::npos ? v : make (v, path.substr (0, sl));
+        if (parent == nullptr || parent->type == JValue::Array) return nullptr;
+        return parent->make (sl == std::string::npos ? path : path.substr (sl + 1));
+    }
+    void clearOutNoChange (int phys) { eraseIf (*root.child ("outs"), [&] (const JValue& o) { return (int) num (&o, "phys", -1) == phys; }); }
+    // Hi ha un camí d'envios de a fins a b?
+    bool reaches (int a, int b) const
+    {
+        std::vector<int> stack { a }, seen;
+        while (! stack.empty())
+        {
+            const int x = stack.back(); stack.pop_back();
+            if (x == b) return true;
+            if (std::find (seen.begin(), seen.end(), x) != seen.end()) continue;
+            seen.push_back (x);
+            for (int t : sendTargets (x)) stack.push_back (t);
+        }
+        return false;
+    }
+    // Un lloc de dinàmica amb el model "code" i els valors per defecte
+    static void slotModel (JValue& v, const std::string& code)
+    {
+        v.type = JValue::Object;
+        v.make ("mdl")->setString (code);
+        if (v.child ("on") == nullptr) v.make ("on")->setBool (false);
+        if (const wing::DynModel* m = findDyn (code))
+            for (const auto& p : m->params)
+            {
+                if (v.child (p.key) != nullptr) continue;
+                JValue* j = v.make (p.key);
+                if (p.isBool) j->setBool (p.def > 0.5);
+                else if (p.opts != nullptr) j->setString (wing::Model::optionAt (p.opts, (int) p.def));
+                else if (p.specials != nullptr) j->setString (p.defSpecial >= 0 ? wing::Model::optionAt (p.specials, p.defSpecial) : wing::Model::numberText (p.def));
+                else j->setNumber (p.def);
+            }
+    }
+    static void slotCfg (const JValue* v, DynSlotCfg& c)
+    {
+        if (v == nullptr) return;
+        c.mdl = text (v, "mdl");
+        c.on = flag (v, "on");
+        const wing::DynModel* m = findDyn (c.mdl);
+        c.emulated = m != nullptr && m->make != nullptr && m->make (wing::FxRead { v }, c.cfg);
+    }
+};
+
+} // namespace mixer
