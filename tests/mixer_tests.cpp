@@ -96,6 +96,44 @@ int main()
             CHECK (! o.pasteSection (b, "dyn", bad) && ! o.pasteSection (b, "eq", bad) && ! o.pasteSection (b, "fdr", o.copySection (a, "dyn"))
                    && o.getText (b, "dyn/mdl") == "LA2A-C", "no enganxa el que no és una secció vàlida (i no toca res)");
         }
+        // copiar una tira sencera i enganxar-ne els mòduls triats (inserts amb els paràmetres, enviaments...)
+        {
+            Model o; o.newScene (3);
+            const auto v = mainFirst (o);
+            const int a = v[1], b = v[2], c = v[3], bus = o.addStrip (Kind::Bus, true);
+            o.setNum (a, "trim", 6); o.setFlag (a, "lc/on", true); o.setNum (a, "lc/f", 120);
+            o.setFlag (a, "gate/on", true); o.setNum (a, "eq/bands/1/g", -3); o.setDynModel (a, "dyn", "LA2A-C");
+            o.addFxInsert (a, "fx-a", "ST-DL"); o.setNum (a, "ins/0/fxmix", 40);
+            o.addInsert (a, { { "uid", "pl-a" }, { "type", "plugin" }, { "name", "Un plugin" }, { "state", "QUJD" } });
+            o.addSend (a, bus, -7.0f);
+            o.setNum (a, "fdr", -5); o.setNum (a, "pan", 30); o.setText (a, "name", "Veu");
+            o.addFxInsert (b, "fx-b", "HALL");
+            int n = 0;
+            auto uid = [&n] { return "nou-" + std::to_string (++n); };
+            const wing::JValue src = o.copyStrip (a);
+            CHECK (o.pasteStrip (b, src, Model::ModAll, uid) == 8, "enganxar-ho tot: els 8 mòduls");
+            CHECK (o.getNum (b, "trim", 0) == 6 && o.getFlag (b, "lc/on") && o.getNum (b, "lc/f", 0) == 120 && o.getFlag (b, "gate/on")
+                   && o.getNum (b, "eq/bands/1/g", 0) == -3 && o.getText (b, "dyn/mdl") == "LA2A-C" && o.getNum (b, "fdr", 0) == -5
+                   && o.getNum (b, "pan", 0) == 30 && o.name (b) == "Veu" && o.getNum (b, "in/l", -1) == 1,
+                   "tot: entrada, GATE, EQ, COMP, fader, pan i nom (l'entrada física es queda)");
+            CHECK (o.insertCount (b) == 2 && o.getText (b, "ins/0/mdl") == "ST-DL" && o.getNum (b, "ins/0/fxmix", 0) == 40
+                   && o.getText (b, "ins/1/state") == "QUJD" && o.getText (b, "ins/0/uid") == "nou-1" && o.getText (b, "ins/1/uid") == "nou-2"
+                   && o.getText (a, "ins/0/uid") == "fx-a",
+                   "inserts: substitueixen els de la tira (el HALL ja no hi és), amb els paràmetres i l'estat del plugin, i uids nous");
+            CHECK (o.sendIndex (b, bus) >= 0 && o.getNum (b, o.sendPath (b, bus) + "/lvl", 0) == -7 && o.sendIndex (b, v[0]) >= 0,
+                   "enviaments: els de la tira copiada");
+            // només uns quants mòduls; la resta no es toca
+            o.setNum (c, "fdr", -20);
+            CHECK (o.pasteStrip (c, src, Model::ModEq | Model::ModInserts, uid) == 2 && o.getNum (c, "eq/bands/1/g", 0) == -3
+                   && o.insertCount (c) == 2 && o.getNum (c, "fdr", 0) == -20 && o.getText (c, "dyn/mdl") == "COMP" && ! o.getFlag (c, "gate/on")
+                   && o.name (c) != "Veu" && o.sendIndex (c, bus) < 0, "només EQ i INSERTS: la resta de la tira es queda");
+            // els enviaments que farien un bucle, no (el bus enganxat d'un canal que hi envia)
+            CHECK (o.pasteStrip (bus, src, Model::ModSends, uid) == 1 && o.sendIndex (bus, bus) < 0 && o.sendIndex (bus, v[0]) >= 0,
+                   "enviaments a un bus: el que aniria a si mateix no s'enganxa");
+            CHECK (o.pasteStrip (999, src, Model::ModAll, uid) == 0 && o.pasteStrip (c, wing::JValue(), Model::ModAll, uid) == 0,
+                   "no enganxa a una tira que no hi és, ni el que no és una tira");
+            CHECK (o.state().strips[(size_t) o.indexOf (b)].dyn.emulated, "la tira enganxada fa un estat bo");
+        }
         // l'ordre: per grups (canals, busos, mains, matrius); dins del grup, el que triï l'usuari
         {
             Model o; o.newScene (3);

@@ -28,6 +28,18 @@ els circuits del LA-2A i el 1176).
   tota la secció (el model, l'ON i els valors) al porta-retalls del Mac (serveix entre escenes); enganxar la posa a
   aquest canal, a tots els canals, a tots els busos, a totes les tires o a una de concreta (si és a més d'una, ho
   pregunta: no es pot desfer).
+- **Copiar i enganxar una tira sencera:** a la pàgina CANAL, **COPIA** i **ENGANXA...** (a dalt, al costat d'ESBORRA),
+  o Canal → Copia la tira oberta (⇧⌘C) i Enganxa la tira copiada... (⇧⌘V). Copiar ho desa tot al porta-retalls del
+  Mac (serveix entre escenes), també l'estat de cada plugin. Enganxar obre una finestra on tries **què** hi enganxes
+  (un mòdul, uns quants o TOT: ENTRADA, GATE, EQ, DINÀMICA, INSERTS, ENVIAMENTS, FADER, NOM I COLOR; recorda l'última
+  tria) i **a on** (la tira oberta, tots els canals, tots els busos, totes les tires o una de concreta).
+  - ENTRADA: trim, fase i filtres LC / HC. L'entrada física i mono / estèreo de cada tira no canvien.
+  - INSERTS: els plugins i els efectes amb tots els seus paràmetres; substitueixen els que hi hagi (cada un és un plugin
+    nou, obert amb el mateix estat).
+  - ENVIAMENTS: substitueixen els que hi hagi; els que farien un bucle (un bus que s'enviaria a si mateix) no s'enganxen.
+  - FADER: fader, pan i mute.
+  - A un grup, la tira d'on s'ha copiat no es toca. No es pot desfer.
+  - Les icones de GATE, EQ i COMP també enganxen aquella secció d'una tira copiada sencera.
 - **RTA a l'EQ:** l'espectre del canal obert, darrere la corba de l'EQ (100 bandes de 20 Hz a 20 kHz, de -90 a
   0 dBFS, i cau a poc a poc com un mesurador). **RTA** l'encén o l'apaga; **POST EQ / PRE EQ** diu on mira: després de
   l'EQ (el que surt, abans de la DINÀMICA) o abans (després del GATE). Tots dos es recorden a la configuració de l'app.
@@ -85,8 +97,8 @@ els circuits del LA-2A i el 1176).
   **ORDENA** a CANALS i arrossega el nom d'un canal dins del seu grup (una línia taronja diu on anirà). Amb ORDENA
   apagat, el nom només obre el canal (no es pot desordenar per error).
 - A la pàgina CANAL, **◀ ▶** van al canal anterior o al següent.
-- **Escenes** `.clmix` (JSON): Arxiu → Escena nova, Obre, Desa, Desa com a (si l'escena encara no té fitxer, Desa
-  pregunta on, com Desa com a). L'escena actual es desa sola i es torna
+- **Escenes** `.clmix` (JSON): Arxiu → Escena nova (⌘N), Obre (⌘O), Desa (⌘S), Desa com a (⇧⌘S) (si l'escena encara
+  no té fitxer, Desa pregunta on, com Desa com a). L'escena actual es desa sola i es torna
   a obrir en engegar. Configuració → Targeta de so.
 - **LATÈNCIA** a la barra de dalt: el total de l'entrada a la sortida i, a sota, de què surt: **targeta** (entrada i
   sortida, cadascuna amb el buffer, la latència que diu el dispositiu i el marge de seguretat; amb una targeta
@@ -110,9 +122,10 @@ L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre 
 
 ## Proves
 
-- `mixer_tests` (des de `tests/`): el model (escena, envios sense bucles, ordre), el so, la dinàmica, la latència, l'RTA, els efectes (fxkit),
+- `mixer_tests` (des de `tests/`): el model (escena, envios sense bucles, ordre, copiar i enganxar tires), el so, la dinàmica, la latència, l'RTA, els efectes (fxkit),
   el càlcul en paral·lel (igual bit a bit que en sèrie) i els canvis mentre sona. Ha de dir TOT CORRECTE.
-- `"Console Lab Mixer" --plugin-selftest`: obre plugins AU d'Apple com a inserts (so, latència, estat).
+- `"Console Lab Mixer" --plugin-selftest`: obre plugins AU d'Apple com a inserts (so, latència, estat, enganxar-los a un
+  altre canal amb els mateixos paràmetres).
 - `"Console Lab Mixer" --shot carpeta`: captures de les pàgines (no obre la targeta ni desa res).
 - `"Console Lab Mixer" --scan-test [VST3|AU]`: la cerca de plugins sencera, amb una llista nova en una carpeta temporal
   (no toca la de l'app); escriu el registre i surt.

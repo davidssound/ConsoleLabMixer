@@ -154,6 +154,7 @@ public:
     bool unsaved = false;
     std::function<void()> onChanged;                 // la interfície es refà (estructura o valors)
     int selected = -1;                               // tira oberta a la pàgina TIRA
+    std::string copyToken;                           // l'última tira copiada en aquesta escena (copyStripToClipboard)
 
     int numIns() const { return physIns.load(); }
     // Quantes entrades mostrar als desplegables: les de la targeta, i fins a la més alta que fa servir alguna tira
@@ -178,7 +179,7 @@ public:
     void select (int id) { selected = id; changed(); }
 
     // ---- Arxiu --------------------------------------------------------------------------------------------
-    void newScene() { rack->closeEditors(); model.newScene (8); currentFile = juce::File(); selected = -1; savedVer = model.version(); unsaved = false; changed(); }
+    void newScene() { rack->closeEditors(); model.newScene (8); currentFile = juce::File(); selected = -1; copyToken.clear(); savedVer = model.version(); unsaved = false; changed(); }
     bool open (const juce::File& f)
     {
         std::string err;
@@ -188,7 +189,7 @@ public:
             juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("No s'ha pogut obrir"), S (err));
             return false;
         }
-        currentFile = f; selected = -1; savedVer = model.version(); unsaved = false; changed();
+        currentFile = f; selected = -1; copyToken.clear(); savedVer = model.version(); unsaved = false; changed();
         return true;
     }
     bool saveTo (const juce::File& f)
@@ -414,18 +415,233 @@ void copySectionToClipboard (const mixer::Model& m, int id, const std::string& k
     *v.make ("data") = m.copySection (id, key);
     juce::SystemClipboard::copyTextToClipboard (S (wing::serialize (v)));
 }
-// La secció "key" del porta-retalls (false si n'hi ha cap)
+// La secció "key" del porta-retalls (false si n'hi ha cap). També la treu d'una tira copiada sencera.
 bool sectionFromClipboard (const std::string& key, wing::JValue& data, std::string& from)
 {
     const std::string t = juce::SystemClipboard::getTextFromClipboard().toStdString();
-    if (t.find ("consolelab.mixer.section") == std::string::npos) return false;
+    if (t.find ("consolelab.mixer.") == std::string::npos) return false;
     wing::JValue v;
     wing::Parser p (t);
-    if (! p.parse (v) || mixer::Model::text (&v, "type") != "consolelab.mixer.section" || mixer::Model::text (&v, "section") != key) return false;
-    const wing::JValue* d = v.child ("data");
+    if (! p.parse (v)) return false;
+    const std::string type = mixer::Model::text (&v, "type");
+    const wing::JValue* d = nullptr;
+    if (type == "consolelab.mixer.section" && mixer::Model::text (&v, "section") == key) d = v.child ("data");
+    else if (type == "consolelab.mixer.strip") if (const auto* st = v.child ("data")) d = st->child (key);
     if (d == nullptr || d->type != wing::JValue::Object) return false;
     data = *d; from = mixer::Model::text (&v, "from");
     return true;
+}
+
+// ---- Copiar i enganxar una tira sencera -------------------------------------------------------------------
+// Al porta-retalls del Mac, en JSON (serveix entre escenes i sessions); els plugins, amb el seu estat:
+//   { "type": "consolelab.mixer.strip", "from": "Caixa", "id": 3, "data": { ...la tira... } }
+void copyStripToClipboard (Session& ses, int id)
+{
+    if (ses.model.strip (id) == nullptr) return;
+    ses.rack->captureStates (ses.model, id);
+    wing::JValue v; v.type = wing::JValue::Object;
+    v.make ("type")->setString ("consolelab.mixer.strip");
+    v.make ("from")->setString (ses.model.name (id));
+    v.make ("id")->setNumber (id);
+    ses.copyToken = juce::Uuid().toString().toStdString();
+    v.make ("token")->setString (ses.copyToken);            // (per saber si és d'aquesta escena)
+    *v.make ("data") = ses.model.copyStrip (id);
+    juce::SystemClipboard::copyTextToClipboard (S (wing::serialize (v)));
+}
+// srcId: la tira d'on s'ha copiat, si és d'aquesta escena (-1: d'una altra o d'una altra sessió)
+bool stripFromClipboard (const Session& ses, wing::JValue& data, std::string& from, int& srcId)
+{
+    const std::string t = juce::SystemClipboard::getTextFromClipboard().toStdString();
+    if (t.find ("consolelab.mixer.strip") == std::string::npos) return false;
+    wing::JValue v;
+    wing::Parser p (t);
+    if (! p.parse (v) || mixer::Model::text (&v, "type") != "consolelab.mixer.strip") return false;
+    const wing::JValue* d = v.child ("data");
+    if (d == nullptr || d->type != wing::JValue::Object) return false;
+    data = *d; from = mixer::Model::text (&v, "from");
+    const std::string tok = mixer::Model::text (&v, "token");
+    srcId = ! tok.empty() && tok == ses.copyToken ? (int) mixer::Model::num (&v, "id", -1) : -1;
+    return true;
+}
+
+// Enganxar una tira: quins mòduls (un, uns quants o tots) i a quines tires
+class PasteStripDialog : public juce::Component
+{
+public:
+    PasteStripDialog (Session& s, wing::JValue d, const std::string& fromName, int src) : ses (s), data (std::move (d)), srcId (src)
+    {
+        using M = mixer::Model;
+        const struct { unsigned bit; const char* name; const char* tip; juce::Colour col; } mods[] = {
+            { M::ModInput,   "ENTRADA",    "Trim, fase i filtres LC / HC (l'entrada física i mono / estèreo es queden)", m32ui::input },
+            { M::ModGate,    "GATE",       "El model, l'ON i tots els valors", m32ui::gate },
+            { M::ModEq,      "EQ",         "L'ON i les bandes", m32ui::eq },
+            { M::ModDyn,     "DINÀMICA",   "El model, l'ON i tots els valors", m32ui::dyn },
+            { M::ModInserts, "INSERTS",    "Els plugins i els efectes, amb els seus paràmetres (substitueixen els que hi hagi)", juce::Colour (0xff9b7be0) },
+            { M::ModSends,   "ENVIAMENTS", "Els enviaments, amb nivell, pan i presa (substitueixen els que hi hagi; els que farien un bucle, no)", busCol },
+            { M::ModFader,   "FADER",      "Fader, pan i mute", wingAccent },
+            { M::ModName,    "NOM I COLOR", "El nom i el color de la tira", mainCol },
+        };
+        const unsigned last = (unsigned) ses.settings->getIntValue ("pasteStripModules", (int) (M::ModAll & ~M::ModName));
+        for (const auto& m : mods)
+        {
+            auto b = std::make_unique<juce::TextButton> (U (m.name));
+            styleToggle (*b, m.col);
+            b->setTooltip (U (m.tip));
+            b->setToggleState ((last & m.bit) != 0, juce::dontSendNotification);
+            b->onClick = [this] { update(); };
+            bits.push_back (m.bit);
+            addAndMakeVisible (*b);
+            toggles.push_back (std::move (b));
+        }
+        allBtn.setButtonText ("TOT");
+        allBtn.onClick = [this] { for (auto& b : toggles) b->setToggleState (true, juce::dontSendNotification); update(); };
+        noneBtn.setButtonText ("CAP");
+        noneBtn.onClick = [this] { for (auto& b : toggles) b->setToggleState (false, juce::dontSendNotification); update(); };
+        addAndMakeVisible (allBtn);
+        addAndMakeVisible (noneBtn);
+
+        title.setText (U ("Enganxa de ") + S (fromName), juce::dontSendNotification);
+        title.setFont (font (15.0f, true));
+        addAndMakeVisible (title);
+        what.setText (U ("Què hi enganxes:"), juce::dontSendNotification);
+        where.setText (U ("A on:"), juce::dontSendNotification);
+        for (auto* l : { &what, &where }) { l->setFont (font (12.0f)); l->setColour (juce::Label::textColourId, dimText); addAndMakeVisible (*l); }
+
+        // a on: la tira oberta, els grups i una tira qualsevol
+        const auto ids = ses.model.stripIds();
+        std::vector<int> chans, buses;
+        for (int id : ids) { if (ses.model.kind (id) == Kind::Channel) chans.push_back (id); if (ses.model.kind (id) == Kind::Bus) buses.push_back (id); }
+        auto addTarget = [this] (const juce::String& name, std::vector<int> to, bool group)
+        {
+            if (to.empty()) return;
+            targets.push_back ({ std::move (to), group });
+            targetBox.addItem (name, (int) targets.size());
+        };
+        if (ses.model.strip (ses.selected) != nullptr) addTarget (U ("La tira oberta: ") + S (ses.model.name (ses.selected)), { ses.selected }, false);
+        addTarget (U ("Tots els canals (") + juce::String ((int) chans.size()) + ")", chans, true);
+        addTarget (U ("Tots els busos (") + juce::String ((int) buses.size()) + ")", buses, true);
+        addTarget (U ("Totes les tires (") + juce::String ((int) ids.size()) + ")", ids, true);
+        targetBox.addSeparator();
+        for (int id : ids) addTarget (kindName (ses.model.kind (id)) + "  " + S (ses.model.name (id)), { id }, false);
+        targetBox.setSelectedItemIndex (0, juce::dontSendNotification);
+        targetBox.onChange = [this] { update(); };
+        addAndMakeVisible (targetBox);
+
+        note.setFont (font (11.0f));
+        note.setColour (juce::Label::textColourId, dimText);
+        note.setJustificationType (juce::Justification::topLeft);
+        addAndMakeVisible (note);
+        okBtn.onClick = [this] { paste(); };
+        cancelBtn.setButtonText (U ("Cancel·la"));
+        cancelBtn.onClick = [this] { close(); };
+        addAndMakeVisible (okBtn);
+        addAndMakeVisible (cancelBtn);
+        update();
+        setSize (560, 270);
+    }
+
+    void paint (juce::Graphics& g) override { g.fillAll (panel); }
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (14, 12);
+        title.setBounds (r.removeFromTop (24));
+        r.removeFromTop (6);
+        auto h = r.removeFromTop (22);
+        noneBtn.setBounds (h.removeFromRight (54).reduced (0, 1));
+        h.removeFromRight (6);
+        allBtn.setBounds (h.removeFromRight (54).reduced (0, 1));
+        what.setBounds (h);
+        r.removeFromTop (6);
+        for (int row = 0; row < 2; ++row)
+        {
+            auto line = r.removeFromTop (30);
+            const int w = (line.getWidth() - 3 * 6) / 4;
+            for (int c = 0; c < 4; ++c) { toggles[(size_t) (row * 4 + c)]->setBounds (line.removeFromLeft (w)); line.removeFromLeft (6); }
+            r.removeFromTop (6);
+        }
+        r.removeFromTop (8);
+        auto t = r.removeFromTop (26);
+        where.setBounds (t.removeFromLeft (50));
+        targetBox.setBounds (t);
+        r.removeFromTop (8);
+        auto b = r.removeFromBottom (30);
+        cancelBtn.setBounds (b.removeFromRight (110));
+        b.removeFromRight (8);
+        okBtn.setBounds (b.removeFromRight (180));
+        note.setBounds (r);
+    }
+
+private:
+    unsigned chosen() const
+    {
+        unsigned m = 0;
+        for (size_t k = 0; k < toggles.size(); ++k) if (toggles[k]->getToggleState()) m |= bits[k];
+        return m;
+    }
+    std::vector<int> to() const
+    {
+        const int k = targetBox.getSelectedId() - 1;
+        if (k < 0 || k >= (int) targets.size()) return {};
+        auto list = targets[(size_t) k].ids;
+        // a un grup: la tira d'on s'ha copiat (si és d'aquesta escena) ja és com és
+        if (targets[(size_t) k].group && srcId >= 0)
+            list.erase (std::remove (list.begin(), list.end(), srcId), list.end());
+        return list;
+    }
+    void update()
+    {
+        const auto n = to().size();
+        const unsigned m = chosen();
+        okBtn.setButtonText (n == 1 ? U ("Enganxa") : U ("Enganxa a ") + juce::String ((int) n) + U (" tires"));
+        okBtn.setEnabled (m != 0 && n > 0);
+        juce::String t;
+        if (m & mixer::Model::ModInserts) t << U ("Els plugins i els efectes substitueixen els de la tira (s'obren de nou, amb els mateixos paràmetres). ");
+        if (m & mixer::Model::ModSends) t << U ("Els enviaments que farien un bucle no s'enganxen. ");
+        t << U ("No es pot desfer.");
+        note.setText (t, juce::dontSendNotification);
+    }
+    void paste()
+    {
+        const unsigned m = chosen();
+        const auto list = to();
+        if (m == 0 || list.empty()) return;
+        ses.settings->setValue ("pasteStripModules", (int) m);
+        for (int id : list) ses.model.pasteStrip (id, data, m, [] { return juce::Uuid().toString().toStdString(); });
+        ses.changed();
+        close();
+    }
+    void close() { if (auto* dw = findParentComponentOfClass<juce::DialogWindow>()) dw->exitModalState (0); }
+
+    struct Target { std::vector<int> ids; bool group; };
+    Session& ses;
+    wing::JValue data;
+    int srcId;
+    std::vector<std::unique_ptr<juce::TextButton>> toggles;
+    std::vector<unsigned> bits;
+    std::vector<Target> targets;
+    juce::TextButton allBtn, noneBtn, okBtn, cancelBtn;
+    juce::Label title, what, where, note;
+    juce::ComboBox targetBox;
+};
+
+// Obre el diàleg d'enganxar (si al porta-retalls hi ha una tira; si no, ho diu)
+void pasteStripDialog (Session& ses)
+{
+    wing::JValue data; std::string from; int src = -1;
+    if (! stripFromClipboard (ses, data, from, src))
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, U ("Enganxa una tira"),
+                                                U ("No hi ha cap tira copiada. Copia-la primer: COPIA a la pàgina CANAL, o Canal → Copia la tira oberta (⇧⌘C)."));
+        return;
+    }
+    juce::DialogWindow::LaunchOptions o;
+    o.content.setOwned (new PasteStripDialog (ses, std::move (data), from, src));
+    o.dialogTitle = U ("Enganxa una tira");
+    o.dialogBackgroundColour = m32ui::panel;
+    o.escapeKeyTriggersCloseButton = true;
+    o.useNativeTitleBar = true;
+    o.resizable = false;
+    o.launchAsync();
 }
 
 // SOLO d'una tira (no és de l'escena: Model::setSolo)
@@ -1114,6 +1330,15 @@ public:
         delBtn.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff5a2420));
         delBtn.onClick = [this] { const int id = cur(); juce::MessageManager::callAsync ([this, id] { ses.model.removeStrip (id); ses.selected = -1; ses.changed(); }); };
         addAndMakeVisible (delBtn);
+        // copiar la tira sencera i enganxar-ne els mòduls que es vulguin (PasteStripDialog)
+        copyStripBtn.setButtonText ("COPIA");
+        copyStripBtn.setTooltip (U ("Copia tota la tira: entrada, GATE, EQ, DINÀMICA, inserts (amb els paràmetres), enviaments, fader i nom  (⇧⌘C)"));
+        copyStripBtn.onClick = [this] { if (cur() >= 0) copyStripToClipboard (ses, cur()); };
+        pasteStripBtn.setButtonText (U ("ENGANXA..."));
+        pasteStripBtn.setTooltip (U ("Enganxa la tira copiada: tria quins mòduls (un o tots) i a quines tires  (⇧⌘V)"));
+        pasteStripBtn.onClick = [this] { pasteStripDialog (ses); };
+        addAndMakeVisible (copyStripBtn);
+        addAndMakeVisible (pasteStripBtn);
 
         fader.setSliderStyle (juce::Slider::LinearVertical);
         fader.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
@@ -1196,6 +1421,10 @@ public:
         title.setBounds (top.removeFromLeft (160));
         nameEd.setBounds (top.removeFromLeft (260).reduced (0, 3));
         delBtn.setBounds (top.removeFromRight (150).reduced (0, 2));
+        top.removeFromRight (14);
+        pasteStripBtn.setBounds (top.removeFromRight (96).reduced (0, 2));
+        top.removeFromRight (4);
+        copyStripBtn.setBounds (top.removeFromRight (76).reduced (0, 2));
         r.removeFromTop (8);
         auto row1 = r.removeFromTop ((int) ((float) r.getHeight() * 0.6f));
         r.removeFromTop (6);
@@ -1434,7 +1663,7 @@ private:
         for (auto* c : std::initializer_list<juce::Component*> { &gateGraph, &dynGraph, &eqGraph, &fader, &stereoBtn, &rtaBtn, &rtaPosBtn }) removeChildComponent (c);
         insNote.clear();
         const int id = cur();
-        for (auto* c : std::initializer_list<juce::Component*> { &title, &nameEd, &delBtn, &moveBtn[0], &moveBtn[1] }) c->setVisible (id >= 0);
+        for (auto* c : std::initializer_list<juce::Component*> { &title, &nameEd, &delBtn, &moveBtn[0], &moveBtn[1], &copyStripBtn, &pasteStripBtn }) c->setVisible (id >= 0);
         for (int k = 0; k < 3; ++k) { copyBtn[k]->setVisible (id >= 0); pasteBtn[k]->setVisible (id >= 0); }
         if (id >= 0)
         {
@@ -1871,7 +2100,7 @@ private:
     std::unique_ptr<IconButton> copyBtn[3], pasteBtn[3];
     juce::Label title;
     juce::TextEditor nameEd;
-    juce::TextButton stereoBtn, delBtn;
+    juce::TextButton stereoBtn, delBtn, copyStripBtn, pasteStripBtn;
     juce::Slider fader;
     DynGraph gateGraph, dynGraph;
     EqGraph eqGraph;
@@ -2386,6 +2615,10 @@ public:
         if (args.contains ("--latency-info")) { latencyInfo(); quit(); return; }
         ses = std::make_unique<Session>();
         window = std::make_unique<Window> (*ses);
+        // les dreceres de teclat (⌘N, ⌘O, ⌘S, ⇧⌘S, ⇧⌘C, ⇧⌘V): ordres de l'app, als menús i a la finestra
+        commands.registerAllCommandsForTarget (this);
+        window->addKeyListener (commands.getKeyMappings());
+        setApplicationCommandManagerToWatch (&commands);
        #if JUCE_MAC
         juce::MenuBarModel::setMacMainMenu (this);
        #else
@@ -2397,6 +2630,8 @@ public:
        #if JUCE_MAC
         juce::MenuBarModel::setMacMainMenu (nullptr);
        #endif
+        setApplicationCommandManagerToWatch (nullptr);          // (abans que s'esborri commands)
+        if (window != nullptr) window->removeKeyListener (commands.getKeyMappings());
         scanWindow = nullptr;
         pluginWindow = nullptr;
         testWin = nullptr;
@@ -2407,17 +2642,60 @@ public:
     }
     void systemRequestedQuit() override { quit(); }
 
+    // ---- Les ordres amb drecera de teclat ----------------------------------------------------------------
+    enum Cmd { cmdNew = 0x2001, cmdOpen, cmdSave, cmdSaveAs, cmdCopyStrip, cmdPasteStrip };
+    void getAllCommands (juce::Array<juce::CommandID>& c) override
+    {
+        juce::JUCEApplication::getAllCommands (c);                        // (Surt: ⌘Q)
+        c.addArray ({ cmdNew, cmdOpen, cmdSave, cmdSaveAs, cmdCopyStrip, cmdPasteStrip });
+    }
+    void getCommandInfo (juce::CommandID id, juce::ApplicationCommandInfo& info) override
+    {
+        const auto cmd = juce::ModifierKeys::commandModifier, shift = juce::ModifierKeys::shiftModifier;
+        switch (id)
+        {
+            case cmdNew:    info.setInfo (U ("Escena nova"), {}, "Arxiu", 0); info.addDefaultKeypress ('n', cmd); break;
+            case cmdOpen:   info.setInfo (U ("Obre..."), {}, "Arxiu", 0); info.addDefaultKeypress ('o', cmd); break;
+            case cmdSave:   info.setInfo ("Desa", {}, "Arxiu", 0); info.addDefaultKeypress ('s', cmd); break;
+            case cmdSaveAs: info.setInfo ("Desa com a...", {}, "Arxiu", 0); info.addDefaultKeypress ('s', cmd | shift); break;
+            case cmdCopyStrip:
+                info.setInfo (U ("Copia la tira oberta"), {}, "Canal", 0);
+                info.setActive (ses != nullptr && ses->model.strip (ses->selected) != nullptr);
+                info.addDefaultKeypress ('c', cmd | shift);
+                break;
+            case cmdPasteStrip:
+                info.setInfo (U ("Enganxa la tira copiada..."), {}, "Canal", 0);
+                info.addDefaultKeypress ('v', cmd | shift);
+                break;
+            default: juce::JUCEApplication::getCommandInfo (id, info); break;
+        }
+    }
+    bool perform (const InvocationInfo& info) override
+    {
+        if (ses == nullptr) return juce::JUCEApplication::perform (info);
+        switch (info.commandID)
+        {
+            case cmdNew:        menuItemSelected (1, 0); return true;
+            case cmdOpen:       menuItemSelected (2, 0); return true;
+            case cmdSave:       menuItemSelected (3, 0); return true;
+            case cmdSaveAs:     menuItemSelected (4, 0); return true;
+            case cmdCopyStrip:  copyStripToClipboard (*ses, ses->selected); return true;
+            case cmdPasteStrip: pasteStripDialog (*ses); return true;
+            default:            return juce::JUCEApplication::perform (info);
+        }
+    }
+
     juce::StringArray getMenuBarNames() override { return { "Arxiu", "Canal", U ("Configuració") }; }
     juce::PopupMenu getMenuForIndex (int idx, const juce::String&) override
     {
         juce::PopupMenu m;
         if (idx == 0)
         {
-            m.addItem (1, U ("Escena nova"));
-            m.addItem (2, U ("Obre..."));
+            m.addCommandItem (&commands, cmdNew);
+            m.addCommandItem (&commands, cmdOpen);
             m.addSeparator();
-            m.addItem (3, "Desa");                                   // (sense fitxer: com "Desa com a...")
-            m.addItem (4, "Desa com a...");
+            m.addCommandItem (&commands, cmdSave);                   // (sense fitxer: com "Desa com a...")
+            m.addCommandItem (&commands, cmdSaveAs);
         }
         else if (idx == 1)
         {
@@ -2428,6 +2706,9 @@ public:
             m.addItem (14, "Afegeix un main");
             m.addSeparator();
             m.addItem (15, "Esborra el canal obert", ses->model.strip (ses->selected) != nullptr);
+            m.addSeparator();
+            m.addCommandItem (&commands, cmdCopyStrip);
+            m.addCommandItem (&commands, cmdPasteStrip);
             m.addSeparator();
             m.addItem (16, "Treu tots els solos", ses->model.anySolo());
         }
@@ -2564,6 +2845,15 @@ private:
         s.selected = ids[2]; s.changed(); snap ("mixer_canal_la2a");
         s.selected = bus; s.changed(); snap ("mixer_canal_bus");
         v.setPage (2); snap ("mixer_es");
+        {
+            // Enganxar una tira: el diàleg (quins mòduls i a on)
+            s.selected = ids[1];
+            PasteStripDialog pd (s, m.copyStrip (ids[2]), m.name (ids[2]), ids[2]);
+            juce::File f = dir.getChildFile ("mixer_enganxa_tira.png");
+            f.deleteFile();
+            juce::FileOutputStream out (f);
+            juce::PNGImageFormat().writeImageToStream (pd.createComponentSnapshot (pd.getLocalBounds(), true, 1.0f), out);
+        }
         // La finestra d'un efecte (fxkit): uns quants models, un de cada mena de pantalla
         for (const char* code : { "HALL", "ST-DL", "C5-CMB", "GEQ", "*EVEN*", "RACKAMP", "CHORUS" })
         {
@@ -2721,6 +3011,23 @@ private:
         m.addInsert (ch2, PluginRack::fieldsFor (delay));
         s.publishNow();
         check (s.rack->find (m.getText (ch2, "ins/0/uid")) != nullptr, "AUDelay al canal 2");
+        // copiar el canal 2 i enganxar-ne els inserts a un canal nou: un altre AUDelay, amb els mateixos paràmetres
+        if (PluginInsert* d2 = s.rack->find (m.getText (ch2, "ins/0/uid")); d2 != nullptr && d2->inst->getParameters().size() > 1)
+        {
+            auto* par = d2->inst->getParameters()[1];
+            par->setValueNotifyingHost (0.37f);
+            const float want = par->getValue();
+            s.rack->captureStates (m, ch2);                              // (com copyStripToClipboard, sense tocar el porta-retalls)
+            const int ch3 = m.addStrip (Kind::Channel, false);
+            m.pasteStrip (ch3, m.copyStrip (ch2), mixer::Model::ModInserts, [] { return juce::Uuid().toString().toStdString(); });
+            s.publishNow();
+            PluginInsert* d3 = s.rack->find (m.getText (ch3, "ins/0/uid"));
+            const float got = d3 != nullptr && d3->inst->getParameters().size() > 1 ? d3->inst->getParameters()[1]->getValue() : -1.0f;
+            check (d3 != nullptr && d3 != d2 && std::abs (got - want) < 1e-3f && s.rack->find (m.getText (ch2, "ins/0/uid")) == d2,
+                   U ("enganxar el canal: un AUDelay nou amb els mateixos paràmetres (") + par->getName (40) + " = " + juce::String (got, 3)
+                   + U ("; l'original continua)"));
+        }
+        else check (false, "AUDelay amb paràmetres");
         m.removeInsert (ch1, 0);
         s.publishNow();
         s.engine.process (ip, 2, op, 3, N);
@@ -2768,6 +3075,7 @@ private:
     std::unique_ptr<PluginWindow> pluginWindow;
     std::unique_ptr<PluginScanWindow> scanWindow;
     std::unique_ptr<juce::FileChooser> chooser;
+    juce::ApplicationCommandManager commands;
 };
 
 START_JUCE_APPLICATION (MixerApp)

@@ -32,7 +32,8 @@ El projecte va sortir de `../M32Emu` (Console Lab: emulació de la Midas M32 i l
 
 ```
 src/MixerMain.cpp      l'app: Session (model, motor, TaskPool, targeta, PluginRack), pàgines CANALS (bancs, ORDENA i
-                       arrossegar), CANAL (◀ ▶: canal anterior / següent; ENTRADA, GATE, EQ, DINÀMICA, ENVIAMENTS, INSERTS, fader), E/S; menús;
+                       arrossegar), CANAL (◀ ▶: canal anterior / següent; COPIA / ENGANXA la tira: PasteStripDialog; ENTRADA, GATE, EQ,
+                       DINÀMICA, ENVIAMENTS, INSERTS, fader), E/S; menús i dreceres (ordres de MixerApp);
                        --shot carpeta (captures) i --plugin-selftest (AU d'Apple)
 src/PluginRack.h       plugins VST3 / AU: PluginInsert (mixer::InsertProcessor), estat a l'escena, latència, finestres
 src/PluginScan.h       Configuració → Cerca plugins...: al fil de missatges, un fitxer cada vegada (Waves no es deixa obrir des d'un altre fil), diu per on va; --scan-test
@@ -78,7 +79,9 @@ plugins VST3 / AU, aspecte de la WING (pàgines CANALS / CANAL / E/S, bancs, ord
 solo i monitor (PFL / AFL, exclusiu, dim, mono; els solos no són de l'escena), efectes de la WING als inserts (fxkit:
 com a plugins, amb la pantalla de M32Emu i canvi de model), fils en
 temps real al workgroup (actius segons l'escena), cerca de plugins pròpia, mode dels busos (PRE / POST / SUBGRUP),
-SOF als busos i matrius, copiar i enganxar GATE / EQ / COMP, ORDENA, RTA a l'EQ (PRE / POST).
+SOF als busos i matrius, copiar i enganxar GATE / EQ / COMP, copiar una tira sencera i enganxar-ne els mòduls triats
+(també els inserts amb els paràmetres), dreceres de teclat (⌘N / ⌘O / ⌘S / ⇧⌘S, ⇧⌘C / ⇧⌘V: ordres de l'app,
+`ApplicationCommandManager`), ORDENA, RTA a l'EQ (PRE / POST).
 
 Pendent: DCA, enllaç de faders, escenes amb noms, que M32Emu adopti fxkit (`fxkit/PER_A_M32EMU.md`), efectes de la M32
 als inserts (com a unitats de fxkit), proves amb UAD i Waves des de diversos fils (el David fa servir UADx).

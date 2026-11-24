@@ -105,6 +105,18 @@ tira, apagat).
 enganxa el que no és vàlid (un model de dinàmica que no existeix, una EQ sense bandes) i omple els valors que hi faltin.
 L'app la passa pel porta-retalls del Mac en JSON (`consolelab.mixer.section`).
 
+Una tira sencera: `copyStrip` (el JSON de la tira) i `pasteStrip (id, tira, mòduls, newUid)`. Els mòduls es sumen
+(`ModInput`, `ModGate`, `ModEq`, `ModDyn`, `ModInserts`, `ModSends`, `ModFader`, `ModName`; `ModAll`). Torna quants
+n'ha enganxat.
+- `ModInput`: trim, inv, lc, hc. L'entrada física i `stereo` no.
+- `ModInserts`: substitueix els inserts, cada un amb un `uid` nou (`newUid`), perquè és un altre plugin o efecte amb el
+  mateix estat. L'app hi ha copiat abans l'estat dels plugins (`PluginRack::captureStates (model, id)`).
+- `ModSends`: substitueix els envios; només els que `canSend` (sense bucles).
+- `ModFader`: fdr, pan, mute. `ModName`: name, color.
+
+L'app la passa pel porta-retalls en JSON (`consolelab.mixer.strip`, amb un `token` per saber si és de la mateixa
+escena), i el diàleg `PasteStripDialog` tria els mòduls i les tires.
+
 ## Efectes nostres (inserts)
 
 `FxInsert.h`: un insert `"type": "fx"` és com un efecte de la WING (`"mdl"`, `"fxmix"` i les claus del model;

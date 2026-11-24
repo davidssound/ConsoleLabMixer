@@ -148,10 +148,11 @@ public:
             if (alive.count (it->first) == 0) { editors.erase (it->first); it = plugins.erase (it); }
             else ++it;
     }
-    // Copia l'estat de cada plugin a l'escena (abans de desar)
-    void captureStates (mixer::Model& m)
+    // Copia l'estat de cada plugin a l'escena (abans de desar; only >= 0: només els d'aquesta tira, abans de copiar-la)
+    void captureStates (mixer::Model& m, int only = -1)
     {
         for (int id : m.stripIds())
+            if (only < 0 || id == only)
             for (int k = 0; k < m.insertCount (id); ++k)
             {
                 const std::string p = "ins/" + std::to_string (k);

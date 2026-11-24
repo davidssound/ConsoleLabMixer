@@ -305,6 +305,69 @@ public:
         return true;
     }
 
+    // ---- Copiar i enganxar una tira sencera, o els mòduls que es triïn -----------------------------------
+    // Els mòduls (es poden sumar):
+    //   ModInput   ENTRADA: trim, inversió de fase, filtres LC / HC (l'entrada física i mono / estèreo, no)
+    //   ModGate, ModEq, ModDyn   les seccions (com pasteSection)
+    //   ModInserts els plugins i els efectes, amb els seus paràmetres (l'app hi ha copiat abans l'estat dels plugins).
+    //              Substitueixen els de la tira; cada un amb un "uid" nou (newUid), perquè és un altre plugin
+    //   ModSends   els enviaments (els que la tira pot fer: el destí hi és i no fa bucle). Substitueixen els de la tira
+    //   ModFader   fader, pan i mute
+    //   ModName    nom i color
+    enum Module : unsigned { ModInput = 1u, ModGate = 2u, ModEq = 4u, ModDyn = 8u, ModInserts = 16u, ModSends = 32u,
+                             ModFader = 64u, ModName = 128u, ModAll = 255u };
+    JValue copyStrip (int id) const { const JValue* s = strip (id); return s != nullptr ? *s : JValue(); }
+    // Torna quants mòduls s'han enganxat (0: cap; la tira no hi és o "src" no és una tira)
+    int pasteStrip (int id, const JValue& src, unsigned mods, const std::function<std::string()>& newUid)
+    {
+        JValue* s = strip (id);
+        if (s == nullptr || src.type != JValue::Object) return 0;
+        int done = 0;
+        auto copyKeys = [&] (std::initializer_list<const char*> keys)
+        {
+            bool any = false;
+            for (const char* k : keys) if (const JValue* v = src.child (k)) { *s->make (k) = *v; any = true; }
+            if (any) ++done;
+        };
+        if (mods & ModInput) copyKeys ({ "trim", "inv", "lc", "hc" });
+        if (mods & ModGate)  if (const JValue* v = src.child ("gate")) done += pasteSection (id, "gate", *v) ? 1 : 0;
+        if (mods & ModEq)    if (const JValue* v = src.child ("eq"))   done += pasteSection (id, "eq", *v) ? 1 : 0;
+        if (mods & ModDyn)   if (const JValue* v = src.child ("dyn"))  done += pasteSection (id, "dyn", *v) ? 1 : 0;
+        s = strip (id);
+        if (mods & ModInserts)
+            if (const JValue* v = src.child ("ins"); v != nullptr && v->type == JValue::Array)
+            {
+                const JValue list = *v;                        // (src pot ser aquesta mateixa tira)
+                JValue& dst = arr (*s, "ins");
+                dst.items.clear();
+                for (const auto& e : list.items)
+                {
+                    if (e.type != JValue::Object) continue;
+                    JValue n = e;
+                    if (n.child ("uid") != nullptr && newUid) n.make ("uid")->setString (newUid());
+                    dst.items.push_back (n);
+                }
+                ++done;
+            }
+        if (mods & ModSends)
+            if (const JValue* v = src.child ("sends"); v != nullptr && v->type == JValue::Array)
+            {
+                const JValue list = *v;                        // (src pot ser aquesta mateixa tira)
+                arr (*s, "sends").items.clear();
+                for (const auto& e : list.items)
+                {
+                    const int to = (int) num (&e, "to", -1);
+                    if (! canSend (id, to)) continue;
+                    strip (id)->child ("sends")->items.push_back (e);
+                }
+                ++done;
+            }
+        if (mods & ModFader) copyKeys ({ "fdr", "pan", "mute" });
+        if (mods & ModName)  copyKeys ({ "name", "color" });
+        if (done > 0) changed();
+        return done;
+    }
+
     // ---- Inserts (plugins): el que l'app hi posa ("uid", "name", "desc", "state"...) ---------------------
     int insertCount (int id) const { const JValue* v = node (strip (id), "ins"); return v ? (int) v->items.size() : 0; }
     // Afegeix un insert al final (fields: claus de text) i en torna la posició
