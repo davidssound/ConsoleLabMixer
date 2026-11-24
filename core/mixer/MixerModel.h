@@ -350,6 +350,23 @@ public:
         fillParams (*e, fm->params);
         return k;
     }
+    // Canvia el model d'un efecte nostre (l'insert k): els valors per defecte del model nou; es queden l'ON, l'uid i el
+    // MIX. false si no és un efecte nostre o el model no existeix.
+    bool setFxModel (int id, int k, const std::string& code)
+    {
+        const wing::FxModel* fm = wing::findFxModel (code);
+        JValue* e = node (strip (id), "ins/" + std::to_string (k));
+        if (fm == nullptr || e == nullptr || text (e, "type") != "fx") return false;
+        JValue n; n.type = JValue::Object;
+        for (const char* key : { "on", "uid", "type", "fxmix" }) if (const JValue* c = e->child (key)) *n.make (key) = *c;
+        n.make ("name")->setString (fm->name);
+        n.make ("mdl")->setString (fm->code);
+        if (n.child ("fxmix") == nullptr) n.make ("fxmix")->setNumber (100);
+        fillParams (n, fm->params);
+        *e = n;
+        changed();
+        return true;
+    }
     // Un text sense comptar-ho com a canvi (l'estat dels plugins, que l'app hi copia abans de desar)
     void setQuiet (int id, const std::string& path, const std::string& t) { if (JValue* j = make (strip (id), path)) j->setString (t); }
 

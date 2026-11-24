@@ -23,6 +23,9 @@ El projecte va sortir de `../M32Emu` (Console Lab: emulació de la Midas M32 i l
   models de dinàmica, efectes, etc. es fan a M32Emu i es porten amb `tools/actualitza_nucli.sh` (llista a
   `tools/nucli.txt`). Si cal un canvi al nucli per al mesclador, digues-ho al David (s'ha de fer a M32Emu).
 - `ui/` va venir de M32Emu (WingLook.h, Graphs.*, M32LookAndFeel.h, CpuMeter.h) però ja és d'aquí.
+- `fxkit/` (24-11-2026): els efectes com a plugins (unitat, pantalla, editor), **compartit** amb M32Emu. Ara la font és
+  aquí; quan M32Emu l'adopti (`fxkit/PER_A_M32EMU.md`), serà allà i es portarà com `core/` (ja és a `tools/nucli.txt`).
+  Si canvies l'API (`Unit`, `Binding`, `Info`), cal canviar també M32Emu: digues-ho al David.
 - Els models de dinàmica i les seves claus: `core/wingdyn/README.md`. Els circuits (LA-2A, 1176): `core/wingdyn/`.
 
 ## Mapa del codi
@@ -36,8 +39,11 @@ src/PluginScan.h       Configuració → Cerca plugins...: al fil de missatges, 
 src/PluginBrowser.h    "+ PLUGIN": finestra per triar plugin (cerca, fabricants, plugins, ★ Recents; latència: latui, PluginRack::latencyMs / measureLatency, "pluginLatency" a la configuració)
 core/mixer/            MixerModel.h (escena JSON .clmix: canals, envios sense bucles, sortides, inserts, ordre),
                        MixerEngine.h (pla: ordre i nivells del graf, latències; processat de cada canal; pas sense
-                       bloquejos al fil d'àudio), TaskPool.h (fils; actius, spin, refreshThreads), FxInsert.h (efectes
-                       de la WING als inserts), MixerState.h. Vegeu core/mixer/README.md
+                       bloquejos al fil d'àudio), TaskPool.h (fils; actius, spin, refreshThreads), FxInsert.h (una
+                       fxkit::Unit com a insert), MixerState.h. Vegeu core/mixer/README.md
+fxkit/                 els efectes com a plugins, compartit amb M32Emu: FxUnit.h (catàleg, estat JSON, Unit, Meters),
+                       ui/FxGraphics.h (pantalla de cada família), ui/FxEditor.h (editor i finestra, Binding). Vegeu
+                       fxkit/README.md. Al mesclador: fxBinding (MixerMain.cpp), FxInsert / FxRack (core/mixer)
 ui/                    WingLook.h (colors, caixes, mesuradors, fader de la WING), Graphs.h/.cpp (Knob, EqGraph,
                        DynGraph), M32LookAndFeel.h, CpuMeter.h (ÀUDIO, BUFFER, INTERF.)
 tests/mixer_tests.cpp  les proves del nucli
@@ -69,9 +75,10 @@ Fils: després de tocar MixerEngine o TaskPool, passa també `mixer_tests` amb `
 
 Fet: canals sense límit, GATE / EQ / COMP, envios en graf lliure, E/S, latència compensada, càlcul en paral·lel,
 plugins VST3 / AU, aspecte de la WING (pàgines CANALS / CANAL / E/S, bancs, ordre per grups i arrossegant), escenes,
-solo i monitor (PFL / AFL, exclusiu, dim, mono; els solos no són de l'escena), efectes de la WING als inserts, fils en
+solo i monitor (PFL / AFL, exclusiu, dim, mono; els solos no són de l'escena), efectes de la WING als inserts (fxkit:
+com a plugins, amb la pantalla de M32Emu i canvi de model), fils en
 temps real al workgroup (actius segons l'escena), cerca de plugins pròpia, mode dels busos (PRE / POST / SUBGRUP),
 SOF als busos i matrius, copiar i enganxar GATE / EQ / COMP, ORDENA, RTA a l'EQ (PRE / POST).
 
-Pendent: DCA, enllaç de faders, escenes amb noms, efectes de la M32 als inserts, paràmetres "especials"
-dels efectes a la finestra, proves amb UAD i Waves des de diversos fils (el David fa servir UADx).
+Pendent: DCA, enllaç de faders, escenes amb noms, que M32Emu adopti fxkit (`fxkit/PER_A_M32EMU.md`), efectes de la M32
+als inserts (com a unitats de fxkit), proves amb UAD i Waves des de diversos fils (el David fa servir UADx).

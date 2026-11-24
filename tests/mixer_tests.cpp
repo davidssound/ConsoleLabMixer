@@ -468,6 +468,73 @@ int main()
         (void) v;
     }
 
+    std::printf ("--- fxkit: cada efecte com un plugin ---\n");
+    {
+        // La descripció: tots els models de la WING, també pels àlies; els paràmetres de cada un
+        const auto& cat = fxkit::catalog();
+        int geqBands = 0, hybrids = 0;
+        if (const auto* g = fxkit::find ("GEQ")) geqBands = (int) g->params.size();
+        for (const auto& i : cat) for (const auto& p : i.params) if (p.type == fxkit::Param::Hybrid) ++hybrids;
+        CHECK (cat.size() == wing::fxLibrary().size() && fxkit::find ("STDL") == fxkit::find ("ST-DL") && fxkit::find ("ST-DL") != nullptr
+               && fxkit::find ("NO-HI-ES") == nullptr && geqBands == 31,
+               "catàleg: %d efectes; ST-DL per l'àlies; el GEQ amb les 31 bandes (%d); %d paràmetres número-o-opció", (int) cat.size(), geqBands, hybrids);
+        // L'estat per defecte de cada un sona (si s'emula) i té totes les claus
+        std::string noSound, missing;
+        for (const auto& i : cat)
+        {
+            const wing::JValue st = fxkit::defaultState (i.code);
+            if (i.emulated && fxkit::configOf (st).type < 0) noSound += " " + i.code;
+            for (const auto& p : i.params) if (st.child (p.key) == nullptr) { missing += " " + i.code + "/" + p.key; break; }
+        }
+        CHECK (noSound.empty() && missing.empty(), "l'estat per defecte de cada efecte: els que s'emulen sonen (cap que no:%s), cap clau que falti (%s)",
+               noSound.empty() ? " cap" : noSound.c_str(), missing.empty() ? "cap" : missing.c_str());
+        // La unitat: un ST-DL a 10 ms, en un sol bloc de 2000 mostres (més gran que kBlock: el fa a trossos)
+        fxkit::Unit u (48000);
+        wing::JValue st = fxkit::defaultState ("ST-DL");
+        st.child ("time")->setNumber (10); st.child ("feed")->setNumber (0);
+        u.setState (st);
+        std::vector<float> L (2000, 0.0f), R (2000, 0.0f);
+        L[5] = R[5] = 1.0f;
+        u.process (L.data(), R.data(), (int) L.size());
+        int first = -1; for (int i = 0; i < (int) L.size(); ++i) if (std::abs (L[(size_t) i]) > 0.02f) { first = i; break; }
+        const float in = fxkit::Meters::take (u.meters.inL), out = fxkit::Meters::take (u.meters.outL);
+        CHECK (first >= 480 && first <= 500 && in > 0.99f && out > 0.02f && fxkit::Meters::take (u.meters.inL) == 0.0f,
+               "Unit ST-DL a 10 ms en un bloc de 2000: l'impuls surt a la mostra %d (5 + 480); mesuradors IN %.2f OUT %.2f", first, in, out);
+        // Mono: rep el mateix als dos costats i en torna la mitjana
+        std::vector<float> M (600, 0.0f); M[5] = 1.0f;
+        u.process (M.data(), nullptr, (int) M.size());
+        int firstM = -1; for (int i = 0; i < (int) M.size(); ++i) if (std::abs (M[(size_t) i]) > 0.02f) { firstM = i; break; }
+        CHECK (firstM >= 480 && firstM <= 500, "Unit en una tira mono: l'impuls surt a la mostra %d", firstM);
+        // SOLO del Combinator: només sona la banda triada (un greu de 60 Hz amb SOLO a la banda 5, la dels aguts: gairebé res)
+        auto cmbPeak = [] (int solo)
+        {
+            fxkit::Unit c (48000);
+            c.setState (fxkit::defaultState ("C5-CMB"));
+            c.setSolo (solo);
+            float pk = 0.0f;
+            std::vector<float> a (256), b (256);
+            for (int blk = 0; blk < 40; ++blk)
+            {
+                for (int i = 0; i < 256; ++i) a[(size_t) i] = b[(size_t) i] = 0.3f * (float) std::sin (2.0 * 3.14159265358979 * 60.0 * (blk * 256 + i) / 48000.0);
+                c.process (a.data(), b.data(), 256);
+                if (blk >= 20) for (float v : a) pk = std::max (pk, std::abs (v));
+            }
+            return pk;
+        };
+        const float all = cmbPeak (0), high = cmbPeak (5), low = cmbPeak (1);
+        CHECK (all > 0.2f && low > 0.2f && high < 0.03f, "C5-CMB amb un greu de 60 Hz: sense SOLO %.3f, SOLO banda 1 %.3f, SOLO banda 5 %.4f", all, low, high);
+        // Canviar de model un insert (Model::setFxModel): valors per defecte del nou; es queden l'ON, l'uid i el MIX
+        Model m; m.newScene (1);
+        const int ch = mainFirst (m)[1];
+        m.addFxInsert (ch, "fx-a", "HALL");
+        m.setNum (ch, "ins/0/fxmix", 40); m.setFlag (ch, "ins/0/on", false);
+        const bool ok = m.setFxModel (ch, 0, "ST-DL");
+        CHECK (ok && m.getText (ch, "ins/0/mdl") == "ST-DL" && m.getText (ch, "ins/0/uid") == "fx-a" && ! m.getFlag (ch, "ins/0/on")
+               && m.getNum (ch, "ins/0/fxmix", 0) == 40 && m.getNum (ch, "ins/0/time", 0) == 333 && ! m.has (ch, "ins/0/decay")
+               && ! m.setFxModel (ch, 0, "NO-HI-ES"),
+               "canviar un HALL per un ST-DL: els valors del ST-DL, sense els del HALL; ON, uid i MIX es queden");
+    }
+
     std::printf ("--- Efectes nostres als inserts ---\n");
     {
         Model m; m.newScene (1);

@@ -11,6 +11,7 @@
 #include "mixer/MixerModel.h"
 #include "mixer/MixerEngine.h"
 #include "mixer/FxInsert.h"
+#include "../fxkit/ui/FxEditor.h"                // la finestra dels efectes (compartida amb M32Emu)
 #include "CpuMeter.h"
 #include "WingLook.h"
 #include "PluginRack.h"
@@ -2085,140 +2086,41 @@ private:
 };
 
 // ============================================================================================================
-// Un efecte nostre (insert): els paràmetres del model de la WING, lligats a l'escena (ins/<k>/<clau>)
+// Un efecte nostre (insert): la finestra és la de fxkit (compartida amb M32Emu), lligada a l'escena (ins/<k>/<clau>).
+// L'insert es busca pel uid (l'ordre pot canviar mentre la finestra és oberta).
 // ============================================================================================================
-class FxEditor : public juce::Component, private juce::Timer
+inline fxkit::ui::Binding fxBinding (Session& ses, int strip, const std::string& uid)
 {
-public:
-    FxEditor (Session& s, int stripId, std::string insUid) : ses (s), strip (stripId), uid (std::move (insUid))
-    {
-        setLookAndFeel (&laf);
-        title.setFont (font (14.0f, true));
-        title.setColour (juce::Label::textColourId, wingAccent);
-        addAndMakeVisible (title);
-        build();
-        startTimerHz (5);
-    }
-    ~FxEditor() override { stopTimer(); setLookAndFeel (nullptr); }
-    bool gone() const { return k < 0; }
-    void paint (juce::Graphics& g) override
-    {
-        g.fillAll (bg);
-        if (auto* fx = ses.fxRack.find (uid))
-            if (const float gr = fx->grDb.load(); gr > 0.05f) drawGrBar (g, grArea.toFloat(), gr, m32ui::dyn);
-        if (note.isNotEmpty()) { g.setColour (dimText); g.setFont (font (11.0f)); g.drawFittedText (note, noteArea, juce::Justification::centredLeft, 2); }
-    }
-    void resized() override
-    {
-        auto r = getLocalBounds().reduced (12);
-        auto top = r.removeFromTop (26);
-        if (! comps.empty()) comps[0]->setBounds (top.removeFromLeft (56).reduced (0, 1));       // ON
-        top.removeFromLeft (10);
-        grArea = top.removeFromRight (120).reduced (0, 8);
-        title.setBounds (top);
-        r.removeFromTop (8);
-        noteArea = r.removeFromBottom (note.isEmpty() ? 0 : 30);
-        const int w = r.getWidth() / kCols;
-        for (size_t i = 1; i < comps.size(); ++i)
-        {
-            const int c = (int) (i - 1) % kCols, row = (int) (i - 1) / kCols;
-            juce::Rectangle<int> cell (r.getX() + c * w, r.getY() + row * kH, w, kH);
-            if (dynamic_cast<juce::Button*> (comps[i].get()) != nullptr) cell = cell.withSizeKeepingCentre (w - 10, 24);
-            else if (dynamic_cast<MChoice*> (comps[i].get()) != nullptr) cell = cell.withSizeKeepingCentre (w - 6, 40);
-            comps[i]->setBounds (cell);
-        }
-    }
-    // Mida que li cal (per a la finestra)
-    juce::Point<int> wanted() const { return { 24 + kCols * 92, 24 + 34 + ((int) comps.size() - 1 + kCols - 1) / kCols * kH + (note.isEmpty() ? 0 : 30) }; }
-
-private:
-    static constexpr int kCols = 6, kH = 74;
-    int index() const
+    auto index = [&ses, strip, uid]
     {
         for (int i = 0; i < ses.model.insertCount (strip); ++i) if (ses.model.getText (strip, "ins/" + std::to_string (i) + "/uid") == uid) return i;
         return -1;
-    }
-    void build()
+    };
+    auto base = [index] { return "ins/" + std::to_string (index()) + "/"; };
+    fxkit::ui::Binding b;
+    b.state = [&ses, strip, index] () -> const wing::JValue*
     {
-        for (auto& c : comps) removeChildComponent (c.get());
-        comps.clear(); bound.clear(); note.clear();
-        k = index();
-        if (k < 0) return;
-        const std::string base = "ins/" + std::to_string (k) + "/";
-        const std::string code = ses.model.getText (strip, base + "mdl");
-        const wing::FxModel* fm = wing::findFxModel (code);
-        title.setText ((fm ? S (fm->name) : S (code)) + U ("  ·  ") + S (ses.model.name (strip)), juce::dontSendNotification);
-        const IdFn id = [this] { return strip; };
-        auto add = [this] (std::unique_ptr<juce::Component> c)
-        {
-            if (auto* b = dynamic_cast<Bound*> (c.get())) bound.push_back (b);
-            addAndMakeVisible (*c);
-            comps.push_back (std::move (c));
-        };
-        add (std::make_unique<MToggle> (ses, id, base + "on", "ON", wingAccent));
-        add (std::make_unique<MKnob> (ses, id, base + "fxmix", "MIX", wingAccent, 0, 100, 100, "%", false));
-        int skipped = 0;
-        if (fm != nullptr)
-            for (const auto& p : fm->params)
-            {
-                const std::string path = base + p.key;
-                if (p.isBool) add (std::make_unique<MToggle> (ses, id, path, S (p.label), wingAccent));
-                else if (p.opts != nullptr) add (std::make_unique<MChoice> (ses, id, path, S (p.label), juce::StringArray::fromTokens (p.opts, "|", "")));
-                else if (p.specials != nullptr) ++skipped;              // (número o opció especial: encara no)
-                else add (std::make_unique<MKnob> (ses, id, path, S (p.label), wingAccent, p.lo, p.hi, p.def, S (p.unit ? p.unit : ""), p.log));
-            }
-        if (fm != nullptr && fm->engine < 0 && fm->native == nullptr && fm->custom == nullptr) note = U ("Aquest model encara no s'emula: el so passa sense tocar.");
-        else if (skipped > 0) note = juce::String (skipped) + U (" paràmetre(s) amb valors especials encara no es poden tocar d'aquí (es queden com a la WING).");
-        resized();
-    }
-    void timerCallback() override
+        const int k = index();
+        const wing::JValue* s = ses.model.strip (strip);
+        const wing::JValue* ins = s != nullptr ? s->child ("ins") : nullptr;
+        return k >= 0 && ins != nullptr && k < (int) ins->items.size() ? &ins->items[(size_t) k] : nullptr;
+    };
+    b.set = [&ses, strip, index, base] (const std::string& key, const wing::JValue& v)
     {
-        const int now = index();
-        if (now != k) { build(); if (onResize) onResize(); }
-        if (k < 0) { if (onGone) onGone(); return; }
-        for (auto* b : bound) b->refresh();
-        repaint (grArea);
-    }
-
-public:
-    std::function<void()> onGone, onResize;
-
-private:
-    m32ui::LookAndFeel laf;
-    Session& ses;
-    int strip;
-    std::string uid;
-    int k = -1;
-    juce::Label title;
-    std::vector<std::unique_ptr<juce::Component>> comps;
-    std::vector<Bound*> bound;
-    juce::String note;
-    juce::Rectangle<int> grArea, noteArea;
-};
-
-class FxWindow : public juce::DocumentWindow
-{
-public:
-    FxWindow (Session& s, int strip, const std::string& uid, std::function<void()> closed)
-        : juce::DocumentWindow ("Efecte", m32ui::bg, juce::DocumentWindow::closeButton), onClosed (std::move (closed))
-    {
-        setUsingNativeTitleBar (true);
-        ed = new FxEditor (s, strip, uid);
-        ed->onGone = [this] { closeButtonPressed(); };
-        ed->onResize = [this] { const auto w = ed->wanted(); ed->setSize (w.x, w.y); };
-        const auto w = ed->wanted();
-        ed->setSize (w.x, w.y);
-        setContentOwned (ed, true);
-        setName (U ("Efecte  ·  ") + S (s.model.name (strip)));
-        centreWithSize (getWidth(), getHeight());
-        setVisible (true);
-    }
-    void closeButtonPressed() override { if (onClosed) onClosed(); }
-
-private:
-    FxEditor* ed = nullptr;
-    std::function<void()> onClosed;
-};
+        if (index() < 0) return;
+        const std::string path = base() + key;
+        if (v.type == wing::JValue::Bool) ses.model.setFlag (strip, path, v.boolean());
+        else if (v.type == wing::JValue::Number) ses.model.setNum (strip, path, v.number (0.0));
+        else ses.model.setText (strip, path, v.str());
+        ses.changed();
+    };
+    b.setModel = [&ses, strip, index] (const std::string& code) { if (ses.model.setFxModel (strip, index(), code)) ses.changed(); };
+    b.unit = [&ses, uid] () -> fxkit::Unit* { auto* fx = ses.fxRack.find (uid); return fx != nullptr ? &fx->unit : nullptr; };
+    b.where = [&ses, strip, index] { return "INSERT " + std::to_string (index() + 1) + "  ·  " + ses.model.name (strip); };
+    b.isOn = [&ses, strip, base] { return ses.model.getFlag (strip, base() + "on"); };
+    b.setOn = [&ses, strip, index, base] (bool on) { if (index() >= 0) { ses.model.setFlag (strip, base() + "on", on); ses.changed(); } };
+    return b;
+}
 
 // ============================================================================================================
 // MONITOR (a la barra de dalt): SOLO (s'encén si n'hi ha algun; clic: els treu), DIM, el nivell, el mesurador i on surt
@@ -2386,7 +2288,8 @@ public:
         ses.openFx = [this] (int strip, const std::string& uid)
         {
             if (auto it = fxWindows.find (uid); it != fxWindows.end()) { it->second->toFront (true); return; }
-            fxWindows[uid] = std::make_unique<FxWindow> (ses, strip, uid, [this, uid] { juce::MessageManager::callAsync ([this, uid] { fxWindows.erase (uid); }); });
+            fxWindows[uid] = std::make_unique<fxkit::ui::FxWindow> (U ("Efecte  ·  ") + S (ses.model.name (strip)), fxBinding (ses, strip, uid),
+                                                                [this, uid] { juce::MessageManager::callAsync ([this, uid] { fxWindows.erase (uid); }); });
         };
         setPage (0);
         startTimerHz (30);
@@ -2443,7 +2346,7 @@ private:
     MonitorBar mon;
     LatencyBar lat { ses };
     juce::TooltipWindow tips { nullptr, 600 };                // (sense, cap setTooltip de l'app no sortia)
-    std::map<std::string, std::unique_ptr<FxWindow>> fxWindows;
+    std::map<std::string, std::unique_ptr<fxkit::ui::FxWindow>> fxWindows;
     juce::TextButton tabs[3];
     std::vector<std::unique_ptr<Page>> pages;
     std::vector<std::unique_ptr<juce::TextButton>> addButtons;
@@ -2661,15 +2564,22 @@ private:
         s.selected = ids[2]; s.changed(); snap ("mixer_canal_la2a");
         s.selected = bus; s.changed(); snap ("mixer_canal_bus");
         v.setPage (2); snap ("mixer_es");
+        // La finestra d'un efecte (fxkit): uns quants models, un de cada mena de pantalla
+        for (const char* code : { "HALL", "ST-DL", "C5-CMB", "GEQ", "*EVEN*", "RACKAMP", "CHORUS" })
         {
-            FxEditor fe (s, ids[2], "shot-fx");
+            m.setFxModel (ids[2], 0, code);
+            s.publishNow();
+            fxkit::ui::FxEditor fe (fxBinding (s, ids[2], "shot-fx"));
             const auto w = fe.wanted();
             fe.setSize (w.x, w.y);
-            juce::File f = dir.getChildFile ("mixer_efecte.png");
+            std::string name = code;
+            name.erase (std::remove (name.begin(), name.end(), '*'), name.end());
+            juce::File f = dir.getChildFile (std::string (code) == "HALL" ? juce::String ("mixer_efecte.png") : "mixer_efecte_" + juce::String (name).toLowerCase() + ".png");
             f.deleteFile();
             juce::FileOutputStream out (f);
             juce::PNGImageFormat().writeImageToStream (fe.createComponentSnapshot (fe.getLocalBounds(), true, 1.0f), out);
         }
+        m.setFxModel (ids[2], 0, "HALL");
         for (const char* q : { "", "pro q" })                              // "+ PLUGIN": la llista sencera i una cerca
         {
             juce::PropertiesFile::Options po;                             // (una còpia: no toca els recents de l'app)

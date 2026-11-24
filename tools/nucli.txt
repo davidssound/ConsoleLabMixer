@@ -153,3 +153,8 @@ core/wingfx/strip/Vintage.h
 core/wingfx/sub/PBass.h
 core/wingfx/sub/Sub.h
 core/wingfx/sub/SubM.h
+core/NativeChain.h
+fxkit/FxUnit.h
+fxkit/ui/FxGraphics.h
+fxkit/ui/FxEditor.h
+fxkit/README.md

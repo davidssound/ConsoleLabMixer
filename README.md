@@ -36,8 +36,12 @@ els circuits del LA-2A i el 1176).
   física: el post-fader (L o R) d'un canal, el pre-fader (sortida directa) o l'entrada.
 - **Inserts** (després del COMP, abans del fader), a la pàgina CANAL: ON, ▲ (l'ordre) i × (treure'l).
   - **+ EFECTE:** els efectes de Console Lab, els 63 del rack de la WING (reverbs, delays, modulació, pitch,
-    excitadors, subharmònics, amplificadors, EQ, dinàmica, channel strips), per famílies. Clic al nom: la finestra amb
-    els paràmetres i el MIX (sec / processat). Sonen amb el mateix motor que l'emulació de la WING.
+    excitadors, subharmònics, amplificadors, EQ, dinàmica, channel strips), per famílies. Clic al nom: la finestra de
+    l'efecte, la mateixa que la pàgina d'efectes de Console Lab: la pantalla (la cua de la reverb, les repeticions del
+    delay, el LFO, la corba d'EQ, la dinàmica, l'amplificador...) amb els mesuradors IN / OUT, què el fa sonar, tots
+    els controls, el MIX (sec / processat), l'ON i un desplegable per **canviar de model** (posa els valors per defecte
+    del nou). El GEQ hi té els 31 faders; el C5-Combinator, les 5 bandes amb el SOLO (per escoltar: no es desa).
+    Sonen amb el mateix motor que l'emulació de la WING (`fxkit/`, compartit amb Console Lab).
   - **+ PLUGIN:** plugins VST3 / AU. S'obre una finestra amb la **cerca** a dalt (escriu-hi part del nom, del
     fabricant o de la categoria: "pro q", "waves reverb"...), els **fabricants** a l'esquerra (Tots, ★ Recents i cada
     fabricant, amb quants n'hi ha) i els **plugins** a la dreta (fabricant, categoria i format). Doble clic, Retorn o
@@ -106,7 +110,7 @@ L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre 
 
 ## Proves
 
-- `mixer_tests` (des de `tests/`): el model (escena, envios sense bucles, ordre), el so, la dinàmica, la latència, l'RTA,
+- `mixer_tests` (des de `tests/`): el model (escena, envios sense bucles, ordre), el so, la dinàmica, la latència, l'RTA, els efectes (fxkit),
   el càlcul en paral·lel (igual bit a bit que en sèrie) i els canvis mentre sona. Ha de dir TOT CORRECTE.
 - `"Console Lab Mixer" --plugin-selftest`: obre plugins AU d'Apple com a inserts (so, latència, estat).
 - `"Console Lab Mixer" --shot carpeta`: captures de les pàgines (no obre la targeta ni desa res).
@@ -138,6 +142,7 @@ src/PluginBrowser.h  "+ PLUGIN": la finestra per triar-ne un (cerca, fabricants,
 core/mixer/          el nucli del mesclador (vegeu core/mixer/README.md): MixerModel (escena), MixerEngine (motor),
                      TaskPool (fils), FxInsert (els efectes nostres als inserts), MixerState
 core/...             el nucli copiat de M32Emu (tools/nucli.txt)
+fxkit/               els efectes com a plugins (so, pantalla, finestra), compartit amb Console Lab (fxkit/README.md)
 ui/                  aspecte de la WING (WingLook.h), gràfics d'EQ i de dinàmica (Graphs.*), CPU (CpuMeter.h)
 tests/mixer_tests.cpp
 tools/               actualitza_nucli.sh i nucli.txt
@@ -145,5 +150,5 @@ tools/               actualitza_nucli.sh i nucli.txt
 
 ## Pendent
 
-DCA, enllaç de faders, escenes amb noms (*snapshots*), els efectes de la M32 als inserts (ara hi ha els
-de la WING), els paràmetres "especials" dels efectes (número o opció) a la finestra de l'efecte.
+DCA, enllaç de faders, escenes amb noms (*snapshots*), que Console Lab (M32Emu) faci servir fxkit
+(`fxkit/PER_A_M32EMU.md`), els efectes de la M32 als inserts (ara hi ha els de la WING).

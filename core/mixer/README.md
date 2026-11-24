@@ -9,7 +9,7 @@ Sense JUCE: es prova amb `mixer_tests` (des de `tests/`). Fa servir el nucli cop
 | `MixerModel.h` | L'escena en JSON (`.clmix`) i els canvis: crear i esborrar tires, valors per camí (`"gate/thr"`, `"eq/bands/2/g"`, `"sends/0/lvl"`), envios sense bucles (`canSend`), sortides físiques, `state()` |
 | `MixerEngine.h` | El so: el pla (ordre i nivells del graf, retards), el processat de cada tira i el pas del pla al fil d'àudio |
 | `TaskPool.h` | Reparteix les tires d'un nivell entre fils (els nuclis), sense memòria nova ni bloquejos al fil d'àudio |
-| `FxInsert.h` | Els efectes de Console Lab (els de la WING, `wingfx/`) com a inserts: `FxInsert` (el processador) i `FxRack` (per uid) |
+| `FxInsert.h` | Els efectes de Console Lab com a inserts: `FxInsert` (una `fxkit::Unit` com a `InsertProcessor`) i `FxRack` (per uid) |
 
 ## Les tires
 
@@ -108,11 +108,11 @@ L'app la passa pel porta-retalls del Mac en JSON (`consolelab.mixer.section`).
 ## Efectes nostres (inserts)
 
 `FxInsert.h`: un insert `"type": "fx"` és com un efecte de la WING (`"mdl"`, `"fxmix"` i les claus del model;
-`Model::addFxInsert` el crea amb els valors per defecte). `wing::detail::fxOf` en treu la configuració (`wing::Fx`) i
-sona amb el mateix que la WING: un motor de la M32 (`m32::FxProcessor`), el processador propi (`NativeChain`) o el
-Combinator. `FxRack` (fil de missatges) en guarda un per uid i li passa la configuració quan canvia; el fil d'àudio la
-copia a l'inici del bloc si ningú no l'està escrivint (no espera mai: si cal, al bloc següent). El processador es
-prepara quan es crea (res de memòria nova al fil d'àudio). Els inserts no són al `sig` de la tira: moure un paràmetre
+`Model::addFxInsert` el crea amb els valors per defecte; `Model::setFxModel` en canvia el model i es queden l'ON, l'uid
+i el MIX). L'efecte és una `fxkit::Unit` (`fxkit/FxUnit.h`, compartit amb M32Emu): sona amb el mateix que la WING (un
+motor de la M32, el processador propi o el Combinator). `FxRack` (fil de missatges) en guarda una per uid i li passa
+l'estat quan canvia (`Unit::setState`); el fil d'àudio el copia a l'inici del bloc si ningú no l'està escrivint (no
+espera mai: si cal, al bloc següent). La unitat es prepara quan es crea (res de memòria nova al fil d'àudio). Els inserts no són al `sig` de la tira: moure un paràmetre
 d'un efecte no la reconfigura. Proves: un ST-DL (el retard surt on toca), MIX a 0 (sec exacte), els 63 models (sense
 NaN, cap mut) i canvis mentre sona.
 
