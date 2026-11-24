@@ -69,6 +69,15 @@ tota la mescla) i un que canviava saltava (clic). Ara:
 - Prova: "Sense talls quan canvia la latència" (DC: la sortida no es mou; sinus: cap salt). Amb el motor d'abans,
   la sortida baixava a 0.
 
+## RTA
+
+L'analitzador de l'EQ (`m32::Rta`, de `core/Rta.h`: FFT de 4096 punts, finestra de Hann) és un de sol al motor i
+mira una sola tira: `Engine::setRta (id, postEq)` (-1: cap, no costa res). El fil d'àudio llegeix la tira i la posició
+un cop per bloc i aquella tira hi posa el seu so (en mono, (L + R) / 2) abans de l'EQ (després del GATE) o després
+(abans del COMP). La interfície en demana l'espectre amb `rtaSpectrum (db, bandes)`, que torna false si des de l'última
+vegada no ha arribat res. Prova: "RTA de l'EQ" (un sinus d'1 kHz a -6 dBFS, PRE i POST d'una banda de +12 dB, l'altra
+tira, apagat).
+
 ## Fils
 
 - **Fil de missatges:** `Model` → `state()` → `Engine::publish()` fa un pla nou (ordre, nivells, retards, objectes de

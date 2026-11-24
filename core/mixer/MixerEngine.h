@@ -36,6 +36,7 @@
 #include "MixerState.h"
 #include "TaskPool.h"
 #include "../WingEngine.h"
+#include "../Rta.h"                                // m32::Rta: l'analitzador de l'EQ
 
 namespace mixer {
 
@@ -267,6 +268,20 @@ public:
     // (fil de missatges) La latència d'una tira a l'últim pla (els seus GATE / COMP i inserts encesos), en mostres
     int stripLatency (int id) const { auto it = reg.strips.find (id); return it != reg.strips.end() ? it->second.latency : 0; }
     double sampleRate() const { return fs.load(); }
+
+    // ---- RTA (l'analitzador de l'EQ): una sola tira cada vegada, la que mira la interfície ----------------------
+    // (fil de missatges) La tira que s'analitza (-1: cap, no costa res) i on: abans de l'EQ (després del GATE) o després
+    void setRta (int id, bool postEq) { rtaPost.store (postEq, std::memory_order_relaxed); rtaId.store (id, std::memory_order_relaxed); }
+    // (fil de missatges) L'espectre de la tira: 'bands' bandes logarítmiques de 20 Hz a 20 kHz, en dBFS. Torna false si
+    // des de l'última vegada no hi ha arribat res (la tira no sona al pla o l'RTA és apagat).
+    bool rtaSpectrum (std::vector<float>& db, int bands)
+    {
+        const uint32_t n = rtaBlocks.load (std::memory_order_acquire);
+        if (n == rtaSeen) return false;
+        rtaSeen = n;
+        rta.compute (db, bands, fs.load());
+        return true;
+    }
     // (fil de missatges) La feina del nivell més ample del graf de l'últim pla: una tira = 1, un plugin = 4 més.
     // L'app en treu quants fils hi posa (TaskPool::setActive).
     int parallelWork() const { return work; }
@@ -292,9 +307,11 @@ public:
         Plan* p = current;
         if (p == nullptr || p->fs != fs.load (std::memory_order_relaxed)) return;
         TaskRunner* run = runner.load (std::memory_order_relaxed);
+        const int rid = rtaId.load (std::memory_order_relaxed);
+        const bool rpost = rtaPost.load (std::memory_order_relaxed);
         for (int off = 0; off < n; off += kChunk)
         {
-            Ctx c { this, p, nullptr, in, numIn, off, std::min (kChunk, n - off) };
+            Ctx c { this, p, nullptr, in, numIn, off, std::min (kChunk, n - off), rid, rpost };
             for (const auto& lv : p->levels)
             {
                 c.level = &lv;
@@ -528,7 +545,8 @@ private:
             if (wasStereo != stereo) { for (auto& b : lc) b.reset(); for (auto& b : hc) b.reset(); }
         }
 
-        void run (const StripCfg& c, int len, Meters& m, int fade)
+        // rt: l'RTA, si s'analitza aquesta tira (abans de l'EQ o després, rtPost); en mono, (L + R) / 2
+        void run (const StripCfg& c, int len, Meters& m, int fade, m32::Rta* rt = nullptr, bool rtPost = true)
         {
             float* L = inL.data();
             float* R = stereo ? inR.data() : nullptr;
@@ -548,6 +566,7 @@ private:
             }
             // GATE
             if (gateOn) { gate.process (L, R, len); raise (m.gateGr, gate.grDb); }
+            if (rt != nullptr && ! rtPost) rtaPush (*rt, L, R, len);
             // EQ
             if (eqOn && neq > 0)
                 for (int i = 0; i < len; ++i)
@@ -557,6 +576,7 @@ private:
                     L[i] = x;
                     if (R) { float y = R[i]; for (int k = 0; k < neq; ++k) y = eqR[(size_t) k].process (y); R[i] = y; }
                 }
+            if (rt != nullptr && rtPost) rtaPush (*rt, L, R, len);
             // COMP
             if (dynOn) { dyn.process (L, R, len); raise (m.dynGr, dyn.grDb); }
             // inserts
@@ -572,6 +592,13 @@ private:
             fdrR.mul (preR.data(), postR.data(), len, f * gr);
             raise (m.preL, peakOf (preL.data(), len)); raise (m.preR, peakOf (preR.data(), len));
             raise (m.postL, peakOf (postL.data(), len)); raise (m.postR, peakOf (postR.data(), len));
+        }
+        static void rtaPush (m32::Rta& rt, const float* L, const float* R, int len)
+        {
+            if (R == nullptr) { rt.push (L, len); return; }
+            std::array<float, kChunk> mono;
+            for (int i = 0; i < len; ++i) mono[(size_t) i] = 0.5f * (L[i] + R[i]);
+            rt.push (mono.data(), len);
         }
     };
 
@@ -643,6 +670,7 @@ private:
     {
         Engine* e; Plan* p; const std::vector<int>* level;
         const float* const* in; int numIn, off, len;
+        int rtaId; bool rtaPost;                       // (llegits un cop per bloc: una sola tira escriu a l'RTA)
     };
     static void task (void* c, int k)
     {
@@ -672,7 +700,9 @@ private:
         phys (c.inL, 0, L);
         if (R) phys (c.inR >= 0 ? c.inR : c.inL, 1, R);
         mixIn (p, ps.in, L, R, d.tmpL.data(), d.tmpR.data(), len);     // envios que hi arriben
-        d.run (c, len, *ps.meters, p.fade);
+        const bool rt = c.id == x.rtaId;
+        d.run (c, len, *ps.meters, p.fade, rt ? &rta : nullptr, x.rtaPost);
+        if (rt) rtaBlocks.fetch_add (1, std::memory_order_release);
     }
 
     // Suma a L / R (R = nullptr: mono) el que arriba per aquestes arestes (retardat i amb rampa)
@@ -738,6 +768,11 @@ private:
     Meters monMeter;
 
     std::atomic<double> fs { 48000.0 };
+    m32::Rta rta;                                    // l'RTA (escriu el fil d'àudio, una sola tira; llegeix la interfície)
+    std::atomic<int> rtaId { -1 };
+    std::atomic<bool> rtaPost { true };
+    std::atomic<uint32_t> rtaBlocks { 0 };
+    uint32_t rtaSeen = 0;                            // (fil de missatges)
     std::atomic<Plan*> pending { nullptr };
     Plan* current = nullptr;                           // (fil d'àudio)
     std::array<std::atomic<Plan*>, 32> retired {};

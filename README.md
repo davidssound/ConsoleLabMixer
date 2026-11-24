@@ -28,6 +28,10 @@ els circuits del LA-2A i el 1176).
   tota la secció (el model, l'ON i els valors) al porta-retalls del Mac (serveix entre escenes); enganxar la posa a
   aquest canal, a tots els canals, a tots els busos, a totes les tires o a una de concreta (si és a més d'una, ho
   pregunta: no es pot desfer).
+- **RTA a l'EQ:** l'espectre del canal obert, darrere la corba de l'EQ (100 bandes de 20 Hz a 20 kHz, de -90 a
+  0 dBFS, i cau a poc a poc com un mesurador). **RTA** l'encén o l'apaga; **POST EQ / PRE EQ** diu on mira: després de
+  l'EQ (el que surt, abans de la DINÀMICA) o abans (després del GATE). Tots dos es recorden a la configuració de l'app.
+  Només s'analitza el canal obert i només mentre es veu la pàgina CANAL (si no, no costa res).
 - **Entrades i sortides:** cada canal tria les seves entrades físiques; la pàgina **E/S** diu què surt per cada sortida
   física: el post-fader (L o R) d'un canal, el pre-fader (sortida directa) o l'entrada.
 - **Inserts** (després del COMP, abans del fader), a la pàgina CANAL: ON, ▲ (l'ordre) i × (treure'l).
@@ -102,7 +106,7 @@ L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre 
 
 ## Proves
 
-- `mixer_tests` (des de `tests/`): el model (escena, envios sense bucles, ordre), el so, la dinàmica, la latència,
+- `mixer_tests` (des de `tests/`): el model (escena, envios sense bucles, ordre), el so, la dinàmica, la latència, l'RTA,
   el càlcul en paral·lel (igual bit a bit que en sèrie) i els canvis mentre sona. Ha de dir TOT CORRECTE.
 - `"Console Lab Mixer" --plugin-selftest`: obre plugins AU d'Apple com a inserts (so, latència, estat).
 - `"Console Lab Mixer" --shot carpeta`: captures de les pàgines (no obre la targeta ni desa res).
@@ -141,5 +145,5 @@ tools/               actualitza_nucli.sh i nucli.txt
 
 ## Pendent
 
-DCA, enllaç de faders, escenes amb noms (*snapshots*), RTA a l'EQ, els efectes de la M32 als inserts (ara hi ha els
+DCA, enllaç de faders, escenes amb noms (*snapshots*), els efectes de la M32 als inserts (ara hi ha els
 de la WING), els paràmetres "especials" dels efectes (número o opció) a la finestra de l'efecte.

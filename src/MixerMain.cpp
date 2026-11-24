@@ -1097,6 +1097,18 @@ public:
         stereoBtn.setButtonText ("ST");
         styleToggle (stereoBtn, m32ui::input);
         stereoBtn.onClick = [this] { const bool v = stereoBtn.getToggleState(); const int id = cur(); juce::MessageManager::callAsync ([this, id, v] { ses.model.setStereo (id, v); ses.changed(); }); };
+        // RTA de l'EQ: encès o no, i abans o després de l'EQ (de la configuració de l'app, no de l'escena)
+        rtaBtn.setButtonText ("RTA");
+        styleToggle (rtaBtn, m32ui::eq);
+        rtaBtn.setToggleState (ses.settings->getBoolValue ("eqRta", true), juce::dontSendNotification);
+        rtaBtn.setTooltip (U ("L'analitzador d'espectre de la tira, darrere la corba de l'EQ"));
+        rtaBtn.onClick = [this] { ses.settings->setValue ("eqRta", rtaBtn.getToggleState()); rtaPosBtn.setEnabled (rtaBtn.getToggleState()); };
+        styleToggle (rtaPosBtn, m32ui::eq.darker (0.4f));
+        rtaPosBtn.setToggleState (ses.settings->getBoolValue ("eqRtaPost", true), juce::dontSendNotification);
+        rtaPosBtn.setEnabled (rtaBtn.getToggleState());
+        rtaPosBtn.setTooltip (U ("On mira l'RTA: abans de l'EQ (després del GATE) o després de l'EQ (abans de la DINÀMICA)"));
+        rtaPosBtn.onClick = [this] { ses.settings->setValue ("eqRtaPost", rtaPosBtn.getToggleState()); rtaPosText(); };
+        rtaPosText();
         delBtn.setButtonText (U ("ESBORRA EL CANAL"));
         delBtn.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff5a2420));
         delBtn.onClick = [this] { const int id = cur(); juce::MessageManager::callAsync ([this, id] { ses.model.removeStrip (id); ses.selected = -1; ses.changed(); }); };
@@ -1238,13 +1250,59 @@ public:
         }
         gateGraph.update();
         dynGraph.update();
-        eqGraph.update();
+        tickRta();
         repaint (meterArea);
         repaint (grBarOf (gateGraph).toNearestInt().expanded (1));
         repaint (grBarOf (dynGraph).toNearestInt().expanded (1));
     }
 
+    void visibilityChanged() override { if (! isVisible()) stopRta(); }
+
 private:
+    // ---- RTA ----------------------------------------------------------------------------------------------
+    static constexpr int kRtaBands = 100;            // com la M32: 100 bandes de 20 Hz a 20 kHz
+    void rtaPosText() { rtaPosBtn.setButtonText (rtaPosBtn.getToggleState() ? "POST EQ" : "PRE EQ"); }
+    void stopRta()
+    {
+        if (rtaFor >= 0) ses.engine.setRta (-1, true);
+        rtaFor = -1;
+        rtaShow.clear();
+        eqGraph.update (&rtaShow);
+    }
+    // (a cada fotograma) Demana l'espectre de la tira al motor i el fa caure a poc a poc (com un mesurador)
+    void tickRta()
+    {
+        const int want = rtaBtn.getToggleState() && eqGraph.isVisible() && isShowing() ? cur() : -1;
+        const bool post = rtaPosBtn.getToggleState();
+        if (want != rtaFor || post != rtaPost)
+        {
+            ses.engine.setRta (want, post);
+            rtaFor = want; rtaPost = post;
+            rtaShow.clear();
+            rtaSkip = 4;                             // els primers espectres encara porten so d'abans (de l'altra tira)
+        }
+        if (want < 0) { rtaShow.clear(); eqGraph.update (&rtaShow); return; }
+        constexpr float fall = 1.5f;                 // dB per fotograma (30 per segon: 45 dB/s)
+        const bool fresh = ses.engine.rtaSpectrum (rtaNow, kRtaBands);
+        if (fresh && rtaSkip > 0) --rtaSkip;
+        else if (fresh)
+        {
+            if (rtaShow.size() != rtaNow.size()) rtaShow.assign (rtaNow.size(), -120.0f);
+            for (size_t i = 0; i < rtaShow.size(); ++i) rtaShow[i] = std::max (rtaNow[i], rtaShow[i] - fall);
+        }
+        else if (! rtaShow.empty())
+        {
+            bool any = false;
+            for (auto& v : rtaShow) { v -= fall; any = any || v > -90.0f; }
+            if (! any) rtaShow.clear();
+        }
+        eqGraph.update (&rtaShow);
+    }
+    juce::TextButton rtaBtn, rtaPosBtn;
+    std::vector<float> rtaNow, rtaShow;
+    int rtaFor = -1, rtaSkip = 0;
+    bool rtaPost = true;
+
     int cur() const { return ses.model.strip (ses.selected) != nullptr ? ses.selected : -1; }
     IdFn idFn() { return [this] { return cur(); }; }
     static std::string band (int b) { return "eq/bands/" + std::to_string (b); }
@@ -1372,7 +1430,7 @@ private:
         bound.clear(); comps.clear();
         for (auto* g : { &gIn, &gGateHead, &gGate, &gEqHead, &gEq, &gDynHead, &gDyn, &gSend, &gIns, &gInsAdd, &gFader, &gBus, &gInsLat, &gInsTotal }) g->clear();
         addSendBox = addPluginBtn = addFxBtn = busModeBox = nullptr;
-        for (auto* c : std::initializer_list<juce::Component*> { &gateGraph, &dynGraph, &eqGraph, &fader, &stereoBtn }) removeChildComponent (c);
+        for (auto* c : std::initializer_list<juce::Component*> { &gateGraph, &dynGraph, &eqGraph, &fader, &stereoBtn, &rtaBtn, &rtaPosBtn }) removeChildComponent (c);
         insNote.clear();
         const int id = cur();
         for (auto* c : std::initializer_list<juce::Component*> { &title, &nameEd, &delBtn, &moveBtn[0], &moveBtn[1] }) c->setVisible (id >= 0);
@@ -1406,6 +1464,7 @@ private:
             addAndMakeVisible (dynGraph);
             // EQ
             own (std::make_unique<MToggle> (ses, idFn(), "eq/on", "EQ", m32ui::eq), gEqHead);
+            for (auto* b : { &rtaBtn, &rtaPosBtn }) { addAndMakeVisible (*b); gEqHead.push_back (b); }
             addAndMakeVisible (eqGraph);
             for (int b = 0; b < 8 && ses.model.has (id, band (b)); ++b)
             {
@@ -1713,7 +1772,14 @@ private:
         // EQ: botó, gràfic i una columna per banda (tipus, G, F, Q)
         {
             auto a = boxEq.reduced (8).withTrimmedTop (22);
-            if (! gEqHead.empty()) gEqHead[0]->setBounds (a.removeFromTop (26).removeFromLeft (70));
+            if (gEqHead.size() >= 3)
+            {
+                auto h = a.removeFromTop (26);
+                gEqHead[0]->setBounds (h.removeFromLeft (70));
+                gEqHead[2]->setBounds (h.removeFromRight (64));
+                h.removeFromRight (4);
+                gEqHead[1]->setBounds (h.removeFromRight (48));
+            }
             a.removeFromTop (6);
             const int nb = (int) gEq.size() / 4;
             auto knobs = a.removeFromBottom (std::min (a.getHeight() / 2, 24 + 3 * 50));

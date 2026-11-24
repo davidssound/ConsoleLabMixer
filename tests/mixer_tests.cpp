@@ -330,6 +330,52 @@ int main()
         }
     }
 
+    std::printf ("--- RTA de l'EQ ---\n");
+    {
+        // Canal 1: un sinus d'1 kHz a -6 dBFS; canal 2: un de 5 kHz. L'RTA només mira la tira que se li diu, abans o
+        // després de l'EQ (al canal 1, una banda PEQ d'1 kHz a +12 dB).
+        Model m; m.newScene (2);
+        const auto ids = mainFirst (m);
+        const int ch1 = ids[1], ch2 = ids[2];
+        m.setFlag (ch1, "eq/on", true);
+        m.setText (ch1, "eq/bands/1/type", "PEQ"); m.setNum (ch1, "eq/bands/1/f", 1000); m.setNum (ch1, "eq/bands/1/g", 12); m.setNum (ch1, "eq/bands/1/q", 2);
+        Engine e; e.prepare (48000);
+        e.publish (m.state());
+        Card c (256, 2, 2);
+        long t = 0;
+        auto run = [&] (int blocks)
+        {
+            for (int b = 0; b < blocks; ++b)
+            {
+                for (int i = 0; i < c.N; ++i, ++t)
+                {
+                    c.in[0][(size_t) i] = 0.5f * (float) std::sin (2.0 * 3.14159265358979 * 1000.0 * (double) t / 48000.0);
+                    c.in[1][(size_t) i] = 0.5f * (float) std::sin (2.0 * 3.14159265358979 * 5000.0 * (double) t / 48000.0);
+                }
+                c.run (e);
+            }
+        };
+        // la banda (de 100, de 20 Hz a 20 kHz) amb més nivell: la freqüència del centre i el nivell
+        std::vector<float> sp;
+        auto peak = [&] (double& hz) { int k = 0; for (int i = 1; i < (int) sp.size(); ++i) if (sp[(size_t) i] > sp[(size_t) k]) k = i; hz = 20.0 * std::pow (1000.0, (k + 0.5) / 100.0); return (double) sp[(size_t) k]; };
+        run (4);
+        const bool none = ! e.rtaSpectrum (sp, 100);
+        e.setRta (ch1, false); run (24);
+        double hzPre = 0, hzPost = 0, hz2 = 0;
+        const bool got = e.rtaSpectrum (sp, 100);
+        const double pre = got ? peak (hzPre) : -200;
+        e.setRta (ch1, true); run (24); e.rtaSpectrum (sp, 100);
+        const double post = peak (hzPost);
+        e.setRta (ch2, true); run (24); e.rtaSpectrum (sp, 100);
+        const double other = peak (hz2);
+        e.setRta (-1, true); run (4);
+        const bool stopped = ! e.rtaSpectrum (sp, 100) || (run (4), ! e.rtaSpectrum (sp, 100));
+        CHECK (none && got && stopped, "l'RTA només treballa si se li diu una tira (sense: res; amb: espectre; apagat: res)");
+        CHECK (near (hzPre, 1000, 80) && near (pre, -6.0, 1.5), "PRE EQ: el sinus d'1 kHz a -6 dBFS es veu a %.0f Hz, %.1f dBFS", hzPre, pre);
+        CHECK (near (hzPost, 1000, 80) && near (post, 6.0, 1.5), "POST EQ (+12 dB a 1 kHz): %.0f Hz, %.1f dBFS", hzPost, post);
+        CHECK (near (hz2, 5000, 300) && near (other, -6.0, 1.5), "l'altra tira (5 kHz): %.0f Hz, %.1f dBFS", hz2, other);
+    }
+
     std::printf ("--- Solo i monitor ---\n");
     {
         Model m; m.newScene (2);

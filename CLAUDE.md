@@ -71,7 +71,7 @@ Fet: canals sense límit, GATE / EQ / COMP, envios en graf lliure, E/S, latènci
 plugins VST3 / AU, aspecte de la WING (pàgines CANALS / CANAL / E/S, bancs, ordre per grups i arrossegant), escenes,
 solo i monitor (PFL / AFL, exclusiu, dim, mono; els solos no són de l'escena), efectes de la WING als inserts, fils en
 temps real al workgroup (actius segons l'escena), cerca de plugins pròpia, mode dels busos (PRE / POST / SUBGRUP),
-SOF als busos i matrius, copiar i enganxar GATE / EQ / COMP, ORDENA.
+SOF als busos i matrius, copiar i enganxar GATE / EQ / COMP, ORDENA, RTA a l'EQ (PRE / POST).
 
-Pendent: DCA, enllaç de faders, escenes amb noms, RTA a l'EQ, efectes de la M32 als inserts, paràmetres "especials"
+Pendent: DCA, enllaç de faders, escenes amb noms, efectes de la M32 als inserts, paràmetres "especials"
 dels efectes a la finestra, proves amb UAD i Waves des de diversos fils (el David fa servir UADx).
