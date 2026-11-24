@@ -4,12 +4,31 @@
 // i el format (VST3 i AU, VST3 o AU). A l'esquerra, els fabricants (Tots, Recents i cada fabricant, amb quants plugins
 // hi ha); a la dreta, els plugins. Doble clic o Retorn: l'afegeix. Amb el teclat: escriu, ↑ ↓ per triar, Retorn.
 // Esc tanca. Recorda el fabricant i el format de l'última vegada i els últims plugins fets servir (Recents).
+//
+// La latència de cada plugin (a la freqüència de la targeta; en vermell si passa de 10 ms): només se sap quan s'ha
+// obert alguna vegada (al canal o amb "Mesura la latència", que obre un per un els de la llista que no se saben).
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "PluginRack.h"
 #include "WingLook.h"
 
-class PluginBrowser : public juce::Component, private juce::KeyListener
+// La latència en text i en color (el cercador i els inserts del canal)
+namespace latui
+{
+    constexpr double kRedMs = 10.0;                      // per sobre, en vermell (en directe es nota)
+    inline juce::String text (double ms)
+    {
+        if (ms < 0.0) return juce::String::fromUTF8 ("—");
+        if (ms < 0.05) return "0 ms";
+        return (ms < 10.0 ? juce::String (ms, 1) : juce::String (juce::roundToInt (ms))) + " ms";
+    }
+    inline juce::Colour colour (double ms)
+    {
+        return ms > kRedMs ? wingui::meterClip : ms < 0.0 ? wingui::dimText.withAlpha (0.5f) : wingui::dimText;
+    }
+}
+
+class PluginBrowser : public juce::Component, private juce::KeyListener, private juce::Timer
 {
 public:
     PluginBrowser (PluginRack& r, juce::PropertiesFile& s, std::function<void (const juce::PluginDescription&)> picked,
@@ -71,6 +90,10 @@ public:
         cancelBtn.setButtonText (juce::String::fromUTF8 ("Cancel·la"));
         cancelBtn.onClick = [this] { cancel(); };
         addAndMakeVisible (cancelBtn);
+        measureBtn.setTooltip (juce::String::fromUTF8 ("Obre un per un els plugins de la llista dels quals encara no se sap la latència, "
+                                                       "la llegeix (a la freqüència de la targeta) i la recorda. Cada un pot trigar una mica."));
+        measureBtn.onClick = [this] { if (measuring) stopMeasure(); else startMeasure(); };
+        addAndMakeVisible (measureBtn);
 
         maker = settings.getValue ("pluginBrowserMaker");
         refresh();
@@ -78,6 +101,7 @@ public:
     }
     ~PluginBrowser() override
     {
+        stopTimer();
         search.removeKeyListener (this);
         makers.setModel (nullptr);
         plugins.setModel (nullptr);
@@ -94,6 +118,11 @@ public:
         g.setFont (wingui::font (11.0f, true));
         g.drawText ("FABRICANTS", makersTitle, juce::Justification::centredLeft);
         g.drawText ("PLUGINS", pluginsTitle, juce::Justification::centredLeft);
+        {
+            // a sobre de la columna de la latència (la fila: marge 10, format 42, latència 70; i la barra de desplaçament)
+            auto h = pluginsTitle.withTrimmedRight (10 + 42 + plugins.getViewport()->getScrollBarThickness());
+            g.drawText (juce::String::fromUTF8 ("LATÈNCIA"), h.removeFromRight (70), juce::Justification::centredRight);
+        }
         if (shown.empty())
         {
             g.setFont (wingui::font (13.0f));
@@ -113,6 +142,8 @@ public:
         cancelBtn.setBounds (bottom.removeFromRight (100).reduced (0, 2));
         bottom.removeFromRight (8);
         addBtn.setBounds (bottom.removeFromRight (110).reduced (0, 2));
+        measureBtn.setBounds (bottom.removeFromLeft (220).reduced (0, 2));
+        bottom.removeFromLeft (10);
         count.setBounds (bottom);
         r.removeFromBottom (8);
         auto left = r.removeFromLeft (juce::jlimit (170, 240, r.getWidth() / 4));
@@ -179,11 +210,60 @@ private:
         plugins.deselectAllRows();
         if (! shown.empty()) plugins.selectRow (0);
         plugins.scrollToEnsureRowIsOnscreen (0);
-        count.setText (juce::String ((int) shown.size()) + (shown.size() == 1 ? " plugin" : " plugins")
-                       + (all.size() != (int) shown.size() ? " de " + juce::String (all.size()) : juce::String()), juce::dontSendNotification);
+        countText();
         addBtn.setEnabled (! shown.empty());
         repaint();
     }
+    void countText()
+    {
+        if (! measuring)
+            count.setText (juce::String ((int) shown.size()) + (shown.size() == 1 ? " plugin" : " plugins")
+                           + (all.size() != (int) shown.size() ? " de " + juce::String (all.size()) : juce::String())
+                           + juce::String::fromUTF8 ("  ·  latència a ") + juce::String (rack.sampleRate() / 1000.0, 1) + " kHz",
+                           juce::dontSendNotification);
+        int unknown = 0;
+        for (int i : shown) if (needsMeasure (all.getReference (i))) ++unknown;
+        if (! measuring) measureBtn.setButtonText (juce::String::fromUTF8 ("Mesura la latència (") + juce::String (unknown) + ")");
+        measureBtn.setEnabled (measuring || unknown > 0);
+    }
+    bool needsMeasure (const juce::PluginDescription& d) const
+    {
+        return rack.latencyMs (d) < 0.0 && ! failedIds.contains (d.createIdentifierString());
+    }
+
+    // ---- Mesurar la latència (un plugin per pas, al fil de missatges; entre l'un i l'altre la finestra respon) ----
+    void startMeasure()
+    {
+        queue.clear();
+        for (int i : shown) if (needsMeasure (all.getReference (i))) queue.push_back (i);
+        if (queue.empty()) return;
+        measuring = true;
+        qpos = 0;
+        measureBtn.setButtonText ("Atura");
+        startTimer (10);
+    }
+    void stopMeasure()
+    {
+        stopTimer();
+        measuring = false;
+        queue.clear();
+        countText();
+        plugins.repaint();
+    }
+    void timerCallback() override
+    {
+        if (inStep || ! measuring) return;
+        if (qpos >= queue.size()) { stopMeasure(); return; }
+        inStep = true;
+        const auto d = all.getReference (queue[qpos++]);
+        count.setText (juce::String::fromUTF8 ("Mesurant ") + juce::String ((int) qpos) + " de " + juce::String ((int) queue.size()) + ": " + d.name,
+                       juce::dontSendNotification);
+        if (auto* p = getPeer()) p->performAnyPendingRepaintsNow();
+        if (rack.measureLatency (d) < 0) failedIds.add (d.createIdentifierString());
+        plugins.repaint();
+        inStep = false;
+    }
+
     void chooseMaker (int row)
     {
         if (row < 0 || row >= (int) makerRows.size() || makerRows[(size_t) row].key == maker) return;
@@ -195,6 +275,7 @@ private:
     // ---- Triar ------------------------------------------------------------------------------------------
     void pickSelected()
     {
+        if (inStep) return;                            // (mentre s'obre un plugin per mesurar-lo)
         const int row = plugins.getSelectedRow();
         if (row < 0 || row >= (int) shown.size()) return;
         const juce::PluginDescription d = all.getReference (shown[(size_t) row]);
@@ -206,7 +287,7 @@ private:
         settings.saveIfNeeded();
         if (onPick) onPick (d);
     }
-    void cancel() { if (onCancel) onCancel(); }
+    void cancel() { if (! inStep && onCancel) onCancel(); }
 
     // ↑ ↓ (i pàgina amunt / avall) des de la cerca mouen la llista de plugins
     bool keyPressed (const juce::KeyPress& k, juce::Component*) override
@@ -264,6 +345,12 @@ private:
             g.setFont (wingui::font (11.0f, true));
             g.setColour (d.pluginFormatName == "VST3" ? wingui::mtxCol : wingui::busCol);
             g.drawText (formatName (d), r.removeFromRight (42), juce::Justification::centredRight);
+            // la latència (si se sap)
+            const double ms = owner->rack.latencyMs (d);
+            const bool failed = ms < 0.0 && owner->failedIds.contains (d.createIdentifierString());
+            g.setColour (failed ? wingui::dimText.withAlpha (0.5f) : latui::colour (ms));
+            g.setFont (wingui::font (12.0f, ms > latui::kRedMs));
+            g.drawText (failed ? juce::String::fromUTF8 ("no s'obre") : latui::text (ms), r.removeFromRight (70), juce::Justification::centredRight);
             // el fabricant (si no és el que ja hi ha triat) i la categoria
             const bool showMaker = owner->maker.isEmpty() || owner->maker == kRecents;
             juce::String info = showMaker ? makerOf (d) : juce::String();
@@ -297,7 +384,11 @@ private:
     PluginModel plugModel;
     juce::ListBox makers, plugins;
     juce::Label count;
-    juce::TextButton addBtn, cancelBtn;
+    juce::TextButton addBtn, cancelBtn, measureBtn;
+    std::vector<int> queue;
+    size_t qpos = 0;
+    bool measuring = false, inStep = false;
+    juce::StringArray failedIds;
     juce::Rectangle<int> makersTitle, pluginsTitle;
 };
 

@@ -33,7 +33,7 @@ src/MixerMain.cpp      l'app: Session (model, motor, TaskPool, targeta, PluginRa
                        --shot carpeta (captures) i --plugin-selftest (AU d'Apple)
 src/PluginRack.h       plugins VST3 / AU: PluginInsert (mixer::InsertProcessor), estat a l'escena, latència, finestres
 src/PluginScan.h       Configuració → Cerca plugins...: al fil de missatges, un fitxer cada vegada (Waves no es deixa obrir des d'un altre fil), diu per on va; --scan-test
-src/PluginBrowser.h    "+ PLUGIN": finestra per triar plugin (cerca, fabricants, plugins, ★ Recents a la configuració)
+src/PluginBrowser.h    "+ PLUGIN": finestra per triar plugin (cerca, fabricants, plugins, ★ Recents; latència: latui, PluginRack::latencyMs / measureLatency, "pluginLatency" a la configuració)
 core/mixer/            MixerModel.h (escena JSON .clmix: canals, envios sense bucles, sortides, inserts, ordre),
                        MixerEngine.h (pla: ordre i nivells del graf, latències; processat de cada canal; pas sense
                        bloquejos al fil d'àudio), TaskPool.h (fils; actius, spin, refreshThreads), FxInsert.h (efectes

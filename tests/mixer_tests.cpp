@@ -273,6 +273,63 @@ int main()
         CHECK (e2.latency() == wing::Fet1176Circuit::kLatency, "1176 (circuit) al COMP: %d mostres de latència compensades", e2.latency());
     }
 
+    std::printf ("--- Sense talls quan canvia la latència ---\n");
+    {
+        // Dos canals al main. Mentre sona, al canal 1 hi entra un insert amb 100 mostres de latència, s'apaga, s'encén
+        // i es treu (apagat). Abans, el retard nou de l'altre canal començava buit (100 mostres de silenci) i el
+        // retard saltava (clic). Ara: amb un senyal continu (DC) la sortida no es mou gens; amb un sinus, cap salt.
+        for (int sig = 0; sig < 2; ++sig)
+        {
+            Model m; m.newScene (2);
+            const auto ids = mainFirst (m);
+            const int ch1 = ids[1];
+            std::shared_ptr<FakeInsert> fake;
+            InsertResolver res = [&] (int id, int k, const wing::JValue&) -> std::shared_ptr<InsertProcessor> { return id == ch1 && k == 0 ? fake : nullptr; };
+            Engine e; e.prepare (48000);
+            Card c (256, 2, 2);
+            long t = 0;
+            const double w = 2.0 * 3.14159265358979 * 440.0 / 48000.0;
+            std::vector<float> out;
+            auto run = [&] (int blocks)
+            {
+                for (int b = 0; b < blocks; ++b)
+                {
+                    for (int i = 0; i < c.N; ++i, ++t)
+                        c.in[0][(size_t) i] = c.in[1][(size_t) i] = sig == 0 ? 0.25f : 0.25f * (float) std::sin (w * (double) t);
+                    c.run (e);
+                    out.insert (out.end(), c.out[0].begin(), c.out[0].end());
+                }
+            };
+            e.publish (m.state (res));
+            run (20);
+            const size_t from = out.size();
+            fake = std::make_shared<FakeInsert> (100, 1.0f);
+            m.addInsert (ch1, { { "type", "test" } });
+            e.publish (m.state (res)); run (12);                                   // entra
+            const int latIn = e.latency();
+            m.setFlag (ch1, "ins/0/on", false); e.publish (m.state (res)); run (12);  // s'apaga
+            m.setFlag (ch1, "ins/0/on", true);  e.publish (m.state (res)); run (12);  // s'encén
+            m.setFlag (ch1, "ins/0/on", false); e.publish (m.state (res)); run (12);
+            m.removeInsert (ch1, 0); fake = nullptr; e.publish (m.state (res)); run (8);   // es treu (ja apagat)
+            e.collect();
+            if (sig == 0)
+            {
+                const float ref = out[from - 1];
+                float dev = 0.0f;
+                for (size_t i = from; i < out.size(); ++i) dev = std::max (dev, std::abs (out[i] - ref));
+                CHECK (latIn == 100 && ref > 0.3f && dev < 1e-4f,
+                       "senyal continu: posar, apagar, encendre i treure un insert de 100 mostres de latència no fa cap tall (desviació %.6f de %.3f)", dev, ref);
+            }
+            else
+            {
+                float base = 0.0f, worst = 0.0f;
+                for (size_t i = 1; i < from; ++i) base = std::max (base, std::abs (out[i] - out[i - 1]));
+                for (size_t i = from; i < out.size(); ++i) worst = std::max (worst, std::abs (out[i] - out[i - 1]));
+                CHECK (worst <= base * 1.05f, "sinus de 440 Hz: cap salt en els canvis (pas màxim %.5f; sense canvis %.5f)", worst, base);
+            }
+        }
+    }
+
     std::printf ("--- Solo i monitor ---\n");
     {
         Model m; m.newScene (2);

@@ -40,6 +40,11 @@ els circuits del LA-2A i el 1176).
     Afegeix: el posa al canal. Amb el teclat: escriu, ↑ ↓ i Retorn; Esc tanca. Si tens VST3 i AU, es pot triar el
     format. Recorda el fabricant, el format i els últims plugins fets servir. Clic al nom d'un insert: la finestra del
     plugin. L'estat de cada plugin es desa a l'escena.
+  - **Latència (per al directe):** al cercador, la columna LATÈNCIA (en ms, a la freqüència de la targeta) i a cada
+    fila d'insert del canal; a dalt de la caixa INSERTS, la **latència del canal** (GATE / COMP i inserts encesos). Si
+    passa de 10 ms, en vermell. La d'un plugin només se sap quan s'ha obert alguna vegada: es recorda cada cop que
+    se'n posa un. **Mesura la latència (N)** (al cercador) obre un per un els N de la llista que encara no se saben
+    (filtra abans per fabricant o amb la cerca: cada un triga una mica) i la recorda.
   - **Configuració → Cerca plugins...:** diu per on va: el nom de cada plugin o fitxer abans d'obrir-lo, i després
     què hi ha trobat i quant ha trigat. Obre un fitxer cada vegada al fil principal, com el FxProbe: els de Waves (les
     WaveShell en VST3) creen una finestra mentre s'obren i, des d'un altre fil, es pengen o peten. Entre fitxer i fitxer
@@ -55,7 +60,10 @@ els circuits del LA-2A i el 1176).
   el nivell, el mesurador i per on surt. Els solos no es desen a l'escena; la configuració del monitor sí. El monitor
   va alineat amb el main (latència) i el solo no toca mai el main.
 - **Latència compensada:** si un canal té latència (un plugin, el 1176 (circuit)), els envios i les sortides es
-  retarden perquè tot arribi alineat.
+  retarden perquè tot arribi alineat. **Sense talls** quan la latència canvia (posar, apagar o treure un plugin):
+  els retards passen del vell al nou amb un fos encreuat de 20 ms. Un plugin nou deixa passar el sec mentre s'omple i
+  després fon cap al processat. La × primer l'apaga (fos) i el treu al cap d'un moment. Abans de fer sonar un plugin,
+  se l'escalfa amb uns blocs de silenci (el primer bloc sovint és lent).
 - **Tots els nuclis:** els canals que no depenen l'un de l'altre es calculen alhora en diversos fils. 128 canals amb
   GATE i COMP a 96 kHz: ~12 % amb 8 fils (en un sol fil serien ~50 %). Els fils van en temps real, amb el període de
   la targeta, i units al *workgroup* d'àudio del Mac (el sistema els tracta com el fil de la targeta). Quants hi
@@ -72,8 +80,14 @@ els circuits del LA-2A i el 1176).
 - **Escenes** `.clmix` (JSON): Arxiu → Escena nova, Obre, Desa, Desa com a (si l'escena encara no té fitxer, Desa
   pregunta on, com Desa com a). L'escena actual es desa sola i es torna
   a obrir en engegar. Configuració → Targeta de so.
+- **LATÈNCIA** a la barra de dalt: el total de l'entrada a la sortida i, a sota, de què surt: **targeta** (entrada i
+  sortida, cadascuna amb el buffer, la latència que diu el dispositiu i el marge de seguretat; amb una targeta
+  d'entrada i una altra de sortida, JUCE hi afegeix un buffer per sincronitzar-les) i **plugins** (el mesclador:
+  plugins, 1176 i compensació). En vermell si passa de 10 ms. Deixant-hi el ratolí a sobre, el detall.
+  `"Console Lab Mixer" --latency-info` diu la de la targeta de la configuració.
 - **CPU** a la barra de dalt: ÀUDIO (de mitjana), BUFFER (el bloc més lent: al 100 % hi ha un tall), INTERF. (la
   interfície) i els talls.
+- Els textos d'ajuda (deixant el ratolí sobre un botó) ara surten: abans l'app no en mostrava cap.
 
 ## Compilar
 

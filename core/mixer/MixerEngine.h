@@ -12,6 +12,11 @@
 // Latència: cada tira en té una (circuit 1176, plugins); cada envio es retarda perquè tot arribi alineat a la tira
 // que el rep, i les sortides físiques també s'alineen entre elles.
 //
+// Sense talls quan canvia la latència (un plugin que entra, surt o s'apaga): els retards de compensació treballen
+// sempre (també a 0), així sempre tenen el so d'abans, i quan canvia el retard passen del vell al nou amb un fos
+// encreuat (kFadeMs) en lloc de saltar. Un insert que entra deixa passar el so sec mentre s'omple (la seva latència)
+// i després fon cap al processat; un que s'apaga fon cap al sec. (Si se'n treu un d'encès, l'app primer l'apaga.)
+//
 // Monitor (solo): es fa després de totes les tires (al fil d'àudio, sense paral·lel: només suma). Hi arriben les tires
 // amb SOLO (PFL: pre; AFL: post) o, si no n'hi ha cap, la font (el main). Les fonts s'alineen entre elles i amb les
 // sortides del main; un solo no canvia mai la latència del main. Una font que surt del monitor fa una rampa a zero
@@ -40,6 +45,8 @@ public:
     static constexpr int kChunk = 256;               // el bloc es fa a trossos d'aquesta mida
     static constexpr int kMaxEq = 8;
     static constexpr int kMaxPhys = 256;             // entrades i sortides físiques
+    static constexpr double kFadeMs = 20.0;          // el fos quan canvia un retard o entra / surt un insert
+    static constexpr int kMaxIns = 16;               // inserts per tira amb fos (els de més, sense)
 
     // Mesuradors d'una tira (el fil d'àudio hi escriu el pic; la interfície el llegeix i el posa a zero)
     struct Meters
@@ -66,6 +73,7 @@ public:
         const double rate = fs.load();
         auto* p = new Plan();
         p->fs = rate;
+        p->fade = std::max (1, (int) std::lround (rate * kFadeMs * 0.001));
         std::map<int, int> index;                     // id -> posició al pla
         for (const auto& s : st.strips) index[s.id] = (int) p->strips.size(), p->strips.emplace_back();
         const int n = (int) p->strips.size();
@@ -125,8 +133,9 @@ public:
             r.cfg->sends.clear();
             ps.dsp = r.dsp; ps.cfg = r.cfg; ps.ver = r.ver;
             ps.latency = lat[(size_t) i];
+            r.latency = ps.latency;
             ps.physDelay = arr[(size_t) i];
-            ps.physDl = needDelay (r.physDl, ps.physDelay, 2);
+            ps.physDl = nullptr;                      // (només les tires que reben envios: les altres no en tindran mai)
             ps.meters = r.meters != nullptr ? r.meters : (r.meters = std::make_shared<Meters>());
             maxLevel = std::max (maxLevel, level[(size_t) i]);
         }
@@ -147,6 +156,11 @@ public:
             pe.srcMono = ! src.stereo && e.s->tap != TapPost;
             gains (pe, e.s->on ? e.s->lvl : -200.0f, e.s->pan, pe.srcMono, dst.stereo);
             p->strips[(size_t) e.dst].in.push_back (pe);
+        }
+        for (const auto& s : st.strips)
+        {
+            PlanStrip& ps = p->strips[(size_t) index[s.id]];
+            if (! ps.in.empty() && ps.cfg != nullptr) ps.physDl = needDelay (reg.strips[s.id].physDl, ps.physDelay, 2);
         }
         // Nivells, i quanta feina té el més ample (una tira = 1; un plugin, 4 més)
         p->levels.assign ((size_t) maxLevel + 1, {});
@@ -250,6 +264,9 @@ public:
         return it != reg.strips.end() ? it->second.meters : nullptr;
     }
     int latency() const { return publishedLatency.load(); }    // la latència de les sortides (mostres)
+    // (fil de missatges) La latència d'una tira a l'últim pla (els seus GATE / COMP i inserts encesos), en mostres
+    int stripLatency (int id) const { auto it = reg.strips.find (id); return it != reg.strips.end() ? it->second.latency : 0; }
+    double sampleRate() const { return fs.load(); }
     // (fil de missatges) La feina del nivell més ample del graf de l'últim pla: una tira = 1, un plugin = 4 més.
     // L'app en treu quants fils hi posa (TaskPool::setActive).
     int parallelWork() const { return work; }
@@ -289,7 +306,7 @@ public:
                 if (o.phys >= numOut || out[o.phys] == nullptr) continue;
                 const float* s = o.src < 0 ? (o.side == 1 ? mon.R.data() : mon.L.data()) : p->strips[(size_t) o.src].dsp->tap (o.tap, o.side);
                 float* dst = out[o.phys] + off;
-                if (o.delay > 0) o.dl->run (0, s, dst, c.len, o.delay);
+                if (o.dl != nullptr) o.dl->run (0, s, dst, c.len, o.delay, p->fade);
                 else std::copy (s, s + c.len, dst);
             }
         }
@@ -317,32 +334,100 @@ private:
         }
     };
 
-    // Retard de 1 o 2 canals (capacitat fixa, potència de 2)
+    // Retard de 1 o 2 canals (capacitat fixa, potència de 2). Treballa sempre (també amb 0 mostres): així té el so
+    // d'abans i, quan el retard canvia, passa del vell al nou amb un fos encreuat (sense salt ni silenci). Si cal un
+    // retard més gran que la capacitat, se'n fa un de nou (fil de missatges) que, el primer cop que sona (fil d'àudio),
+    // copia el so i l'estat del vell (prev).
+    static constexpr int kMinDelay = 8192 - kChunk;  // (un buffer de 8192: 85 ms a 96 kHz)
     struct Delay
     {
         std::vector<float> buf[2];
-        int mask = 0, w[2] {};
-        explicit Delay (int capacity, int chans)
+        int mask = 0, chans = 0, w[2] {};
+        int cur[2] { -1, -1 }, from[2] {}, fpos[2] {};   // el retard d'ara, el d'abans i on és el fos (fil d'àudio)
+        std::shared_ptr<Delay> prev;                   // el que substitueix (fins que n'ha copiat el so)
+        std::atomic<bool> seeded { false };
+        explicit Delay (int capacity, int numChans) : chans (numChans)
         {
             int c = 1; while (c < capacity + kChunk) c <<= 1;
             mask = c - 1;
             for (int k = 0; k < chans; ++k) buf[k].assign ((size_t) c, 0.0f);
         }
         int capacity() const { return mask + 1 - kChunk; }
-        void run (int ch, const float* in, float* out, int n, int d)
+        // Com run, però si no hi ha retard ni fos només desa el so (per si després cal) i torna 'in' (sense copiar)
+        const float* pass (int ch, const float* in, float* tmp, int n, int d, int fade)
         {
+            if (d != 0 || cur[ch] != 0 || fpos[ch] < fade || ! seeded.load (std::memory_order_relaxed)) { run (ch, in, tmp, n, d, fade); return tmp; }
+            float* b = buf[ch].data();
+            const int p = w[ch], first = std::min (n, mask + 1 - p);
+            std::copy (in, in + first, b + p);
+            std::copy (in + first, in + n, b);
+            w[ch] = (p + n) & mask;
+            return in;
+        }
+        void run (int ch, const float* in, float* out, int n, int d, int fade)
+        {
+            if (! seeded.load (std::memory_order_relaxed)) seed();
             float* b = buf[ch].data();
             int p = w[ch];
-            for (int i = 0; i < n; ++i) { b[p] = in[i]; out[i] = b[(p - d) & mask]; p = (p + 1) & mask; }
+            if (cur[ch] < 0) { cur[ch] = d; fpos[ch] = fade; }            // la primera vegada: sense fos
+            else if (d != cur[ch]) { from[ch] = cur[ch]; cur[ch] = d; fpos[ch] = 0; }
+            const int c0 = cur[ch];
+            if (fpos[ch] >= fade)
+            {
+                for (int i = 0; i < n; ++i) { b[p] = in[i]; out[i] = b[(p - c0) & mask]; p = (p + 1) & mask; }
+            }
+            else
+            {
+                const int f0 = from[ch];
+                int fp = fpos[ch];
+                for (int i = 0; i < n; ++i)
+                {
+                    b[p] = in[i];
+                    const float nw = b[(p - c0) & mask];
+                    if (fp < fade)
+                    {
+                        const float x = fadeShape ((float) (fp + 1) / (float) fade);
+                        const float old = b[(p - f0) & mask];
+                        out[i] = old + (nw - old) * x;
+                        ++fp;
+                    }
+                    else out[i] = nw;
+                    p = (p + 1) & mask;
+                }
+                fpos[ch] = fp;
+            }
             w[ch] = p;
         }
+        // (fil d'àudio, la primera vegada) el so i l'estat del retard que substitueix
+        void seed()
+        {
+            if (Delay* o = prev.get())
+            {
+                const int on = o->mask + 1;
+                for (int k = 0; k < std::min (chans, o->chans); ++k)
+                {
+                    for (int i = 0; i < on && i <= mask; ++i)
+                        buf[k][(size_t) ((w[k] - 1 - i) & mask)] = o->buf[k][(size_t) ((o->w[k] - 1 - i) & o->mask)];
+                    cur[k] = o->cur[k]; from[k] = o->from[k]; fpos[k] = o->fpos[k];
+                }
+            }
+            seeded.store (true, std::memory_order_release);
+        }
     };
+    // De 0 a 1, suau (cosinus): el pes del so nou en un fos
+    static float fadeShape (float x) { return 0.5f - 0.5f * std::cos (3.14159265f * x); }
     // El pla en guarda una còpia (shared_ptr): si el registre en fa un de nou o el treu, el vell viu fins que el pla es
     // retira i s'esborra al fil de missatges (collect), mai mentre el fil d'àudio encara el fa servir
     static std::shared_ptr<Delay> needDelay (std::shared_ptr<Delay>& d, int samples, int chans)
     {
-        if (samples <= 0) return d;
-        if (d == nullptr || d->capacity() < samples) d = std::make_shared<Delay> (samples * 2, chans);
+        if (d != nullptr && d->capacity() >= samples) return d;
+        auto nd = std::make_shared<Delay> (std::max (kMinDelay, samples * 2), chans);
+        if (d != nullptr)
+        {
+            if (d->seeded.load (std::memory_order_acquire)) d->prev.reset();      // (el fil d'àudio ja no el mira)
+            nd->prev = d;
+        }
+        d = nd;
         return d;
     }
 
@@ -359,6 +444,12 @@ private:
         bool gateOn = false, dynOn = false;
         Ramp trimL { 1.0f }, trimR { 1.0f }, fdrL, fdrR;
         uint64_t applied = 0;
+        // El fos de cada insert (per processador): mix 0 = sec, 1 = processat; hold = mostres de sec abans de fondre
+        // (la latència de l'insert, mentre s'omple)
+        struct InsFade { const InsertProcessor* p = nullptr; float mix = 0.0f; int hold = 0; bool used = false; };
+        std::array<InsFade, kMaxIns> fx {};
+        std::array<float, kChunk> dryL {}, dryR {};
+        bool started = false;
 
         // L'entrada d'un envio o d'una sortida: el buffer de la presa (mono: L)
         const float* tap (int t, int side) const
@@ -367,6 +458,50 @@ private:
             const bool r = side == 1 && stereo;
             if (t == TapInput) return r ? tinR.data() : tinL.data();
             return r ? preR.data() : preL.data();
+        }
+
+        // Els inserts, amb el fos quan n'entra un o se n'apaga un (la primera vegada que sona la tira, sense)
+        void runInserts (const StripCfg& c, float* L, float* R, int len, int fade)
+        {
+            for (auto& f : fx) f.used = false;
+            for (const auto& in : c.ins)
+            {
+                InsertProcessor* proc = in.proc.get();
+                if (proc == nullptr) continue;
+                InsFade* f = nullptr;
+                for (auto& s : fx) if (s.p == proc) { f = &s; break; }
+                if (f == nullptr)
+                {
+                    if (! in.on) continue;
+                    for (auto& s : fx) if (s.p == nullptr) { f = &s; break; }
+                    if (f == nullptr) { proc->process (L, R, len); continue; }          // (massa inserts: sense fos)
+                    f->p = proc;
+                    f->mix = started ? 0.0f : 1.0f;
+                    f->hold = started ? std::max (0, proc->latency()) : 0;
+                }
+                f->used = true;
+                const float target = in.on ? 1.0f : 0.0f;
+                if (f->mix == 0.0f && target == 0.0f) continue;                        // apagat
+                if (f->mix == 1.0f && target == 1.0f) { proc->process (L, R, len); continue; }
+                std::copy (L, L + len, dryL.data());
+                if (R) std::copy (R, R + len, dryR.data());
+                proc->process (L, R, len);
+                const float step = 1.0f / (float) std::max (1, fade);
+                float mix = f->mix;
+                int hold = f->hold;
+                for (int i = 0; i < len; ++i)
+                {
+                    if (hold > 0 && target > 0.0f) --hold;
+                    else mix = target > mix ? std::min (target, mix + step) : std::max (target, mix - step);
+                    const float x = fadeShape (mix);
+                    L[i] = dryL[(size_t) i] + (L[i] - dryL[(size_t) i]) * x;
+                    if (R) R[i] = dryR[(size_t) i] + (R[i] - dryR[(size_t) i]) * x;
+                }
+                f->mix = mix;
+                f->hold = hold;
+            }
+            for (auto& f : fx) if (! f.used) f = InsFade();
+            started = true;
         }
 
         void apply (const StripCfg& c, double fs)
@@ -393,7 +528,7 @@ private:
             if (wasStereo != stereo) { for (auto& b : lc) b.reset(); for (auto& b : hc) b.reset(); }
         }
 
-        void run (const StripCfg& c, int len, Meters& m)
+        void run (const StripCfg& c, int len, Meters& m, int fade)
         {
             float* L = inL.data();
             float* R = stereo ? inR.data() : nullptr;
@@ -425,7 +560,7 @@ private:
             // COMP
             if (dynOn) { dyn.process (L, R, len); raise (m.dynGr, dyn.grDb); }
             // inserts
-            for (const auto& in : c.ins) if (in.on && in.proc) in.proc->process (L, R, len);
+            runInserts (c, L, R, len, fade);
             // pre-fader
             std::copy (L, L + len, preL.data());
             std::copy (R ? R : L, (R ? R : L) + len, preR.data());
@@ -472,6 +607,7 @@ private:
     {
         double fs = 48000.0;
         int latency = 0;
+        int fade = 960;                                // mostres del fos (kFadeMs)
         std::vector<PlanStrip> strips;
         std::vector<std::vector<int>> levels;
         std::vector<PlanOut> outs;
@@ -530,13 +666,13 @@ private:
         {
             if (k < 0 || k >= x.numIn || x.in[k] == nullptr) return;
             const float* s = x.in[k] + x.off;
-            if (ps.physDelay > 0) ps.physDl->run (ch, s, dst, len, ps.physDelay);
+            if (ps.physDl != nullptr) ps.physDl->run (ch, s, dst, len, ps.physDelay, p.fade);
             else std::copy (s, s + len, dst);
         };
         phys (c.inL, 0, L);
         if (R) phys (c.inR >= 0 ? c.inR : c.inL, 1, R);
         mixIn (p, ps.in, L, R, d.tmpL.data(), d.tmpR.data(), len);     // envios que hi arriben
-        d.run (c, len, *ps.meters);
+        d.run (c, len, *ps.meters, p.fade);
     }
 
     // Suma a L / R (R = nullptr: mono) el que arriba per aquestes arestes (retardat i amb rampa)
@@ -547,11 +683,10 @@ private:
             const StripDsp& s = *p.strips[(size_t) e.src].dsp;
             const float* sl = s.tap (e.tap, 0);
             const float* sr = e.srcMono ? sl : s.tap (e.tap, 1);
-            if (e.delay > 0)
+            if (e.dl != nullptr)                       // (sempre: així té el so d'abans si el retard canvia)
             {
-                e.dl->run (0, sl, tmpL, len, e.delay);
-                if (! e.srcMono) e.dl->run (1, sr, tmpR, len, e.delay);
-                sl = tmpL; sr = e.srcMono ? sl : tmpR;
+                sl = e.dl->pass (0, sl, tmpL, len, e.delay, p.fade);
+                sr = e.srcMono ? sl : e.dl->pass (1, sr, tmpR, len, e.delay, p.fade);
             }
             EdgeDsp& g = *e.dsp;
             g.g[0].add (L, sl, len, e.gain[0]);
@@ -586,7 +721,7 @@ private:
     }
 
     // Registre (fil de missatges): els objectes de cada tira, envio i sortida, per id
-    struct RegStrip { std::shared_ptr<StripDsp> dsp; std::shared_ptr<StripCfg> cfg; std::shared_ptr<Meters> meters; std::shared_ptr<Delay> physDl; std::string sig; uint64_t ver = 0; };
+    struct RegStrip { std::shared_ptr<StripDsp> dsp; std::shared_ptr<StripCfg> cfg; std::shared_ptr<Meters> meters; std::shared_ptr<Delay> physDl; std::string sig; uint64_t ver = 0; int latency = 0; };
     struct RegEdge { std::shared_ptr<EdgeDsp> dsp; std::shared_ptr<Delay> dl; };
     struct RegOut { std::shared_ptr<Delay> dl; };
     struct Registry

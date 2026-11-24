@@ -28,6 +28,10 @@ public:
         nch = std::max (2, std::max (inst->getTotalNumInputChannels(), inst->getTotalNumOutputChannels()));
         buf.setSize (nch, mixer::Engine::kChunk);
         midi.ensureSize (256);
+        // L'escalfa (aquí, abans que el faci sonar el fil d'àudio): uns quants blocs de silenci. El primer bloc d'un
+        // plugin sovint és lent (memòria, taules) i faria un tall; i n'hi ha que diuen la latència bona després del primer
+        for (int k = 0; k < 8; ++k) { buf.clear(); midi.clear(); inst->processBlock (buf, midi); }
+        buf.clear();
         lat = inst->getLatencySamples();
     }
     ~PluginInsert() override { inst->releaseResources(); }
@@ -49,6 +53,7 @@ public:
 
     std::unique_ptr<juce::AudioPluginInstance> inst;
     double rate;
+    juce::String ident;                                           // PluginDescription::createIdentifierString
 
 private:
     int nch = 2;
@@ -65,6 +70,11 @@ public:
         juce::addDefaultFormatsToManager (formats);
         if (auto xml = settings.getXmlValue ("knownPlugins")) known.recreateFromXml (*xml);
         known.addChangeListener (this);
+        for (const auto& line : juce::StringArray::fromLines (settings.getValue ("pluginLatency")))
+        {
+            const auto f = juce::StringArray::fromTokens (line, "\t", "");
+            if (f.size() == 3) lats[f[0]] = { f[1].getIntValue(), f[2].getDoubleValue() };
+        }
     }
     ~PluginRack() override
     {
@@ -77,6 +87,28 @@ public:
     juce::File deadMansPedal() const { return settings.getFile().getSiblingFile ("plugins_scan.txt"); }
 
     void setRate (double fs) { rate = fs; }
+    double sampleRate() const { return rate; }
+
+    // ---- La latència de cada plugin ----------------------------------------------------------------------
+    // Només se sap quan s'obre: es desa (a la configuració, "pluginLatency") cada vegada que se n'obre un al canal o
+    // quan es mesura (measureLatency). -1: no se sap.
+    double latencyMs (const juce::PluginDescription& d) const
+    {
+        auto it = lats.find (d.createIdentifierString());
+        return it == lats.end() || it->second.rate <= 0 ? -1.0 : 1000.0 * it->second.samples / it->second.rate;
+    }
+    // L'obre (fil de missatges: els de Waves no es deixen obrir des d'un altre fil), l'escalfa com al canal, en llegeix
+    // la latència i el tanca. Torna les mostres (-1: no s'ha pogut obrir).
+    int measureLatency (const juce::PluginDescription& d)
+    {
+        juce::String err;
+        auto inst = formats.createPluginInstance (d, rate, mixer::Engine::kChunk, err);
+        if (inst == nullptr) return -1;
+        PluginInsert p (std::move (inst), rate);
+        noteLatency (d.createIdentifierString(), p.latency());
+        return p.latency();
+    }
+
 
     // Model::state -> el processador d'un insert (nullptr: buit o no s'ha pogut obrir)
     std::shared_ptr<mixer::InsertProcessor> resolve (int stripId, int slot, const wing::JValue& ins)
@@ -101,6 +133,8 @@ public:
         const bool hadEditor = editors.count (uid) > 0;
         editors.erase (uid);                                         // (la finestra era del plugin vell)
         auto p = std::make_shared<PluginInsert> (std::move (inst), rate);
+        p->ident = d.createIdentifierString();
+        noteLatency (p->ident, p->latency());
         plugins[uid] = p;
         (void) stripId; (void) slot;
         if (hadEditor) openEditor (uid);
@@ -132,7 +166,8 @@ public:
     bool latencyChanged()
     {
         bool any = false;
-        for (auto& [uid, p] : plugins) any = p->pollLatency() || any;
+        for (auto& [uid, p] : plugins)
+            if (p->pollLatency()) { any = true; noteLatency (p->ident, p->latency()); }
         return any;
     }
     PluginInsert* find (const std::string& uid) { auto it = plugins.find (uid); return it != plugins.end() ? it->second.get() : nullptr; }
@@ -183,6 +218,19 @@ private:
         std::function<void()> closed;
     };
 
+    void noteLatency (const juce::String& ident, int samples)
+    {
+        if (ident.isEmpty()) return;
+        auto& l = lats[ident];
+        if (l.samples == samples && l.rate == rate) return;
+        l = { samples, rate };
+        juce::StringArray lines;
+        for (const auto& [id, v] : lats) lines.add (id + "\t" + juce::String (v.samples) + "\t" + juce::String (v.rate));
+        settings.setValue ("pluginLatency", lines.joinIntoString ("\n"));      // (es desa en sortir)
+    }
+
+    struct Lat { int samples = -1; double rate = 0.0; };
+    std::map<juce::String, Lat> lats;
     juce::PropertiesFile& settings;
     double rate = 48000.0;
     std::map<std::string, std::shared_ptr<PluginInsert>> plugins;

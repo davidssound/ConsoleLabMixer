@@ -52,7 +52,22 @@ igual als dos costats (0 dB); una d'estèreo, L a L i R a R. Després: MONO, el 
 
 Cada tira en té una (el 1176 (circuit): 31 mostres; els plugins: la que diuen). El motor calcula quan arriba el senyal
 a cada tira i retarda cada envio (i les entrades físiques d'una tira que també rep envios) perquè tot arribi alineat.
-Les sortides físiques s'alineen al senyal que arriba més tard (`Engine::latency()`).
+Les sortides físiques s'alineen al senyal que arriba més tard (`Engine::latency()`). La de cada tira a l'últim pla:
+`Engine::stripLatency (id)` (la interfície la mostra a la caixa INSERTS).
+
+**Sense talls quan la latència canvia.** Abans, un retard que passava de 0 a L començava buit (L mostres de silenci a
+tota la mescla) i un que canviava saltava (clic). Ara:
+
+- Els retards de compensació (`Delay`) treballen sempre, també a 0 mostres (`pass`: si no hi ha retard ni fos, només
+  desen el so i no copien). Així tenen el so d'abans, i quan el retard canvia, fan un fos encreuat del retard vell al
+  nou (`kFadeMs` = 20 ms, corba de cosinus). Capacitat mínima 8192 mostres. Si cal més, se'n fa un de nou que, el
+  primer cop que sona, copia el so i l'estat del vell (`prev`, `seed`).
+- El retard de les entrades físiques només el tenen les tires que reben envios (les altres no l'han de menester mai).
+- Els inserts (`StripDsp::runInserts`): un que entra (o s'encén) deixa passar el sec durant la seva latència (mentre
+  s'omple) i després fon cap al processat; un que s'apaga, fon cap al sec i després ja no es processa. La primera
+  vegada que sona una tira, sense fos. Si se'n treu un d'encès, l'app primer l'apaga i el treu 150 ms després.
+- Prova: "Sense talls quan canvia la latència" (DC: la sortida no es mou; sinus: cap salt). Amb el motor d'abans,
+  la sortida baixava a 0.
 
 ## Fils
 

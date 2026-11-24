@@ -1026,6 +1026,30 @@ private:
 // ============================================================================================================
 // TIRA: la tira oberta, com la pàgina CANAL de la WING
 // ============================================================================================================
+// Una latència (ms) que es posa al dia sola (en vermell si passa de 10 ms: latui, PluginBrowser.h)
+class LatencyLabel : public juce::Component, private juce::Timer
+{
+public:
+    LatencyLabel (std::function<double()> f, juce::String pre = {}) : get (std::move (f)), prefix (std::move (pre))
+    {
+        setInterceptsMouseClicks (false, false);
+        ms = get();
+        startTimerHz (3);
+    }
+    void paint (juce::Graphics& g) override
+    {
+        g.setColour (latui::colour (ms));
+        g.setFont (font (11.0f, ms > latui::kRedMs));
+        g.drawText (prefix + latui::text (ms), getLocalBounds(), juce::Justification::centredRight);
+    }
+
+private:
+    void timerCallback() override { const double v = get(); if (v != ms) { ms = v; repaint(); } }
+    std::function<double()> get;
+    juce::String prefix;
+    double ms = -1.0;
+};
+
 class StripPage : public Page
 {
 public:
@@ -1346,7 +1370,7 @@ private:
     void rebuild()
     {
         bound.clear(); comps.clear();
-        for (auto* g : { &gIn, &gGateHead, &gGate, &gEqHead, &gEq, &gDynHead, &gDyn, &gSend, &gIns, &gInsAdd, &gFader, &gBus }) g->clear();
+        for (auto* g : { &gIn, &gGateHead, &gGate, &gEqHead, &gEq, &gDynHead, &gDyn, &gSend, &gIns, &gInsAdd, &gFader, &gBus, &gInsLat, &gInsTotal }) g->clear();
         addSendBox = addPluginBtn = addFxBtn = busModeBox = nullptr;
         for (auto* c : std::initializer_list<juce::Component*> { &gateGraph, &dynGraph, &eqGraph, &fader, &stereoBtn }) removeChildComponent (c);
         insNote.clear();
@@ -1466,6 +1490,14 @@ private:
                     name->onClick = [this, uid] { ses.rack->openEditor (uid); };
                     own (std::move (name), gIns);
                 }
+                // la seva latència (un efecte nostre: 0; un plugin: la que diu, a la freqüència de la targeta)
+                const bool isFx = ses.model.getText (id, p + "/type") == "fx";
+                own (std::make_unique<LatencyLabel> ([this, uid, isFx]
+                {
+                    if (isFx) return 0.0;
+                    const auto* pl = ses.rack->find (uid);
+                    return pl != nullptr && pl->rate > 0 ? 1000.0 * pl->latency() / pl->rate : -1.0;
+                }), gInsLat);
                 auto up = std::make_unique<juce::TextButton> (U ("▲"));
                 up->setTooltip (U ("Abans (l'ordre dels inserts)"));
                 up->setEnabled (k > 0);
@@ -1473,9 +1505,15 @@ private:
                 own (std::move (up), gIns);
                 auto rm = std::make_unique<juce::TextButton> (U ("×"));
                 rm->setTooltip (U ("Treu-lo"));
-                rm->onClick = [this, id, k] { juce::MessageManager::callAsync ([this, id, k] { ses.model.removeInsert (id, k); ses.changed(); }); };
+                rm->onClick = [this, id, k, uid] { juce::MessageManager::callAsync ([this, id, k, uid] { removeInsertSoftly (id, k, uid); }); };
                 own (std::move (rm), gIns);
             }
+            // la latència del canal (GATE / COMP i inserts encesos), al títol
+            own (std::make_unique<LatencyLabel> ([this, id]
+            {
+                const double fs = ses.engine.sampleRate();
+                return fs > 0 ? 1000.0 * ses.engine.stripLatency (id) / fs : 0.0;
+            }, U ("latència del canal: ")), gInsTotal);
             {
                 auto add = std::make_unique<juce::TextButton> ("+ PLUGIN");
                 add->onClick = [this, id] { pluginMenu (id); };
@@ -1574,6 +1612,29 @@ private:
             if (ses.model.addFxInsert (id, uid, wing::fxLibrary()[(size_t) r - 1].code) < 0) return;
             ses.changed();
             if (ses.openFx) ses.openFx (id, uid);
+        });
+    }
+
+    // Treu un insert sense clic: si és encès, primer l'apaga (el motor el fon cap al sec, kFadeMs) i el treu una mica
+    // després (pel uid: mentrestant l'ordre pot haver canviat)
+    void removeInsertSoftly (int id, int k, const std::string& uid)
+    {
+        const std::string p = "ins/" + std::to_string (k);
+        if (uid.empty() || ! ses.model.getFlag (id, p + "/on"))
+        {
+            ses.model.removeInsert (id, k);
+            ses.changed();
+            return;
+        }
+        ses.model.setFlag (id, p + "/on", false);
+        ses.changed();
+        juce::Component::SafePointer<StripPage> sp (this);
+        juce::Timer::callAfterDelay (150, [sp, id, uid]
+        {
+            if (sp == nullptr) return;
+            auto& m = sp->ses.model;
+            for (int j = 0; j < m.insertCount (id); ++j)
+                if (m.getText (id, "ins/" + std::to_string (j) + "/uid") == uid) { m.removeInsert (id, j); sp->ses.changed(); return; }
         });
     }
 
@@ -1691,8 +1752,9 @@ private:
             if (addSendBox != nullptr)
                 addSendBox->setBounds (juce::Rectangle<int> (a.getX() + (n % cols) * cellW, a.getY() + (n / cols) * cellH, std::min (a.getWidth(), cellW * 2 - 6), 24));
         }
-        // INSERTS: una fila per plugin (ON, nom, ▲, ×) i el "+"
+        // INSERTS: una fila per plugin (ON, nom, latència, ▲, ×) i el "+"; la latència del canal, al títol
         {
+            if (! gInsTotal.empty()) gInsTotal[0]->setBounds (boxIns.reduced (8, 5).removeFromTop (16).removeFromRight (200));
             auto a = boxIns.reduced (8).withTrimmedTop (24);
             const int n = gIns.empty() ? 0 : (int) (gIns.size() - 1) / 4;
             for (int k = 0; k < n; ++k)
@@ -1705,6 +1767,7 @@ private:
                 row.removeFromRight (2);
                 gIns[(size_t) k * 4 + 2]->setBounds (row.removeFromRight (26));
                 row.removeFromRight (4);
+                if ((size_t) k < gInsLat.size()) { gInsLat[(size_t) k]->setBounds (row.removeFromRight (58)); row.removeFromRight (6); }
                 gIns[(size_t) k * 4 + 1]->setBounds (row);
             }
             {
@@ -1750,7 +1813,7 @@ private:
     mixer::DynSlotCfg gateCfg, dynCfg;
     std::vector<std::unique_ptr<juce::Component>> comps;
     std::vector<Bound*> bound;
-    std::vector<juce::Component*> gIn, gGateHead, gGate, gEqHead, gEq, gDynHead, gDyn, gSend, gIns, gInsAdd, gFader, gBus;
+    std::vector<juce::Component*> gIn, gGateHead, gGate, gEqHead, gEq, gDynHead, gDyn, gSend, gIns, gInsAdd, gFader, gBus, gInsLat, gInsTotal;
     juce::Component* addSendBox = nullptr;
     juce::Component* addPluginBtn = nullptr;
     juce::Component* addFxBtn = nullptr;
@@ -2094,6 +2157,63 @@ private:
 // ============================================================================================================
 // MONITOR (a la barra de dalt): SOLO (s'encén si n'hi ha algun; clic: els treu), DIM, el nivell, el mesurador i on surt
 // ============================================================================================================
+// LATÈNCIA (a la barra de dalt): el total de l'entrada a la sortida i, a sota, de què surt: la targeta (entrada i
+// sortida, cadascuna amb el seu buffer, la latència del dispositiu i el marge de seguretat; amb dues targetes
+// diferents, JUCE hi afegeix un buffer per sincronitzar-les) i el mesclador (plugins, 1176 i la compensació).
+// En vermell si passa de 10 ms. (--latency-info: la de la targeta de la configuració, sense obrir el mesclador.)
+class LatencyBar : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    explicit LatencyBar (Session& s) : ses (s) {}
+    void tick()
+    {
+        const double fs = ses.engine.sampleRate();
+        const double mix = fs > 0 ? 1000.0 * ses.engine.latency() / fs : 0.0;
+        double cardIn = -1.0, cardOut = -1.0;
+        if (auto* d = ses.dm.getCurrentAudioDevice())
+            if (const double r = d->getCurrentSampleRate(); r > 0)
+            {
+                cardIn = 1000.0 * d->getInputLatencyInSamples() / r;
+                cardOut = 1000.0 * d->getOutputLatencyInSamples() / r;
+            }
+        if (mix == mixMs && cardIn == inMs && cardOut == outMs) return;
+        mixMs = mix; inMs = cardIn; outMs = cardOut;
+        setTooltip (cardIn < 0.0 ? U ("Sense targeta. Mesclador (plugins i compensació): ") + latui::text (mixMs)
+                                 : U ("De l'entrada a la sortida: ") + latui::text (total()) + U ("\nTargeta: entrada ") + latui::text (inMs)
+                                       + U (" + sortida ") + latui::text (outMs) + U (" (amb el buffer)\nMesclador (plugins, 1176 i compensació): ")
+                                       + latui::text (mixMs));
+        repaint();
+    }
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat();
+        g.setColour (panel);
+        g.fillRoundedRectangle (r, 4.0f);
+        auto a = getLocalBounds().reduced (8, 2);
+        auto top = a.removeFromTop (a.getHeight() / 2 + 1);
+        const double main = inMs < 0.0 ? mixMs : total();
+        g.setColour (dimText);
+        g.setFont (font (10.0f, true));
+        g.drawText (U ("LATÈNCIA"), top, juce::Justification::centredLeft);
+        g.setColour (main > latui::kRedMs ? meterClip : text);
+        g.setFont (font (13.0f, true));
+        g.drawText (latui::text (main), top, juce::Justification::centredRight);
+        // a sota, de què surt: la targeta (entrada + sortida, amb el buffer) i el mesclador
+        g.setColour (latui::colour (mixMs));
+        g.setFont (font (10.0f, mixMs > latui::kRedMs));
+        g.drawText (U ("plugins ") + latui::text (mixMs), a, juce::Justification::centredRight);
+        const double card = inMs < 0.0 ? -1.0 : inMs + outMs;
+        g.setColour (latui::colour (card));
+        g.setFont (font (10.0f, card > latui::kRedMs));
+        g.drawText (U ("targeta ") + latui::text (card), a, juce::Justification::centredLeft);
+    }
+
+private:
+    double total() const { return inMs + outMs + mixMs; }
+    Session& ses;
+    double mixMs = -1.0, inMs = -2.0, outMs = -2.0;
+};
+
 class MonitorBar : public juce::Component
 {
 public:
@@ -2193,6 +2313,8 @@ public:
         }
         addAndMakeVisible (cpu);
         addAndMakeVisible (mon);
+        addAndMakeVisible (lat);
+        tips.setLookAndFeel (&laf);
         ses.onChanged = [this] { pendingSync = true; };
         // la finestra d'un efecte nostre (una per efecte; si ja és oberta, al davant)
         ses.openFx = [this] (int strip, const std::string& uid)
@@ -2203,7 +2325,7 @@ public:
         setPage (0);
         startTimerHz (30);
     }
-    ~MixerView() override { stopTimer(); ses.onChanged = nullptr; ses.openFx = nullptr; fxWindows.clear(); setLookAndFeel (nullptr); }
+    ~MixerView() override { stopTimer(); ses.onChanged = nullptr; ses.openFx = nullptr; fxWindows.clear(); tips.setLookAndFeel (nullptr); setLookAndFeel (nullptr); }
 
     void setPage (int k)
     {
@@ -2225,7 +2347,7 @@ public:
         g.setColour (dimText); g.setFont (font (11.0f));
         g.drawText (ses.sceneName() + (ses.unsaved ? U ("  (canvis sense desar)") : juce::String()) + U ("   ·   ") + juce::String ((int) ses.model.stripIds().size()) + " canals"
                     + U ("   ·   ") + juce::String (ses.sampleRate() / 1000.0, 1) + " kHz",
-                    92, 4, std::max (100, mon.getX() - 100), 26, juce::Justification::centredLeft);
+                    92, 4, std::max (100, lat.getX() - 100), 26, juce::Justification::centredLeft);
     }
     void resized() override
     {
@@ -2233,6 +2355,7 @@ public:
         auto top = r.removeFromTop (34);
         cpu.setBounds (top.removeFromRight (290).reduced (6, 3));
         mon.setBounds (top.removeFromRight (360).reduced (6, 3));
+        lat.setBounds (top.removeFromRight (200).reduced (6, 3));
         auto tabRow = r.removeFromTop (34).reduced (10, 3);
         for (int k = 0; k < 3; ++k) { tabs[k].setBounds (tabRow.removeFromLeft (106)); tabRow.removeFromLeft (4); }
         for (auto it = addButtons.rbegin(); it != addButtons.rend(); ++it) { (*it)->setBounds (tabRow.removeFromRight (96)); tabRow.removeFromRight (4); }
@@ -2242,15 +2365,18 @@ public:
 private:
     void timerCallback() override
     {
-        if (pendingSync) { pendingSync = false; pages[(size_t) page]->sync(); mon.refresh(); repaint (0, 0, mon.getX(), 34); }
+        if (pendingSync) { pendingSync = false; pages[(size_t) page]->sync(); mon.refresh(); repaint (0, 0, lat.getX(), 34); }
         pages[(size_t) page]->tick();
         mon.tick();
+        lat.tick();
     }
 
     Session& ses;
     m32ui::LookAndFeel laf;
     CpuMeter cpu;
     MonitorBar mon;
+    LatencyBar lat { ses };
+    juce::TooltipWindow tips { nullptr, 600 };                // (sense, cap setTooltip de l'app no sortia)
     std::map<std::string, std::unique_ptr<FxWindow>> fxWindows;
     juce::TextButton tabs[3];
     std::vector<std::unique_ptr<Page>> pages;
@@ -2273,7 +2399,7 @@ public:
     bool moreThanOneInstanceAllowed() override
     {
         const auto p = getCommandLineParameters();
-        return p.contains ("--shot") || p.contains ("--plugin-selftest") || p.contains ("--scan-test");
+        return p.contains ("--shot") || p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info");
     }
 
     void initialise (const juce::String& cmd) override
@@ -2287,6 +2413,8 @@ public:
         // --scan-test [VST3|AU]: la cerca de plugins de la finestra, sencera i amb una llista nova (en una carpeta
         // temporal: no toca la de l'app); quan acaba, escriu el registre i surt
         if (const int st = args.indexOf ("--scan-test"); st >= 0) { scanTest (args[st + 1].unquoted()); return; }
+        // --latency-info: obre la targeta de la configuració i diu la latència que dona (entrada, sortida, buffer)
+        if (args.contains ("--latency-info")) { latencyInfo(); quit(); return; }
         ses = std::make_unique<Session>();
         window = std::make_unique<Window> (*ses);
        #if JUCE_MAC
@@ -2499,6 +2627,23 @@ private:
     }
 
     // Prova dels plugins: els AU d'Apple (sempre hi són al Mac). Escriu el resultat i torna si tot és correcte.
+    void latencyInfo()
+    {
+        juce::PropertiesFile::Options po;
+        po.applicationName = "Console Lab Mixer"; po.folderName = "Console Lab Mixer"; po.filenameSuffix = "settings";
+        po.osxLibrarySubFolder = "Application Support";
+        juce::PropertiesFile props (po);
+        juce::AudioDeviceManager dm;
+        auto xml = props.getXmlValue ("audioDevice");
+        const auto err = dm.initialise (mixer::Engine::kMaxPhys, mixer::Engine::kMaxPhys, xml.get(), true);
+        auto* d = dm.getCurrentAudioDevice();
+        if (d == nullptr) { std::printf ("Sense targeta: %s\n", err.toRawUTF8()); return; }
+        const double r = d->getCurrentSampleRate();
+        const int in = d->getInputLatencyInSamples(), out = d->getOutputLatencyInSamples(), buf = d->getCurrentBufferSizeSamples();
+        std::printf ("%s  %.0f Hz  buffer %d\n", d->getName().toRawUTF8(), r, buf);
+        std::printf ("entrada %d mostres (%.2f ms), sortida %d mostres (%.2f ms): total %.2f ms\n", in, 1000.0 * in / r, out, 1000.0 * out / r, 1000.0 * (in + out) / r);
+    }
+
     void scanTest (const juce::String& only)
     {
         const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clmixer_scan_test");
@@ -2586,6 +2731,12 @@ private:
         check (s.engine.latency() == lat, U ("latència del pla = la del plugin (") + juce::String (lat) + " mostres)");
         check (std::abs (L[(size_t) pl]) > 0.2f && pl == 10 + lat, "el so passa pel plugin i el main arriba alineat (pic a " + juce::String (pl) + ", " + juce::String (L[(size_t) pl], 3) + ")");
         check (pd == pl, "la sortida directa del canal 2 (sense plugin) s'alinea amb el main (pic a " + juce::String (pd) + ")");
+        // la latència es recorda per al cercador; i se'n pot mesurar un sense posar-lo al canal
+        check (std::abs (s.rack->latencyMs (limiter) - 1000.0 * lat / 48000.0) < 1e-6 && s.engine.stripLatency (ch1) == lat,
+               U ("la latència es recorda (cercador: ") + latui::text (s.rack->latencyMs (limiter)) + U ("; canal 1: ") + juce::String (s.engine.stripLatency (ch1)) + " mostres)");
+        const int ld = s.rack->measureLatency (delay);
+        check (ld >= 0 && std::abs (s.rack->latencyMs (delay) - 1000.0 * ld / 48000.0) < 1e-6,
+               U ("mesurar la latència sense posar-lo al canal (AUDelay: ") + juce::String (ld) + " mostres)");
         // l'estat es desa a l'escena i es torna a obrir
         s.rack->captureStates (m);
         const std::string scene = m.save();
