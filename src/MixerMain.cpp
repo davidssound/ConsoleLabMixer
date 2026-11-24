@@ -15,6 +15,7 @@
 #include "WingLook.h"
 #include "PluginRack.h"
 #include "PluginScan.h"
+#include "PluginBrowser.h"
 #if JUCE_MAC
  #include <pthread.h>
  #include <sys/qos.h>
@@ -550,10 +551,20 @@ public:
         orderBtn.onClick = [this] { ordering = orderBtn.getToggleState(); updateHint(); content.repaint(); for (auto& c : strips) c->repaint(); };
         addAndMakeVisible (orderBtn);
         // SOF (Sends On Fader): tria un bus (també els subgrups) o una matriu; els faders passen a ser els seus envios
-        sofBox.setTextWhenNothingSelected (U ("SOF: —"));
-        sofBox.setTooltip (U ("SOF (Sends On Fader): tria un bus o una matriu i els faders de la pàgina fan els envios que hi van. "
+        // (el botó SOF l'encén o l'apaga amb el bus triat al desplegable; canviar el bus amb el SOF encès hi salta)
+        sofBtn.setClickingTogglesState (false);
+        sofBtn.setTooltip (U ("SOF (Sends On Fader): els faders de la pàgina fan els envios al bus o la matriu del desplegable. "
                               "En un subgrup, els faders queden bloquejats i només s'encén o s'apaga l'envio."));
-        sofBox.onChange = [this] { if (! updatingSof) setSof (sofBox.getSelectedId() > 1 ? sofBox.getSelectedId() - 2 : -1); };
+        sofBtn.onClick = [this] { setSof (sof >= 0 ? -1 : sofChoice); };
+        addAndMakeVisible (sofBtn);
+        sofBox.setTextWhenNoChoicesAvailable (U ("(cap bus ni matriu)"));
+        sofBox.setTooltip (U ("El bus, subgrup o matriu del SOF"));
+        sofBox.onChange = [this]
+        {
+            if (updatingSof || sofBox.getSelectedId() <= 0) return;
+            sofChoice = sofBox.getSelectedId();
+            if (sof >= 0) setSof (sofChoice); else fillSofBox();
+        };
         addAndMakeVisible (sofBox);
         updateHint();
         hint.setFont (font (11.0f)); hint.setColour (juce::Label::textColourId, dimText);
@@ -572,7 +583,9 @@ public:
         row.removeFromLeft (8);
         orderBtn.setBounds (row.removeFromLeft (96));
         row.removeFromLeft (8);
-        sofBox.setBounds (row.removeFromLeft (200));
+        sofBtn.setBounds (row.removeFromLeft (64));
+        row.removeFromLeft (4);
+        sofBox.setBounds (row.removeFromLeft (190));
         row.removeFromLeft (8);
         hint.setBounds (row);
         r.removeFromTop (4);
@@ -618,32 +631,43 @@ public:
     void setSof (int target)
     {
         sof = target;
+        if (target >= 0) sofChoice = target;
         fillSofBox();
         updateHint();
         for (auto& c : strips) c->refresh();
     }
-    // El selector del SOF: "—" i els busos (els subgrups, marcats) i les matrius. (id del desplegable = id de la tira + 2)
+    // El desplegable del SOF: els busos (els subgrups, marcats) i les matrius (id del desplegable = id de la tira). El
+    // botó SOF, encès si n'hi ha un d'actiu, del color del bus.
     void fillSofBox()
     {
         updatingSof = true;
         std::string sig;
+        std::vector<int> targets;
         for (int id : ses.model.stripIds())
-            if (const Kind k = ses.model.kind (id); k == Kind::Bus || k == Kind::Matrix) sig += std::to_string (id) + ses.model.name (id) + ses.model.getText (id, "mode") + ",";
+            if (const Kind k = ses.model.kind (id); k == Kind::Bus || k == Kind::Matrix)
+            {
+                targets.push_back (id);
+                sig += std::to_string (id) + ses.model.name (id) + ses.model.getText (id, "mode") + ",";
+            }
         if (sig != sofSig)
         {
             sofSig = sig;
             sofBox.clear (juce::dontSendNotification);
-            sofBox.addItem (U ("SOF: — (faders normals)"), 1);
-            for (int id : ses.model.stripIds())
+            for (int id : targets)
             {
                 const Kind k = ses.model.kind (id);
-                if (k != Kind::Bus && k != Kind::Matrix) continue;
                 const bool sub = k == Kind::Bus && ses.model.getText (id, "mode") == "sub";
-                sofBox.addItem (U ("SOF: ") + S (ses.model.name (id)) + (sub ? U ("  (subgrup)") : k == Kind::Matrix ? U ("  (matriu)") : juce::String()), id + 2);
+                sofBox.addItem (S (ses.model.name (id)) + (sub ? U ("  (subgrup)") : k == Kind::Matrix ? U ("  (matriu)") : juce::String()), id);
             }
         }
-        sofBox.setSelectedId (sof >= 0 ? sof + 2 : 1, juce::dontSendNotification);
-        sofBox.setColour (juce::ComboBox::backgroundColourId, sof >= 0 ? kindColour (ses.model.kind (sof)).withAlpha (0.45f) : panel);
+        if (std::find (targets.begin(), targets.end(), sofChoice) == targets.end()) sofChoice = targets.empty() ? -1 : targets.front();
+        sofBox.setSelectedId (sofChoice > 0 ? sofChoice : 0, juce::dontSendNotification);
+        const auto c = sofChoice > 0 ? kindColour (ses.model.kind (sofChoice)) : wingAccent;
+        styleToggle (sofBtn, c);
+        sofBtn.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
+        sofBtn.setToggleState (sof >= 0, juce::dontSendNotification);
+        sofBtn.setEnabled (sofChoice > 0);
+        sofBox.setColour (juce::ComboBox::backgroundColourId, sof >= 0 ? c.withAlpha (0.45f) : panel);
         updatingSof = false;
     }
     void setOrdering (bool on) { orderBtn.setToggleState (on, juce::dontSendNotification); ordering = on; updateHint(); for (auto& c : strips) c->repaint(); }
@@ -663,7 +687,7 @@ private:
         {
             const bool sub = ses.model.kind (sof) == Kind::Bus && ses.model.getText (sof, "mode") == "sub";
             hint.setText (sub ? U ("SOF ") + S (ses.model.name (sof)) + U (" (subgrup): el botó de sota encén o apaga l'envio; el fader és el del canal (bloquejat).")
-                              : U ("SOF ") + S (ses.model.name (sof)) + U (": els faders són els envios; el botó de sota els encén, apaga o crea (a -oo)."),
+                              : U ("SOF ") + S (ses.model.name (sof)) + U (": els faders són els envios; el botó de sota els encén, apaga o crea (a -oo). Torna a prémer SOF per acabar."),
                           juce::dontSendNotification);
             hint.setColour (juce::Label::textColourId, kindColour (ses.model.kind (sof)));
             return;
@@ -987,7 +1011,8 @@ private:
     juce::TextButton bankBtn[NumBanks];
     juce::TextButton orderBtn { "ORDENA" };
     bool ordering = false;
-    int sof = -1;
+    int sof = -1, sofChoice = -1;                            // el SOF actiu (-1: cap) i el bus triat al desplegable
+    juce::TextButton sofBtn { "SOF" };
     juce::ComboBox sofBox;
     std::string sofSig;
     bool updatingSof = false;
@@ -1552,19 +1577,19 @@ private:
         });
     }
 
+    // "+ PLUGIN": la finestra amb la cerca, els fabricants i els plugins (PluginBrowser.h). Una sola; si ja és oberta,
+    // passa a ser per a aquest canal.
     void pluginMenu (int id)
     {
-        juce::PopupMenu m;
-        auto types = ses.rack->known.getTypes();
-        if (types.isEmpty()) m.addItem (1, U ("No hi ha plugins: Configuració → Cerca plugins..."), false);
-        else juce::KnownPluginList::addToMenu (m, types, juce::KnownPluginList::sortByManufacturer);
-        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (addPluginBtn), [this, id, types] (int r)
-        {
-            const int k = juce::KnownPluginList::getIndexChosenByMenu (types, r);
-            if (k < 0) return;
-            ses.model.addInsert (id, PluginRack::fieldsFor (types.getReference (k)));
-            ses.changed();
-        });
+        browser.reset();
+        browser = std::make_unique<PluginBrowserWindow> (U ("Afegeix un plugin  ·  ") + S (ses.model.name (id)), *ses.rack, *ses.settings,
+            [this, id] (const juce::PluginDescription& d)
+            {
+                ses.model.addInsert (id, PluginRack::fieldsFor (d));
+                ses.changed();
+                juce::MessageManager::callAsync ([this] { browser.reset(); });
+            },
+            [this] { juce::MessageManager::callAsync ([this] { browser.reset(); }); });
     }
 
     // ---- Disposició ---------------------------------------------------------------------------------------
@@ -1735,6 +1760,7 @@ private:
     std::string built, comboSig;
     float hold = 0, holdR = 0, inLevel = 0, dynGr = 0, gateGr = 0;
     bool updating = false;
+    std::unique_ptr<PluginBrowserWindow> browser;              // (l'últim: es tanca abans que la resta)
 };
 
 // ============================================================================================================
@@ -2247,7 +2273,7 @@ public:
     bool moreThanOneInstanceAllowed() override
     {
         const auto p = getCommandLineParameters();
-        return p.contains ("--shot") || p.contains ("--plugin-selftest");
+        return p.contains ("--shot") || p.contains ("--plugin-selftest") || p.contains ("--scan-test");
     }
 
     void initialise (const juce::String& cmd) override
@@ -2258,6 +2284,9 @@ public:
         if (k >= 0) { shots (juce::File::getCurrentWorkingDirectory().getChildFile (args[k + 1].unquoted())); quit(); return; }
         // --plugin-selftest: obre plugins AU del sistema com a inserts i comprova el so, la latència i l'estat
         if (args.contains ("--plugin-selftest")) { setApplicationReturnValue (pluginSelftest() ? 0 : 1); quit(); return; }
+        // --scan-test [VST3|AU]: la cerca de plugins de la finestra, sencera i amb una llista nova (en una carpeta
+        // temporal: no toca la de l'app); quan acaba, escriu el registre i surt
+        if (const int st = args.indexOf ("--scan-test"); st >= 0) { scanTest (args[st + 1].unquoted()); return; }
         ses = std::make_unique<Session>();
         window = std::make_unique<Window> (*ses);
        #if JUCE_MAC
@@ -2273,6 +2302,9 @@ public:
        #endif
         scanWindow = nullptr;
         pluginWindow = nullptr;
+        testWin = nullptr;
+        testRack = nullptr;
+        testProps = nullptr;
         window = nullptr;
         ses = nullptr;
     }
@@ -2287,7 +2319,7 @@ public:
             m.addItem (1, U ("Escena nova"));
             m.addItem (2, U ("Obre..."));
             m.addSeparator();
-            m.addItem (3, "Desa", ses->currentFile.existsAsFile());
+            m.addItem (3, "Desa");                                   // (sense fitxer: com "Desa com a...")
             m.addItem (4, "Desa com a...");
         }
         else if (idx == 1)
@@ -2328,12 +2360,8 @@ public:
                 chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
                                       [this] (const juce::FileChooser& fc) { if (fc.getResult().existsAsFile()) ses->open (fc.getResult()); });
                 break;
-            case 3: if (s.currentFile.existsAsFile()) s.saveTo (s.currentFile); break;
-            case 4:
-                chooser = std::make_unique<juce::FileChooser> ("Desa l'escena", s.currentFile.existsAsFile() ? s.currentFile : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("escena.clmix"), "*.clmix");
-                chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
-                                      [this] (const juce::FileChooser& fc) { auto f = fc.getResult(); if (f != juce::File()) ses->saveTo (f.withFileExtension (".clmix")); });
-                break;
+            case 3: if (s.currentFile.existsAsFile()) s.saveTo (s.currentFile); else saveAs(); break;   // (escena nova o fitxer esborrat)
+            case 4: saveAs(); break;
             case 10: s.selected = s.model.addStrip (Kind::Channel, false); revealNew(); s.changed(); break;
             case 11: s.selected = s.model.addStrip (Kind::Channel, true); revealNew(); s.changed(); break;
             case 12: s.selected = s.model.addStrip (Kind::Bus, true); revealNew(); s.changed(); break;
@@ -2369,7 +2397,7 @@ public:
             }
             case 22:
             {
-                // La cerca pròpia: en un fil a part, dient per on va (vegeu PluginScan.h)
+                // La cerca pròpia: un fitxer cada vegada al fil de missatges (com el FxProbe), dient per on va (vegeu PluginScan.h)
                 if (scanWindow != nullptr) { scanWindow->toFront (true); break; }
                 if (pluginWindow != nullptr) pluginWindow = nullptr;
                 scanWindow = std::make_unique<PluginScanWindow> (*s.rack, [this] { ses->changed(); },
@@ -2381,6 +2409,13 @@ public:
     }
 
 private:
+    void saveAs()
+    {
+        Session& s = *ses;
+        chooser = std::make_unique<juce::FileChooser> ("Desa l'escena", s.currentFile.existsAsFile() ? s.currentFile : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("escena.clmix"), "*.clmix");
+        chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
+                              [this] (const juce::FileChooser& fc) { auto f = fc.getResult(); if (f != juce::File()) ses->saveTo (f.withFileExtension (".clmix")); });
+    }
     void revealNew() { if (window != nullptr) if (auto* v = dynamic_cast<MixerView*> (window->getContentComponent())) v->revealNew(); }
 
     void shots (const juce::File& dir)
@@ -2441,6 +2476,18 @@ private:
             juce::FileOutputStream out (f);
             juce::PNGImageFormat().writeImageToStream (fe.createComponentSnapshot (fe.getLocalBounds(), true, 1.0f), out);
         }
+        for (const char* q : { "", "pro q" })                              // "+ PLUGIN": la llista sencera i una cerca
+        {
+            juce::PropertiesFile::Options po;                             // (una còpia: no toca els recents de l'app)
+            juce::PropertiesFile tmp (juce::File::createTempFile ("settings"), po);
+            PluginBrowser pb (*s.rack, tmp, {}, {});
+            pb.setSize (820, 560);
+            pb.setSearch (q);
+            juce::File f = dir.getChildFile (*q != 0 ? "mixer_plugins_cerca.png" : "mixer_plugins.png");
+            f.deleteFile();
+            juce::FileOutputStream out (f);
+            juce::PNGImageFormat().writeImageToStream (pb.createComponentSnapshot (pb.getLocalBounds(), true, 1.0f), out);
+        }
         {
             PluginScanView sv (*s.rack, {});                              // (sense cercar: només l'aspecte)
             sv.setSize (820, 560);
@@ -2452,6 +2499,34 @@ private:
     }
 
     // Prova dels plugins: els AU d'Apple (sempre hi són al Mac). Escriu el resultat i torna si tot és correcte.
+    void scanTest (const juce::String& only)
+    {
+        const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clmixer_scan_test");
+        dir.deleteRecursively();
+        dir.createDirectory();
+        juce::PropertiesFile::Options po;
+        testProps = std::make_unique<juce::PropertiesFile> (dir.getChildFile ("prova.settings"), po);
+        testRack = std::make_unique<PluginRack> (*testProps);
+        auto* view = new PluginScanView (*testRack, {});
+        view->onFinishedText = [this] (const juce::String& text)
+        {
+            std::printf ("%s\n", text.toRawUTF8());
+            std::fflush (stdout);
+            setApplicationReturnValue (testRack->known.getNumTypes() > 0 ? 0 : 1);
+            quit();
+        };
+        view->setSize (820, 560);
+        testWin = std::make_unique<juce::DocumentWindow> ("Cerca (prova)", wingui::bg, 0);
+        testWin->setUsingNativeTitleBar (true);
+        testWin->setContentOwned (view, true);
+        testWin->centreWithSize (820, 560);
+        testWin->setVisible (true);
+        view->autoStart (only.isNotEmpty() && ! only.startsWith ("-") ? juce::StringArray (only) : juce::StringArray());
+    }
+    std::unique_ptr<juce::PropertiesFile> testProps;
+    std::unique_ptr<PluginRack> testRack;
+    std::unique_ptr<juce::DocumentWindow> testWin;
+
     bool pluginSelftest()
     {
         int fails = 0;

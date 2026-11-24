@@ -17,11 +17,11 @@ els circuits del LA-2A i el 1176).
   envios: abans del fader, després, o com a **subgrup** (després del fader i del pan del canal, a 0 dB: sense nivell,
   només ON). A les cel·les dels envios cap a un bus hi surt el mode del bus. Les escenes d'abans: el mode surt dels
   envios que ja hi arribaven.
-- **SOF (Sends On Fader):** a la pàgina CANALS, el selector **SOF** (al costat d'ORDENA) tria un bus, un subgrup o una
-  matriu. Els faders de la pàgina passen a ser els nivells dels envios cap allà (en el seu color), i sota cada fader hi
-  ha un botó amb el nom del bus: encén o apaga l'envio, o el crea si encara no n'hi ha (a -oo). En un **subgrup**, els
-  faders queden bloquejats (són els dels canals) i només es fa servir el botó. El fader del bus o la matriu continua
-  sent el seu. "SOF: —" torna als faders normals.
+- **SOF (Sends On Fader):** a la pàgina CANALS, el botó **SOF** (al costat d'ORDENA) i el desplegable del bus, subgrup
+  o matriu. Amb SOF encès, els faders de la pàgina són els nivells dels envios cap allà (en el seu color), i sota cada
+  fader hi ha un botó amb el nom del bus: encén o apaga l'envio, o el crea si encara no n'hi ha (a -oo). En un
+  **subgrup**, els faders queden bloquejats (són els dels canals) i només es fa servir el botó. El fader del bus o la
+  matriu continua sent el seu. Canviar el desplegable amb el SOF encès hi salta; tornar a prémer SOF, faders normals.
 - **Els envios nous neixen a -oo** (des de "+ Envia a..." o des del SOF): els puges tu. (L'envio al main que es crea
   amb cada canal nou va a 0 dB.)
 - **Copiar i enganxar GATE, EQ i COMP:** a la pàgina CANAL, les icones de dalt a la dreta de cada caixa. Copiar desa
@@ -34,11 +34,18 @@ els circuits del LA-2A i el 1176).
   - **+ EFECTE:** els efectes de Console Lab, els 63 del rack de la WING (reverbs, delays, modulació, pitch,
     excitadors, subharmònics, amplificadors, EQ, dinàmica, channel strips), per famílies. Clic al nom: la finestra amb
     els paràmetres i el MIX (sec / processat). Sonen amb el mateix motor que l'emulació de la WING.
-  - **+ PLUGIN:** plugins VST3 / AU. Clic al nom: la finestra del plugin. L'estat de cada plugin es desa a l'escena.
-  - **Configuració → Cerca plugins...:** cerca en un fil a part (la finestra no es glaça) i diu per on va: el nom de
-    cada plugin o fitxer, quanta estona hi porta i què hi ha trobat. Un paquet VST3 com les WaveShell de Waves en porta
-    centenars i els obre tots en una sola passada: la llista surt quan acaba (en AU, cada plugin de Waves surt per
-    separat). Els que es van penjar l'última vegada queden apartats; es poden tornar a provar. **Configuració → Llista
+  - **+ PLUGIN:** plugins VST3 / AU. S'obre una finestra amb la **cerca** a dalt (escriu-hi part del nom, del
+    fabricant o de la categoria: "pro q", "waves reverb"...), els **fabricants** a l'esquerra (Tots, ★ Recents i cada
+    fabricant, amb quants n'hi ha) i els **plugins** a la dreta (fabricant, categoria i format). Doble clic, Retorn o
+    Afegeix: el posa al canal. Amb el teclat: escriu, ↑ ↓ i Retorn; Esc tanca. Si tens VST3 i AU, es pot triar el
+    format. Recorda el fabricant, el format i els últims plugins fets servir. Clic al nom d'un insert: la finestra del
+    plugin. L'estat de cada plugin es desa a l'escena.
+  - **Configuració → Cerca plugins...:** diu per on va: el nom de cada plugin o fitxer abans d'obrir-lo, i després
+    què hi ha trobat i quant ha trigat. Obre un fitxer cada vegada al fil principal, com el FxProbe: els de Waves (les
+    WaveShell en VST3) creen una finestra mentre s'obren i, des d'un altre fil, es pengen o peten. Entre fitxer i fitxer
+    la finestra respon (Atura); mentre n'obre un de gros, es queda quieta una estona (el so continua). Una WaveShell en
+    porta centenars i els diu tots quan acaba (en AU, cada plugin de Waves surt per separat). Els que es van penjar
+    l'última vegada queden apartats; es poden tornar a provar. **Configuració → Llista
     de plugins...:** la llista de JUCE (treure'n, ordenar...).
 - **Solo i monitor:** botó **SOLO** a cada tira (pàgines CANALS i CANAL). El monitor (cascos, falca de l'operador)
   escolta la suma dels solos o, si no n'hi ha cap, la seva font (el main). Els canals fan el solo en **PFL**
@@ -62,7 +69,8 @@ els circuits del LA-2A i el 1176).
   **ORDENA** a CANALS i arrossega el nom d'un canal dins del seu grup (una línia taronja diu on anirà). Amb ORDENA
   apagat, el nom només obre el canal (no es pot desordenar per error).
 - A la pàgina CANAL, **◀ ▶** van al canal anterior o al següent.
-- **Escenes** `.clmix` (JSON): Arxiu → Escena nova, Obre, Desa, Desa com a. L'escena actual es desa sola i es torna
+- **Escenes** `.clmix` (JSON): Arxiu → Escena nova, Obre, Desa, Desa com a (si l'escena encara no té fitxer, Desa
+  pregunta on, com Desa com a). L'escena actual es desa sola i es torna
   a obrir en engegar. Configuració → Targeta de so.
 - **CPU** a la barra de dalt: ÀUDIO (de mitjana), BUFFER (el bloc més lent: al 100 % hi ha un tall), INTERF. (la
   interfície) i els talls.
@@ -84,6 +92,8 @@ L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre 
   el càlcul en paral·lel (igual bit a bit que en sèrie) i els canvis mentre sona. Ha de dir TOT CORRECTE.
 - `"Console Lab Mixer" --plugin-selftest`: obre plugins AU d'Apple com a inserts (so, latència, estat).
 - `"Console Lab Mixer" --shot carpeta`: captures de les pàgines (no obre la targeta ni desa res).
+- `"Console Lab Mixer" --scan-test [VST3|AU]`: la cerca de plugins sencera, amb una llista nova en una carpeta temporal
+  (no toca la de l'app); escriu el registre i surt.
 
 ## D'on ve el nucli
 
@@ -105,7 +115,8 @@ i després compilar i passar les proves. `ui/Graphs.*`, `ui/WingLook.h`, `ui/M32
 src/MixerMain.cpp    l'app: sessió (escena, motor, fils, targeta), pàgines CANALS / CANAL / E/S, menús, --shot,
                      --plugin-selftest
 src/PluginRack.h     els plugins VST3 / AU dels inserts (obrir, estat, latència, finestres)
-src/PluginScan.h     la cerca de plugins (fil a part, dient per on va)
+src/PluginScan.h     la cerca de plugins (al fil principal, dient per on va)
+src/PluginBrowser.h  "+ PLUGIN": la finestra per triar-ne un (cerca, fabricants, plugins, recents)
 core/mixer/          el nucli del mesclador (vegeu core/mixer/README.md): MixerModel (escena), MixerEngine (motor),
                      TaskPool (fils), FxInsert (els efectes nostres als inserts), MixerState
 core/...             el nucli copiat de M32Emu (tools/nucli.txt)
