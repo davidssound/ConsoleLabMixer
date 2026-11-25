@@ -18,6 +18,14 @@ L'ordre és sempre per grups: canals, busos, mains, matrius (`Model::groupOrder`
 primera entrada física lliure i envia al primer main; un bus envia al main; un main nou surt per les sortides 1-2 si són
 lliures) i com es mostren. Qualsevol tira pot tenir entrades físiques i rebre envios.
 
+La pàgina CANALS -> TOTS pot tenir un ordre lliure (`allOrder` a l'escena: canals, busos, mains i matrius barrejats).
+Només és per mostrar-les: l'ordre del model no canvia. `allOrder()` torna aquest ordre (o el del model, si no n'hi
+ha); les tires noves van després de l'última de la seva mena, i les esborrades no hi surten. `moveInAll` el canvia i
+`clearAllOrder` el treu (PER GRUPS).
+
+El color de cada tira (`color`: RRGGBB; `colour`, `setColour`) el tria l'usuari. Un número (les escenes d'abans) o
+"" vol dir cap. No toca el so (no és a `sig`).
+
 Cada tira: entrades (físiques i envios) → guany i fase → LO CUT / HI CUT → **GATE** → **EQ** (fins a 8 bandes, les de la
 M32: LCUT, LSHV, PEQ, VEQ, HSHV, HCUT) → **COMP** → inserts → *pre* → mute, fader, pan → *post* (sempre L/R).
 
@@ -90,6 +98,13 @@ tira, apagat).
 - **Fil d'àudio:** pren el pla nou a l'inici del bloc i fa els nivells del graf l'un darrere l'altre. Les tires d'un
   nivell no depenen l'una de l'altra i es fan en paral·lel: cada tira **llegeix** el que li arriba de les seves fonts i
   només escriu els seus buffers. Surt igual bit a bit que en sèrie (prova).
+- **Mesuradors** (`Meters`): pics que la interfície llegeix i posa a zero, menys `gateGr`. `gateGr` és la reducció del
+  GATE **d'ara**: el GATE es processa a trossos de `kGateMeter` (32) mostres i es desa el `grDb` de l'últim. Així la
+  barra segueix l'atac, el hold i l'alliberament (un pic del bloc ensenyaria la porta tancada mentre s'obre). Sona
+  igual: el processador guarda l'estat mostra a mostra. Prova: "barra del GATE".
+- **ATTACK del GATE:** com diu el manual de la WING, el temps que tarda a recuperar uns dos terços de la reducció (una
+  constant de temps: al cap de l'ATTACK queda la reducció · e^-1). No és el temps d'obrir-se del tot (que és unes 4
+  vegades més). Prova: "GATE / EXP ATTACK ... recupera dos terços" (el processador és del nucli, `GateProc`).
 - Rendiment (Apple Silicon, 128 canals amb GATE i COMP, 16 busos, 96 kHz, buffer 512): ~50 % en un fil, ~12 % amb 8.
 - **Fils actius** (`TaskPool::setActive`): l'app en posa segons la feina del nivell més ample (`Engine::parallelWork`:
   una tira = 1, un plugin = 4 més; un fil per cada 8). Amb buffers petits, cada nivell del graf espera el fil més lent:
@@ -98,6 +113,13 @@ tira, apagat).
   el temps real (`THREAD_TIME_CONSTRAINT_POLICY` amb el període de la targeta) i l'uneix al workgroup de la targeta.
   Mesurat (96 kHz / 64, una escena de 22 tires amb 4 plugins): el pitjor bloc passa de 50-230 % (8 fils normals) a
   30-45 %.
+
+## Desfer
+
+`snapshot()` torna l'escena sencera en JSON compacte i `restore (text)` hi torna (com `load`, però es queden els
+solos de les tires que encara hi són). La història és de l'app (`Session`: `undo`, `redo`, `watchHistory`): cada pas
+és una foto, i els canvis seguits en fan un de sol (es tanca quan fa 0,4 s que no canvia res i no hi ha cap botó del
+ratolí premut). Un plugin tret guarda el seu últim estat (`PluginRack::closedStates`) perquè desfer el torni igual.
 
 ## Copiar i enganxar seccions
 
@@ -125,7 +147,7 @@ i el MIX). L'efecte és una `fxkit::Unit` (`fxkit/FxUnit.h`, compartit amb M32Em
 motor de la M32, el processador propi o el Combinator). `FxRack` (fil de missatges) en guarda una per uid i li passa
 l'estat quan canvia (`Unit::setState`); el fil d'àudio el copia a l'inici del bloc si ningú no l'està escrivint (no
 espera mai: si cal, al bloc següent). La unitat es prepara quan es crea (res de memòria nova al fil d'àudio). Els inserts no són al `sig` de la tira: moure un paràmetre
-d'un efecte no la reconfigura. Proves: un ST-DL (el retard surt on toca), MIX a 0 (sec exacte), els 63 models (sense
+d'un efecte no la reconfigura. Proves: un ST-DL (el retard surt on toca), MIX a 0 (sec exacte), els 64 models: els 63 de la WING i la PSA-1 (circuit) (sense
 NaN, cap mut) i canvis mentre sona.
 
 ## Plugins (inserts)

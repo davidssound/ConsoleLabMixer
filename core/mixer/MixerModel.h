@@ -1,7 +1,7 @@
 // mixer/MixerModel.h - L'escena del Console Lab Mixer (JSON) i els canvis des de la interfície.
 //
 //   { "type": "consolelab.mixer", "version": 1, "nextId": 12,
-//     "strips": [ { "id": 1, "kind": "ch" | "bus" | "mtx" | "main", "name": "CH 1", "color": 0, "stereo": false,
+//     "strips": [ { "id": 1, "kind": "ch" | "bus" | "mtx" | "main", "name": "CH 1", "color": "E0562B", "stereo": false,
 //                   "in": { "l": 0, "r": -1 },                       entrades físiques (0 = la 1; -1 = cap)
 //                   "trim": 0, "inv": false, "lc": { "on": false, "f": 80 }, "hc": { "on": false, "f": 18000 },
 //                   "gate": { "mdl": "GATE", "on": false, ...les claus del model },     wingdyn/ o un circuit
@@ -15,12 +15,16 @@
 //                          mana sobre el "tap" de cada envio; "sub" (subgrup): post-fader i post-pan a 0 dB, només ON
 //     "outs": [ { "phys": 0, "strip": 9, "tap": "post", "side": "L" } ],  sortides físiques (0 = la 1; strip -2: el monitor)
 //     "mon": { "src": 1, "lvl": 0, "dim": false, "dimDb": -20, "mono": false, "excl": false,
-//              "chTap": "pre", "busTap": "post" } }          el monitor: la font sense solo, i PFL / AFL dels solos
+//              "chTap": "pre", "busTap": "post" },          el monitor: la font sense solo, i PFL / AFL dels solos
+//     "allOrder": [ 3, 9, 1, ... ] }                         l'ordre de CANALS -> TOTS (lliure: canals i busos barrejats)
+//
+// "color": el color que tria l'usuari (RRGGBB); un número (les escenes d'abans) o "": cap.
 //
 // Els SOLO no són de l'escena (no es desen ni compten com a canvi): el model els guarda a part (soloed()).
 //
 // Totes les tires són iguals; la mena (canal, bus, matriu, main) només canvia els valors de quan es creen i com es
-// mostren. L'ordre sempre va per grups: canals, busos, mains, matrius (dins de cada grup, el que triï l'usuari). Els envios fan un graf lliure: qualsevol tira a qualsevol altra, mentre no faci un bucle (canSend).
+// mostren. L'ordre sempre va per grups: canals, busos, mains, matrius (dins de cada grup, el que triï l'usuari). La
+// pàgina CANALS -> TOTS en pot tenir un altre, lliure ("allOrder"), que només és per mostrar-les. Els envios fan un graf lliure: qualsevol tira a qualsevol altra, mentre no faci un bucle (canSend).
 #pragma once
 #include <algorithm>
 #include <cstdlib>
@@ -32,7 +36,8 @@
 #include "../WingSnap.h"
 #include "../wingdyn/All.h"
 #include "../WingModel.h"                           // Model::optionAt, numberText
-#include "../WingFx.h"                              // findFxModel (els efectes com a inserts)
+#include "../WingFx.h"
+#include "../../fxkit/FxUnit.h"                     // fxkit::find, fillDefaults: els efectes dels inserts (també els circuits de fxkit)
 
 namespace mixer {
 
@@ -102,6 +107,16 @@ public:
         return true;
     }
     std::string save() const { std::string out; wing::serializePretty (root, out, "\n", 2, 0); return out + "\n"; }
+    // Desfer / refer: l'escena sencera en JSON compacte, i tornar-hi (els solos es queden, si la tira encara hi és)
+    std::string snapshot() const { std::string out; wing::serialize (root, out); return out; }
+    bool restore (const std::string& text)
+    {
+        const auto keep = solos;
+        if (! load (text)) return false;
+        for (int id : keep) if (strip (id) != nullptr) solos.push_back (id);
+        ++soloVer;
+        return true;
+    }
     uint64_t version() const { return ver; }                 // puja a cada canvi de l'escena
     uint64_t stateVersion() const { return ver + soloVer; }  // també amb els solos (cal un pla nou)
 
@@ -130,7 +145,7 @@ public:
         for (const auto& x : strips()->items) if (text (&x, "kind") == kindKey (k)) ++n;
         static const char* prefix[] = { "CH", "BUS", "MTX", "MAIN" };
         s.make ("name")->setString (std::string (prefix[(int) k]) + " " + std::to_string (n));
-        s.make ("color")->setNumber ((int) k);
+        s.make ("color")->setString ("");                        // (cap: el tria l'usuari)
         s.make ("stereo")->setBool (stereo);
         // entrada: els canals, la primera entrada física que no fa servir cap altre canal
         int inL = -1, inR = -1;
@@ -234,6 +249,57 @@ public:
         s->make ("in/r")->setNumber (st && l >= 0 ? l + 1 : -1);
         changed();
     }
+
+    // ---- L'ordre de CANALS -> TOTS: lliure (canals, busos, mains i matrius barrejats) ----------------------
+    // És a part de l'ordre del model (que va sempre per grups) i només és per mostrar-les. Si no n'hi ha cap, és el del
+    // model. Les tires que no hi són (noves) van després de l'última de la seva mena.
+    bool hasAllOrder() const { const JValue* v = root.child ("allOrder"); return v != nullptr && v->type == JValue::Array && ! v->items.empty(); }
+    std::vector<int> allOrder() const
+    {
+        const auto ids = stripIds();
+        if (! hasAllOrder()) return ids;
+        std::vector<int> out;
+        for (const auto& e : root.child ("allOrder")->items)
+        {
+            const int id = (int) e.number (-1);
+            if (indexOf (id) >= 0 && std::find (out.begin(), out.end(), id) == out.end()) out.push_back (id);
+        }
+        for (int id : ids)
+        {
+            if (std::find (out.begin(), out.end(), id) != out.end()) continue;
+            int at = -1;
+            for (int i = 0; i < (int) out.size(); ++i) if (kind (out[(size_t) i]) == kind (id)) at = i;
+            out.insert (at < 0 ? out.end() : out.begin() + at + 1, id);
+        }
+        return out;
+    }
+    // Mou una tira a la posició pos de l'ordre de TOTS (el crea, si no n'hi havia)
+    bool moveInAll (int id, int pos)
+    {
+        auto o = allOrder();
+        const auto it = std::find (o.begin(), o.end(), id);
+        if (it == o.end()) return false;
+        const int from = (int) (it - o.begin());
+        pos = std::clamp (pos, 0, (int) o.size() - 1);
+        if (pos == from && hasAllOrder()) return false;
+        o.erase (it);
+        o.insert (o.begin() + pos, id);
+        JValue& a = arr (root, "allOrder");
+        a.items.clear();
+        for (int x : o) { JValue n; n.setNumber (x); a.items.push_back (n); }
+        changed();
+        return true;
+    }
+    // TOTS torna a anar per grups (l'ordre del model)
+    void clearAllOrder() { if (hasAllOrder()) { arr (root, "allOrder").items.clear(); changed(); } }
+
+    // ---- Color d'una tira (RRGGBB; "": cap) -----------------------------------------------------------------
+    std::string colour (int id) const
+    {
+        const JValue* v = node (strip (id), "color");
+        return v != nullptr && v->type == JValue::String && v->str().size() == 6 ? v->str() : std::string();
+    }
+    void setColour (int id, const std::string& rrggbb) { setText (id, "color", rrggbb); }
 
     // ---- Busos: com hi arriben els envios (PRE, POST o SUBGRUP) -----------------------------------------
     // TapPre, TapPost o -1 = subgrup
@@ -402,22 +468,23 @@ public:
         changed();
         return true;
     }
-    // Un efecte nostre (wingfx/: "HALL", "ST-DL"...) al final, amb els valors per defecte; torna la posició (-1: no hi és)
+    // Un efecte nostre (fxkit: "HALL", "ST-DL", "PSA1-C"...) al final, amb els valors per defecte; torna la posició
+    // (-1: no hi és)
     int addFxInsert (int id, const std::string& uid, const std::string& code)
     {
-        const wing::FxModel* fm = wing::findFxModel (code);
+        const fxkit::Info* fm = fxkit::find (code);
         if (fm == nullptr || strip (id) == nullptr) return -1;
         const int k = addInsert (id, { { "uid", uid }, { "type", "fx" }, { "name", fm->name }, { "mdl", fm->code } });
         JValue* e = node (strip (id), "ins/" + std::to_string (k));
         e->make ("fxmix")->setNumber (100);
-        fillParams (*e, fm->params);
+        fxkit::fillDefaults (*e, *fm);
         return k;
     }
     // Canvia el model d'un efecte nostre (l'insert k): els valors per defecte del model nou; es queden l'ON, l'uid i el
     // MIX. false si no és un efecte nostre o el model no existeix.
     bool setFxModel (int id, int k, const std::string& code)
     {
-        const wing::FxModel* fm = wing::findFxModel (code);
+        const fxkit::Info* fm = fxkit::find (code);
         JValue* e = node (strip (id), "ins/" + std::to_string (k));
         if (fm == nullptr || e == nullptr || text (e, "type") != "fx") return false;
         JValue n; n.type = JValue::Object;
@@ -425,7 +492,7 @@ public:
         n.make ("name")->setString (fm->name);
         n.make ("mdl")->setString (fm->code);
         if (n.child ("fxmix") == nullptr) n.make ("fxmix")->setNumber (100);
-        fillParams (n, fm->params);
+        fxkit::fillDefaults (n, *fm);
         *e = n;
         changed();
         return true;

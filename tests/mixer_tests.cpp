@@ -154,6 +154,43 @@ int main()
                      "{\"id\":4,\"kind\":\"bus\"},{\"id\":5,\"kind\":\"ch\"}],\"outs\":[]}");
             CHECK (o3.stripIds() == std::vector<int> ({ 3, 5, 4, 1, 2 }), "una escena amb un altre ordre s'obre per grups");
         }
+        // CANALS -> TOTS: un ordre lliure (canals i busos barrejats), a part del del model
+        {
+            Model o; o.newScene (3);
+            const auto v = mainFirst (o);                                // main, ch1, ch2, ch3
+            const int bus = o.addStrip (Kind::Bus, true);
+            const auto groups = o.stripIds();                            // ch1 ch2 ch3 bus main
+            CHECK (! o.hasAllOrder() && o.allOrder() == groups, "sense ordre lliure, TOTS és l'ordre per grups");
+            CHECK (o.moveInAll (bus, 1), "moure un bus entre dos canals a TOTS");
+            CHECK (o.allOrder() == std::vector<int> ({ v[1], bus, v[2], v[3], v[0] }) && o.stripIds() == groups,
+                   "TOTS: ch1, bus, ch2, ch3, main; l'ordre del model continua per grups");
+            o.moveInAll (v[0], 0);
+            const int ch4 = o.addStrip (Kind::Channel, false);
+            CHECK (o.allOrder() == std::vector<int> ({ v[0], v[1], bus, v[2], v[3], ch4 }), "un canal nou va després de l'últim canal de TOTS");
+            o.removeStrip (v[2]);
+            CHECK (o.allOrder() == std::vector<int> ({ v[0], v[1], bus, v[3], ch4 }), "esborrar una tira la treu de TOTS");
+            Model o2;
+            CHECK (o2.load (o.save()) && o2.allOrder() == o.allOrder(), "l'ordre de TOTS es desa amb l'escena");
+            o.clearAllOrder();
+            CHECK (! o.hasAllOrder() && o.allOrder() == o.stripIds(), "PER GRUPS: TOTS torna a l'ordre del model");
+            // el color d'una tira
+            CHECK (o.colour (v[1]).empty(), "una tira nova no té color");
+            o.setColour (v[1], "E0412B");
+            CHECK (o.colour (v[1]) == "E0412B", "posar color a una tira");
+            Model o4;
+            o4.load ("{\"type\":\"consolelab.mixer\",\"strips\":[{\"id\":1,\"kind\":\"ch\",\"color\":2}],\"outs\":[]}");
+            CHECK (o4.colour (1).empty(), "les escenes d'abans (color amb un número): sense color");
+        }
+        // desfer: una foto de l'escena i tornar-hi (els solos es queden)
+        {
+            Model o; o.newScene (2);
+            const auto v = mainFirst (o);
+            const std::string before = o.snapshot();
+            o.setSolo (v[1], true);
+            o.setNum (v[1], "fdr", -20); o.addStrip (Kind::Bus, true);
+            CHECK (o.restore (before) && o.getNum (v[1], "fdr", 99) == 0 && o.stripIds().size() == 3 && o.solo (v[1]) && o.snapshot() == before,
+                   "desfer: tornar a la foto d'abans (fader, tira nova) sense perdre el solo");
+        }
         // desar i tornar a obrir
         const std::string a = m.save();
         Model m2;
@@ -277,6 +314,53 @@ int main()
         m.setFlag (ch, "dyn/on", false); m.setFlag (ch, "gate/on", true); m.setNum (ch, "gate/thr", 0); m.setNum (ch, "gate/range", 60); m.setText (ch, "gate/ratio", "GATE");
         const double g = level();
         CHECK (g < ref - 20.0, "WING Gate al GATE, llindar per sobre del senyal: tanca (%.1f dB)", g);
+        // la barra del GATE: la reducció d'ara (no el màxim del bloc), perquè segueixi l'atac de la porta
+        auto gateMeter = [&] (double attMs, std::vector<float>& after)
+        {
+            m.setNum (ch, "gate/thr", -40); m.setNum (ch, "gate/att", attMs); m.setNum (ch, "gate/hld", 0); m.setNum (ch, "gate/rel", 50);
+            e.publish (m.state());
+            for (auto& v : c.in[0]) v = 0.0f;
+            for (int b = 0; b < 100; ++b) c.run (e);                      // 1 s de silenci: tancada
+            after = { e.meters (ch)->gateGr.load() };
+            for (int b = 0; b < 4; ++b)                                    // 4 blocs de 10 ms de senyal
+            {
+                for (int i = 0; i < c.N; ++i) c.in[0][(size_t) i] = 0.5f * (float) std::sin (2 * M_PI * 1000.0 * (b * c.N + i) / 48000.0);
+                c.run (e);
+                after.push_back (e.meters (ch)->gateGr.load());
+            }
+        };
+        std::vector<float> g0, g10;
+        gateMeter (0.0, g0);
+        CHECK (g0[0] > 59.0f && g0[1] < 0.1f && g0[2] < 0.1f,
+               "barra del GATE, atac 0 ms: tancada %.1f dB; 10 ms després d'arribar el senyal, %.2f dB (oberta)", g0[0], g0[1]);
+        gateMeter (10.0, g10);
+        // (la porta fa l'atac en dB amb una constant de temps de 10 ms: 60 · e^-1 = 22 dB als 10 ms, 8 dB als 20 ms)
+        CHECK (g10[0] > 59.0f && g10[1] > 15.0f && g10[1] < 30.0f && g10[2] > 4.0f && g10[2] < 12.0f && g10[4] < 2.0f,
+               "barra del GATE, atac 10 ms: %.1f / %.1f / %.1f / %.1f dB als 10 / 20 / 30 / 40 ms (segueix la porta)", g10[1], g10[2], g10[3], g10[4]);
+        m.setFlag (ch, "gate/on", false); e.publish (m.state()); c.run (e);
+        CHECK (e.meters (ch)->gateGr.load() == 0.0f, "GATE apagat: la barra a zero");
+        // L'ATTACK, com diu el manual de la WING: el temps que tarda a recuperar uns dos terços de la reducció (una
+        // constant de temps: al cap de l'ATTACK, queda la reducció · e^-1). Esglaó de silenci a -10 dBFS.
+        for (const char* mdl : { "GATE", "EXP" })
+            for (double att : { 1.0, 10.0, 50.0, 100.0 })
+            {
+                Model g; g.newScene (1);
+                const int gc = mainFirst (g)[1];
+                g.setDynModel (gc, "gate", mdl); g.setFlag (gc, "gate/on", true);
+                g.setNum (gc, "gate/thr", -40); g.setNum (gc, "gate/att", att);
+                const auto& cfg = g.state().strips[(size_t) g.indexOf (gc)].gate.cfg;
+                wing::Engine::NativeChain nc; nc.configure (cfg, 48000.0);
+                std::vector<float> x (48000 * 4, 0.0f);
+                const int on = 48000 * 3;                                  // 3 s de silenci: tancada del tot
+                for (size_t i = (size_t) on; i < x.size(); ++i) x[i] = 0.316f;
+                for (size_t i = 0; i < x.size(); i += 64) nc.process (x.data() + i, nullptr, 64);
+                const double closed = -20.0 * std::log10 (std::max (1e-9f, x[(size_t) on] / 0.316f));
+                double t = -1;
+                for (int i = on; i < (int) x.size(); ++i)
+                    if (-20.0 * std::log10 (x[(size_t) i] / 0.316f) <= closed * std::exp (-1.0)) { t = 1000.0 * (i - on) / 48000.0; break; }
+                CHECK (std::abs (t - att) < 0.05 * att + 0.05, "%s ATTACK %.0f ms: recupera dos terços (de %.0f dB a %.1f dB) en %.2f ms",
+                       mdl, att, closed, closed * std::exp (-1.0), t);
+            }
     }
 
     std::printf ("--- Latència: envios i sortides alineats ---\n");
@@ -513,9 +597,12 @@ int main()
         int geqBands = 0, hybrids = 0;
         if (const auto* g = fxkit::find ("GEQ")) geqBands = (int) g->params.size();
         for (const auto& i : cat) for (const auto& p : i.params) if (p.type == fxkit::Param::Hybrid) ++hybrids;
-        CHECK (cat.size() == wing::fxLibrary().size() && fxkit::find ("STDL") == fxkit::find ("ST-DL") && fxkit::find ("ST-DL") != nullptr
-               && fxkit::find ("NO-HI-ES") == nullptr && geqBands == 31,
-               "catàleg: %d efectes; ST-DL per l'àlies; el GEQ amb les 31 bandes (%d); %d paràmetres número-o-opció", (int) cat.size(), geqBands, hybrids);
+        int circuits = 0;
+        for (const auto& i : cat) if (i.circuit != 0) ++circuits;
+        CHECK (cat.size() == wing::fxLibrary().size() + (size_t) circuits && circuits == 1 && fxkit::find ("STDL") == fxkit::find ("ST-DL")
+               && fxkit::find ("ST-DL") != nullptr && fxkit::find ("RACKAMP")->circuit == 0 && fxkit::find ("NO-HI-ES") == nullptr && geqBands == 31,
+               "catàleg: %d efectes (els %d de la WING i %d circuit de fxkit); ST-DL per l'àlies; el GEQ amb les 31 bandes (%d); %d paràmetres número-o-opció",
+               (int) cat.size(), (int) wing::fxLibrary().size(), circuits, geqBands, hybrids);
         // L'estat per defecte de cada un sona (si s'emula) i té totes les claus
         std::string noSound, missing;
         for (const auto& i : cat)
@@ -573,6 +660,102 @@ int main()
                "canviar un HALL per un ST-DL: els valors del ST-DL, sense els del HALL; ON, uid i MIX es queden");
     }
 
+    std::printf ("--- PSA-1 (circuit): la SansAmp PSA-1 de l'esquema (fxkit/circuits) ---\n");
+    {
+        // un to de f Hz a lvl dBFS per la unitat (estat st): guany (dB) i THD (%, harmònics 2-5), com sansamp_psa1.py
+        auto measure = [] (const wing::JValue& st, double f, double lvl, double& g, double& thd, bool stereo = false)
+        {
+            const double fs = 48000.0;
+            fxkit::Unit u (fs);
+            u.setState (st);
+            const int n = 24000, m = 9600, lat = u.latency();
+            std::vector<float> x ((size_t) n), L ((size_t) n), R ((size_t) n);
+            for (int i = 0; i < n; ++i) x[(size_t) i] = L[(size_t) i] = R[(size_t) i] = (float) (std::pow (10.0, lvl / 20.0) * std::sin (2 * M_PI * f * i / fs));
+            u.process (L.data(), stereo ? R.data() : nullptr, n);
+            auto mag = [&] (const std::vector<float>& sg, double ff, int off)
+            {
+                std::complex<double> a = 0;
+                for (int i = 0; i < m; ++i) a += (double) sg[(size_t) (i + off)] * (0.5 - 0.5 * std::cos (2 * M_PI * i / (m - 1))) * std::exp (std::complex<double> (0, -2 * M_PI * ff * i / fs));
+                return std::abs (a);
+            };
+            const double fx = mag (x, f, n - m - lat), fy = mag (L, f, n - m);
+            g = 20 * std::log10 (fy / fx);
+            double h = 0; for (int k = 2; k <= 5; ++k) h += std::pow (mag (L, f * k, n - m), 2);
+            thd = 100 * std::sqrt (h) / fy;
+            return ! stereo || std::equal (L.begin(), L.end(), R.begin());
+        };
+        const fxkit::Info* inf = fxkit::find ("PSA1-C");
+        const auto& cat = fxkit::catalog();
+        int at = -1, rack = -1;
+        for (int i = 0; i < (int) cat.size(); ++i) { if (cat[(size_t) i].code == "PSA1-C") at = i; if (cat[(size_t) i].code == "RACKAMP") rack = i; }
+        bool sameKeys = inf != nullptr;
+        if (inf != nullptr) for (const auto& p : inf->params) sameKeys = sameKeys && p.key != "cab";
+        CHECK (inf != nullptr && inf->circuit == fxkit::kCircuitPsa1 && inf->family == "AMP" && at == rack + 1 && sameKeys
+               && inf->params.size() == fxkit::find ("RACKAMP")->params.size() - 1,
+               "PSA-1 (circuit) al catàleg: després del RACKAMP, amb les seves claus (menys CABINET: la PSA-1 no en té)");
+        const wing::JValue st = fxkit::defaultState ("PSA1-C");
+        fxkit::Unit u (48000.0); u.setState (st);
+        fxkit::Unit ur (48000.0); ur.setState (fxkit::defaultState ("RACKAMP"));
+        CHECK (fxkit::circuitOf (fxkit::configOf (st)) == fxkit::kCircuitPsa1 && u.latency() == 31
+               && fxkit::circuit::Psa1Circuit::latencyFor (96000.0) == 63 && fxkit::circuit::Psa1Circuit::latencyFor (192000.0) == 0
+               && fxkit::circuitOf (fxkit::configOf (fxkit::defaultState ("RACKAMP"))) == 0 && ur.latency() == 0,
+               "sona amb el circuit (latència: 31 mostres a 48 kHz, 63 a 96 kHz, 0 a 192 kHz); el RACKAMP, com abans (processador propi)");
+        // Igual que el model de Python (psa1/sansamp_psa1.py), a 48 kHz. Referències: guany (dB) i THD (%)
+        struct Ref { const char* what; std::vector<std::pair<const char*, double>> knobs; double f, lvl, g, thd; };
+        const std::vector<Ref> refs = {
+            { "a les 12", {}, 1000, -40, 0.39, 0.0 }, { "a les 12", {}, 1000, -18, 0.38, 0.2 }, { "a les 12", {}, 1000, 0, -11.49, 66.7 },
+            { "a les 12", {}, 100, -40, 0.30, 0.0 }, { "a les 12", {}, 3000, -40, -5.66, 0.0 }, { "a les 12", {}, 8000, -40, -49.19, -1 },
+            { "PRE i DRIVE a 10", { { "pre", 10 }, { "drive", 10 } }, 1000, -40, 28.57, 71.7 },
+            { "PRE i DRIVE a 10", { { "pre", 10 }, { "drive", 10 } }, 1000, -18, 6.57, 72.2 },
+            { "PRE i DRIVE a 10", { { "pre", 10 }, { "drive", 10 } }, 100, -40, 34.19, 1.5 },
+            { "net", { { "crunch", 0 }, { "drive", 0 }, { "out", 10 } }, 1000, -40, 5.39, 0.0 },
+            { "net", { { "crunch", 0 }, { "drive", 0 }, { "out", 10 } }, 1000, 0, -5.61, 79.6 },
+            { "net", { { "crunch", 0 }, { "drive", 0 }, { "out", 10 } }, 100, -40, 9.49, 0.0 },
+            { "net", { { "crunch", 0 }, { "drive", 0 }, { "out", 10 } }, 3000, -40, -0.41, 0.0 },
+            { "LOW 0, HIGH 10", { { "crunch", 0 }, { "drive", 0 }, { "out", 10 }, { "leq", 0 }, { "heq", 10 } }, 100, -40, 5.72, 0.0 },
+            { "LOW 0, HIGH 10", { { "crunch", 0 }, { "drive", 0 }, { "out", 10 }, { "leq", 0 }, { "heq", 10 } }, 3000, -40, 10.34, 0.0 },
+            { "LOW 0, HIGH 10", { { "crunch", 0 }, { "drive", 0 }, { "out", 10 }, { "leq", 0 }, { "heq", 10 } }, 8000, -40, -24.05, -1 },
+        };
+        double worstG = 0, worstT = 0;
+        std::string worst;
+        for (const auto& r : refs)
+        {
+            wing::JValue s2 = st;
+            for (const auto& [k, v] : r.knobs) s2.make (k)->setNumber (v);
+            double g, t;
+            measure (s2, r.f, r.lvl, g, t);
+            const double dt = r.thd < 0 ? 0.0 : std::abs (t - r.thd);
+            if (std::abs (g - r.g) > worstG) { worstG = std::abs (g - r.g); worst = std::string (r.what) + " " + std::to_string ((int) r.f) + " Hz " + std::to_string ((int) r.lvl) + " dBFS"; }
+            worstT = std::max (worstT, dt);
+        }
+        CHECK (worstG < 0.5 && worstT < 3.0, "igual que el model de Python (16 mesures: guany i THD): com a molt %.2f dB (%s) i %.1f punts de THD",
+               worstG, worst.c_str(), worstT);
+        double gm, tm, gs, ts;
+        const bool same = measure (st, 1000, -18, gs, ts, true);
+        measure (st, 1000, -18, gm, tm);
+        CHECK (same && std::abs (gm - gs) < 1e-6, "estèreo: L = R, i igual que en mono");
+        // el MIX a 0: el sec, amb el mateix retard que el circuit (per al mesclador, que el compensa)
+        wing::JValue dry = st; dry.make ("fxmix")->setNumber (0);
+        fxkit::Unit ud (48000.0); ud.setState (dry);
+        std::vector<float> imp (256, 0.0f); imp[10] = 1.0f;
+        ud.process (imp.data(), nullptr, 256);
+        int pk = -1; for (int i = 0; i < 256; ++i) if (imp[(size_t) i] == 1.0f) pk = i;
+        CHECK (pk == 10 + ud.latency(), "MIX a 0: el sec surt amb el retard del circuit (a la mostra %d)", pk);
+        // a un insert del canal
+        Model m; m.newScene (1);
+        const int ch = mainFirst (m)[1];
+        CHECK (m.addFxInsert (ch, "psa", "PSA1-C") == 0 && m.getText (ch, "ins/0/mdl") == "PSA1-C" && m.getText (ch, "ins/0/name") == "PSA-1 (circuit)"
+               && m.getNum (ch, "ins/0/drive", 0) == 5 && ! m.has (ch, "ins/0/cab") && m.setFxModel (ch, 0, "RACKAMP") && m.has (ch, "ins/0/cab")
+               && m.setFxModel (ch, 0, "PSA1-C"), "a un insert: PSA1-C amb els seus valors; canviar-lo a RACKAMP i tornar");
+        // temps de càlcul (informatiu)
+        fxkit::Unit ut (48000.0); ut.setState (st);
+        std::vector<float> tl (48000), tr (48000);
+        for (size_t i = 0; i < tl.size(); ++i) tl[i] = tr[i] = 0.1f * (float) std::sin ((double) i * 0.13);
+        const auto t1 = std::chrono::steady_clock::now();
+        ut.process (tl.data(), tr.data(), 48000);
+        std::printf ("       PSA-1 (circuit) estèreo a 48 kHz: %.1f %% d'un nucli\n", 100.0 * std::chrono::duration<double> (std::chrono::steady_clock::now() - t1).count());
+    }
+
     std::printf ("--- Efectes nostres als inserts ---\n");
     {
         Model m; m.newScene (1);
@@ -606,7 +789,7 @@ int main()
         const int mono = a.addStrip (Kind::Channel, false), st = a.addStrip (Kind::Channel, true);
         int n = 0, bad = 0;
         std::string badNames, silent;
-        for (const auto& fm : wing::fxLibrary())
+        for (const auto& fm : fxkit::catalog())
         {
             const std::string u = "u" + std::to_string (n++);
             a.addFxInsert (mono, u + "m", fm.code); a.addFxInsert (st, u + "s", fm.code);
@@ -623,7 +806,7 @@ int main()
             for (auto& o : ca.out) for (float v : o) { if (! std::isfinite (v)) ++bad; else peak = std::max (peak, (double) std::abs (v)); }
         }
         // i un per un (que cap no doni NaN per culpa d'un altre)
-        for (const auto& fm : wing::fxLibrary())
+        for (const auto& fm : fxkit::catalog())
         {
             Model one; one.newScene (1);
             one.addFxInsert (mainFirst (one)[1], "one", fm.code);
@@ -671,7 +854,7 @@ int main()
             stop = true; audio.join(); ew.collect();
             CHECK (blocks.load() > 10 && fw.size() == 4, "300 canvis d'efectes (paràmetres, treure i posar) mentre sona amb fils: sense errors (%d blocs)", blocks.load());
         }
-        CHECK (bad == 0, "tots els %d efectes de la WING com a inserts (mono i estèreo, i un per un): sense NaN ni salts%s", n, badNames.c_str());
+        CHECK (bad == 0, "tots els %d efectes (els de la WING i els circuits) com a inserts (mono i estèreo, i un per un): sense NaN ni salts%s", n, badNames.c_str());
         (void) peak;
     }
 

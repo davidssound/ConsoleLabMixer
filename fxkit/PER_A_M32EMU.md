@@ -69,11 +69,28 @@ A `core/WingEngine.h`:
    ```
    `applyNow` és per a aquest cas: la configuració ja és al fil d'àudio. No facis servir `setConfig` aquí: és per al fil
    de missatges i es podria esperar.
+
+   **Els circuits de fxkit (la PSA-1 (circuit), `PSA1-C`):** són models a part del catàleg de fxkit, que la WING no
+   té, amb les claus del model de la WING del mateix aparell (`PSA1-C`: les del RACKAMP, sense `cab`). Perquè sonin,
+   `mix.fx[f]` s'ha d'omplir amb `fxkit::configOf (json de fx/N)`, no amb `wing::detail::fxOf`: `configOf` hi posa la
+   marca del circuit (`fxkit::circuitOf`). On es fa el `MixState` (al fil de missatges), canvia la crida. Si allà no es
+   pot incloure `fxkit/FxUnit.h`, fes-ho al `WingEngine` en rebre el `mix`, no al fil d'àudio: `configOf` fa servir
+   `std::string`.
+
+   A la memòria (.snap), com el LA-2A (circuit) als llocs de dinàmica: es desa com el model de la WING (`RACKAMP`, amb
+   els seus valors i `cab` a true) i una marca nostra fora d'`ae_data` (p. ex. `"consolelab": { "fx": { "3": "PSA1-C" } }`).
+   La marca només val si el lloc encara té el RACKAMP. És la mateixa idea que `Model::setLabModel` / `labModel`.
+   El desplegable de models de la pàgina d'efectes (fxkit) ja el mostra després del RACKAMP.
 5. `runInsert`: deixa'n la comprovació del principi (`ins.on`, `fxUsed`, `type < 0`) i canvia tota la resta per:
    ```cpp
    units[k]->process (a, b, len);
    ```
    `b = nullptr` és mono, com ara. La unitat fa el MIX (`fxmix`), els mesuradors i el `outDb`.
+
+   **Latència:** `units[k]->latency()` ja no és sempre 0. La PSA-1 (circuit) té el retard dels filtres de canvi de
+   freqüència: 31 mostres a 48 kHz, 63 a 96 kHz. El sec del MIX ja va retardat dins la unitat. Un insert del canal amb
+   la PSA-1 (circuit) arriba 0,65 ms tard; si M32Emu no compensa la latència dels inserts, es pot deixar així o
+   compensar-la.
 6. Els mesuradors:
    - `fxInPeakL/R`, `fxOutPeakL/R`, `fxGr`, `cmbLevel` i `cmbGr` passen a ser els de la unitat:
      `units[k]->meters.inL`, `.outL`, `.gr`, `.bandLvl[b]` i `.bandGr[b]`. Es llegeixen amb `fxkit::Meters::take`.

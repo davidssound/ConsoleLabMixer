@@ -158,3 +158,6 @@ fxkit/FxUnit.h
 fxkit/ui/FxGraphics.h
 fxkit/ui/FxEditor.h
 fxkit/README.md
+fxkit/circuits/Psa1Circuit.h
+fxkit/circuits/Psa1Values.h
+fxkit/circuits/README.md

@@ -101,14 +101,65 @@ public:
     // la latència i el tanca. Torna les mostres (-1: no s'ha pogut obrir).
     int measureLatency (const juce::PluginDescription& d)
     {
-        juce::String err;
-        auto inst = formats.createPluginInstance (d, rate, mixer::Engine::kChunk, err);
-        if (inst == nullptr) return -1;
+        juce::String err, note;
+        juce::PluginDescription used;
+        auto inst = createChecked (d, used, err, note);
+        if (inst == nullptr || ! namesMatch (inst->getName(), d.name)) return -1;
         PluginInsert p (std::move (inst), rate);
         noteLatency (d.createIdentifierString(), p.latency());
         return p.latency();
     }
 
+
+    // ---- Obrir un plugin i comprovar que és el que es demanava (com el FxProbe de M32Emu) ----------------
+    // El nom per comparar: sense majúscules, ni espais ni signes, ni el "Waves:" del davant ("CLA-2A Mono" = "cla2amono")
+    static juce::String nameKey (juce::String s)
+    {
+        s = s.trim().toLowerCase();
+        if (s.startsWith ("waves:")) s = s.substring (6);
+        s = s.replace ("(m->s)", " mono/stereo").replace ("(m)", " mono").replace ("(s)", " stereo");   // (noms dels AU de Waves)
+        juce::String k;
+        for (auto c : s) if (juce::CharacterFunctions::isLetterOrDigit (c)) k << juce::String::charToString (c);
+        return k;
+    }
+    static bool namesMatch (const juce::String& a, const juce::String& b) { return nameKey (a) == nameKey (b); }
+    // El WaveShell de Waves (un sol fitxer amb centenars de plugins) canvia la llista de plugins de dins quan ja n'hi ha
+    // un d'obert: JUCE en busca el número abans i n'obre un altre. Per això, si el que s'obre no té el nom demanat:
+    //   1. es torna a provar amb el primer encara obert (el segon intent ja troba el bo);
+    //   2. si no, el mateix plugin en l'altre format (VST3 <-> AU), si és a la llista (used: el que s'ha obert);
+    //   3. si tampoc, torna el que s'ha obert i ho diu a note ("ATENCIÓ: ...").
+    // note: buit si a la primera ha anat bé.
+    std::unique_ptr<juce::AudioPluginInstance> createChecked (const juce::PluginDescription& d, juce::PluginDescription& used,
+                                                              juce::String& err, juce::String& note)
+    {
+        used = d; note = {};
+        auto first = formats.createPluginInstance (d, rate, mixer::Engine::kChunk, err);
+        if (first == nullptr || namesMatch (first->getName(), d.name)) return first;
+        const juce::String wrong = first->getName();
+        for (int k = 0; k < 2; ++k)
+        {
+            auto again = formats.createPluginInstance (d, rate, mixer::Engine::kChunk, err);
+            if (again != nullptr && namesMatch (again->getName(), d.name))
+            {
+                note = U ("a la primera s'obria \"") + wrong + U ("\"; a la segona, el bo");
+                return again;                                          // (el primer es tanca en sortir)
+            }
+        }
+        for (const auto& alt : known.getTypes())
+        {
+            if (alt.pluginFormatName == d.pluginFormatName || ! namesMatch (alt.name, d.name) || alt.manufacturerName != d.manufacturerName) continue;
+            juce::String e2;
+            auto a = formats.createPluginInstance (alt, rate, mixer::Engine::kChunk, e2);
+            if (a != nullptr && namesMatch (a->getName(), d.name))
+            {
+                used = alt;
+                note = d.pluginFormatName + U (" obria \"") + wrong + U ("\": es fa servir el ") + alt.pluginFormatName;
+                return a;
+            }
+        }
+        note = U ("ATENCIÓ: en demanar \"") + d.name + U ("\" s'obre \"") + wrong + "\"";
+        return first;
+    }
 
     // Model::state -> el processador d'un insert (nullptr: buit o no s'ha pogut obrir)
     std::shared_ptr<mixer::InsertProcessor> resolve (int stripId, int slot, const wing::JValue& ins)
@@ -121,19 +172,27 @@ public:
         // nou, o a una freqüència nova: l'estat del vell (si n'hi ha) o el de l'escena
         juce::MemoryBlock state;
         if (it != plugins.end()) it->second->inst->getStateInformation (state);
+        else if (auto c = closedStates.find (uid); c != closedStates.end()) state = c->second;     // (tornat a posar: desfer)
         else state.fromBase64Encoding (S (mixer::Model::text (&ins, "state")));
         juce::PluginDescription d;
         const auto xml = juce::XmlDocument::parse (S (mixer::Model::text (&ins, "desc")));
         if (xml == nullptr || ! d.loadFromXml (*xml)) { failed[uid] = "sense descripció"; return nullptr; }
-        juce::String err;
-        auto inst = formats.createPluginInstance (d, rate, mixer::Engine::kChunk, err);
+        // (si ja s'havia canviat de format, el que es va fer servir)
+        if (auto f = swapped.find (uid); f != swapped.end()) d = f->second;
+        juce::String err, note;
+        juce::PluginDescription used;
+        auto inst = createChecked (d, used, err, note);
         if (inst == nullptr) { failed[uid] = err.isEmpty() ? juce::String ("no s'ha pogut obrir") : err; return nullptr; }
         failed.erase (uid);
+        if (note.isNotEmpty()) notes[uid] = note; else notes.erase (uid);
+        // un altre format: l'estat de l'escena és de l'altre (no serveix), i l'escena passarà a dir aquest (captureStates)
+        const bool otherFormat = used.pluginFormatName != d.pluginFormatName;
+        if (otherFormat) { swapped[uid] = used; if (it == plugins.end()) state.reset(); }
         if (state.getSize() > 0) inst->setStateInformation (state.getData(), (int) state.getSize());
         const bool hadEditor = editors.count (uid) > 0;
         editors.erase (uid);                                         // (la finestra era del plugin vell)
         auto p = std::make_shared<PluginInsert> (std::move (inst), rate);
-        p->ident = d.createIdentifierString();
+        p->ident = used.createIdentifierString();
         noteLatency (p->ident, p->latency());
         plugins[uid] = p;
         (void) stripId; (void) slot;
@@ -145,7 +204,14 @@ public:
     void endResolve()
     {
         for (auto it = plugins.begin(); it != plugins.end();)
-            if (alive.count (it->first) == 0) { editors.erase (it->first); it = plugins.erase (it); }
+            if (alive.count (it->first) == 0)
+            {
+                // (desfer pot tornar a posar-lo: es guarda el seu estat d'ara, que l'escena desada potser no té)
+                juce::MemoryBlock mb;
+                it->second->inst->getStateInformation (mb);
+                closedStates[it->first] = mb;
+                editors.erase (it->first); notes.erase (it->first); swapped.erase (it->first); it = plugins.erase (it);
+            }
             else ++it;
     }
     // Copia l'estat de cada plugin a l'escena (abans de desar; only >= 0: només els d'aquesta tira, abans de copiar-la)
@@ -161,6 +227,10 @@ public:
                 juce::MemoryBlock mb;
                 it->second->inst->getStateInformation (mb);
                 m.setQuiet (id, p + "/state", mb.toBase64Encoding().toStdString());
+                // s'ha obert en l'altre format (createChecked): l'escena passa a dir aquest, amb el seu estat
+                if (auto f = swapped.find (m.getText (id, p + "/uid")); f != swapped.end())
+                    for (const auto& [k, t] : fieldsFor (f->second))
+                        if (k == "desc" || k == "format") m.setQuiet (id, p + "/" + k, t);
             }
     }
     // Algun plugin ha canviat de latència? (cal tornar a fer el pla)
@@ -173,6 +243,8 @@ public:
     }
     PluginInsert* find (const std::string& uid) { auto it = plugins.find (uid); return it != plugins.end() ? it->second.get() : nullptr; }
     juce::String error (const std::string& uid) const { auto it = failed.find (uid); return it != failed.end() ? it->second : juce::String(); }
+    // Què ha passat en obrir-lo, si no ha anat bé a la primera (createChecked); "ATENCIÓ: ...": és un altre plugin
+    juce::String note (const std::string& uid) const { auto it = notes.find (uid); return it != notes.end() ? it->second : juce::String(); }
 
     // Els camps d'un insert nou per a un plugin
     static std::vector<std::pair<std::string, std::string>> fieldsFor (const juce::PluginDescription& d)
@@ -192,9 +264,11 @@ public:
         editors[uid] = std::make_unique<EditorWindow> (p->inst->getName(), ed, [this, uid] { juce::MessageManager::callAsync ([this, uid] { editors.erase (uid); }); });
     }
     void closeEditors() { editors.clear(); }
+    void forgetClosed() { closedStates.clear(); }               // (escena nova o oberta: ja no es pot desfer)
 
 private:
     static juce::String S (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+    static juce::String U (const char* s) { return juce::String::fromUTF8 (s); }
     void changeListenerCallback (juce::ChangeBroadcaster*) override
     {
         if (auto xml = known.createXml()) settings.setValue ("knownPlugins", xml.get());
@@ -236,6 +310,8 @@ private:
     double rate = 48000.0;
     std::map<std::string, std::shared_ptr<PluginInsert>> plugins;
     std::map<std::string, std::unique_ptr<EditorWindow>> editors;
-    std::map<std::string, juce::String> failed;
+    std::map<std::string, juce::String> failed, notes;
+    std::map<std::string, juce::PluginDescription> swapped;      // uid -> el format que s'ha obert de veritat
+    std::map<std::string, juce::MemoryBlock> closedStates;       // l'últim estat dels que s'han tret (per desfer)
     std::set<std::string> alive;
 };

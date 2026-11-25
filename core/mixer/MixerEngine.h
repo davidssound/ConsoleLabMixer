@@ -50,11 +50,15 @@ public:
     static constexpr int kMaxIns = 16;               // inserts per tira amb fos (els de més, sense)
 
     // Mesuradors d'una tira (el fil d'àudio hi escriu el pic; la interfície el llegeix i el posa a zero)
+    // gateGr no és un pic: és la reducció del GATE ara mateix (la del final de l'últim bloc, amb una resolució de
+    // kGateMeter mostres), perquè la barra segueixi l'atac, el hold i l'alliberament de la porta. Es llegeix sense posar-lo
+    // a zero (si la porta és apagada, val 0).
     struct Meters
     {
         std::atomic<float> inL { 0 }, inR { 0 };       // després del guany d'entrada (el nivell que veuen GATE i COMP)
         std::atomic<float> preL { 0 }, preR { 0 }, postL { 0 }, postR { 0 }, gateGr { 0 }, dynGr { 0 };   // GR en dB (positiu)
     };
+    static constexpr int kGateMeter = 32;
 
     Engine() = default;
     ~Engine() { delete pending.exchange (nullptr); delete current; collect(); }
@@ -565,7 +569,14 @@ private:
                 if (R) for (int i = 0; i < len; ++i) R[i] = hc[1].process (lc[1].process (R[i]));
             }
             // GATE
-            if (gateOn) { gate.process (L, R, len); raise (m.gateGr, gate.grDb); }
+            if (gateOn)
+            {
+                // a trossos de kGateMeter (sona igual: l'estat del processador és de mostra a mostra): grDb és el
+                // màxim de cada crida, i el de l'últim tros és la reducció d'ara
+                for (int i = 0; i < len; i += kGateMeter) gate.process (L + i, R != nullptr ? R + i : nullptr, std::min (kGateMeter, len - i));
+                m.gateGr.store (gate.grDb, std::memory_order_relaxed);
+            }
+            else m.gateGr.store (0.0f, std::memory_order_relaxed);
             if (rt != nullptr && ! rtPost) rtaPush (*rt, L, R, len);
             // EQ
             if (eqOn && neq > 0)

@@ -27,6 +27,15 @@ float EqGraph::yOfDb (double db) const
 
 juce::Point<float> EqGraph::handleOf (int band) const
 {
+    if (band >= numBands)
+    {
+        // un filtre de tall: a la seva freqüència, sobre la corba (apagat: a 0 dB)
+        const auto& c = cuts[(size_t) (band - numBands)];
+        const double f = juce::jlimit (20.0, 20000.0, c.freq());
+        const auto in = getLocalBounds().toFloat().reduced (2.0f);
+        const double db = c.on() && totalDb ? totalDb (f) : 0.0;
+        return { juce::jlimit (in.getX() + 12.0f, in.getRight() - 12.0f, xOfFreq (f)), juce::jlimit (in.getY() + 9.0f, in.getBottom() - 9.0f, yOfDb (db)) };
+    }
     const int type = bandType (band);
     const double f = mp::eqFreqHz (bandRaw (band, 1));
     const double g = mp::isCutType (type) ? 0.0 : mp::eqGainDb (bandRaw (band, 2));
@@ -37,7 +46,7 @@ int EqGraph::bandAt (juce::Point<float> p, float maxDist) const
 {
     int best = -1;
     float bestD = maxDist;
-    for (int b = 0; b < numBands; ++b)
+    for (int b = 0; b < numBands + (int) cuts.size(); ++b)
     {
         const float d = handleOf (b).getDistanceFrom (p);
         if (d < bestD) { bestD = d; best = b; }
@@ -70,6 +79,7 @@ uint64_t EqGraph::signature() const
         s.add (bandType (b));
         for (int k = 1; k <= 3; ++k) s.add ((double) bandRaw (b, k) * 100.0);
     }
+    for (const auto& c : cuts) { s.add (c.freq()); s.add (c.on()); }
     for (double f : { 25.0, 60.0, 120.0, 300.0, 700.0, 1500.0, 4000.0, 9000.0, 16000.0 }) s.add (totalDb (f));   // filtres que no són bandes
     return s.h;
 }
@@ -103,7 +113,12 @@ void EqGraph::renderLayers (float scale)
         g.setColour (graphBg);
         g.fillRoundedRectangle (r, 4.0f);
         g.setFont (font (10.0f));
-        for (double f : { 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0 })
+        // línies: cada 10 Hz fins a 100, cada 100 fins a 1k, cada 1k fins al final (les de 100, 1k i 10k, amb el número)
+        std::vector<double> lines;
+        for (int f = 30; f <= 100; f += 10) lines.push_back (f);
+        for (int f = 200; f <= 1000; f += 100) lines.push_back (f);
+        for (int f = 2000; f < 20000; f += 1000) lines.push_back (f);
+        for (double f : lines)
         {
             const float x = xOfFreq (f);
             const bool major = f == 100.0 || f == 1000.0 || f == 10000.0;
@@ -170,9 +185,28 @@ void EqGraph::renderLayers (float scale)
             g.setFont (font (11.0f, true));
             g.drawText (juce::String (b + 1), juce::Rectangle<float> (hp.x - 9, hp.y - 9, 18, 18), juce::Justification::centred);
         }
+        // els filtres de tall (LC, HC): apagats, només la vora
+        for (size_t k = 0; k < cuts.size(); ++k)
+        {
+            const int idx = numBands + (int) k;
+            const auto hp = handleOf (idx);
+            const bool on = cuts[k].on();
+            const auto box = juce::Rectangle<float> (hp.x - 11, hp.y - 8, 22, 16);
+            if (on)
+            {
+                g.setColour (cutColour.withAlpha (idx == dragBand ? 0.95f : 0.75f));
+                g.fillRoundedRectangle (box, 4.0f);
+            }
+            g.setColour (on ? cutColour.brighter (0.4f) : cutColour.withAlpha (0.55f));
+            g.drawRoundedRectangle (box, 4.0f, 1.5f);
+            g.setColour (on ? juce::Colours::black : cutColour.withAlpha (0.7f));
+            g.setFont (font (10.0f, true));
+            g.drawText (cuts[k].label, box, juce::Justification::centred);
+        }
         g.setColour (dimText);
         g.setFont (font (10.0f));
-        g.drawText (juce::String::fromUTF8 ("arrossega: freq./guany · roda: Q · doble clic: 0 dB"),
+        g.drawText (juce::String::fromUTF8 (cuts.empty() ? "arrossega: freq./guany · roda: Q · doble clic: 0 dB"
+                                                         : "arrossega: freq./guany · roda: Q · doble clic: 0 dB (LC / HC: ON / OFF)"),
                     in.reduced (4.0f).removeFromTop (12), juce::Justification::topRight);
     }
 }
@@ -229,6 +263,14 @@ void EqGraph::mouseDown (const juce::MouseEvent& e)
 
 void EqGraph::mouseDrag (const juce::MouseEvent& e)
 {
+    if (dragBand >= numBands)
+    {
+        // un filtre de tall: la freqüència (i, si era apagat, l'encén)
+        auto& c = cuts[(size_t) (dragBand - numBands)];
+        if (c.setFreq) c.setFreq (juce::jlimit (c.lo, c.hi, freqOfX (e.position.x)));
+        if (! c.on() && c.setOn) c.setOn (true);
+        return;
+    }
     if (dragBand < 0 || ! setBandRaw) return;
     const auto r = getLocalBounds().toFloat().reduced (2.0f);
     setBandRaw (dragBand, 1, mp::clamp01 ((e.position.x - r.getX()) / r.getWidth()));
@@ -242,6 +284,7 @@ void EqGraph::mouseDrag (const juce::MouseEvent& e)
 void EqGraph::mouseDoubleClick (const juce::MouseEvent& e)
 {
     const int b = bandAt (e.position, 16.0f);
+    if (b >= numBands) { auto& c = cuts[(size_t) (b - numBands)]; if (c.setOn) c.setOn (! c.on()); return; }
     if (b >= 0 && setBandRaw) setBandRaw (b, 2, 0.5f);
 }
 
@@ -249,7 +292,7 @@ void EqGraph::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelD
 {
     int b = bandAt (e.position, 40.0f);
     if (b < 0) b = dragBand;
-    if (b < 0 || ! setBandRaw) return;
+    if (b < 0 || b >= numBands || ! setBandRaw) return;                  // (els filtres de tall no tenen Q)
     setBandRaw (b, 3, mp::clamp01 (bandRaw (b, 3) - w.deltaY * 0.08f));
 }
 

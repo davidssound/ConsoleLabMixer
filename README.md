@@ -40,6 +40,9 @@ els circuits del LA-2A i el 1176).
   - FADER: fader, pan i mute.
   - A un grup, la tira d'on s'ha copiat no es toca. No es pot desfer.
   - Les icones de GATE, EQ i COMP també enganxen aquella secció d'una tira copiada sencera.
+- **El gràfic de l'EQ:** línies cada 10 Hz fins a 100, cada 100 fins a 1k i cada 1k fins a 20k (amb el número a 100,
+  1k i 10k). **LC** i **HC** (els filtres de la caixa ENTRADA) també hi surten com a punts: arrossegar-los canvia la
+  freqüència (i, si eren apagats, els encén); doble clic els encén o els apaga. Apagats, només en surt la vora.
 - **RTA a l'EQ:** l'espectre del canal obert, darrere la corba de l'EQ (100 bandes de 20 Hz a 20 kHz, de -90 a
   0 dBFS, i cau a poc a poc com un mesurador). **RTA** l'encén o l'apaga; **POST EQ / PRE EQ** diu on mira: després de
   l'EQ (el que surt, abans de la DINÀMICA) o abans (després del GATE). Tots dos es recorden a la configuració de l'app.
@@ -47,19 +50,27 @@ els circuits del LA-2A i el 1176).
 - **Entrades i sortides:** cada canal tria les seves entrades físiques; la pàgina **E/S** diu què surt per cada sortida
   física: el post-fader (L o R) d'un canal, el pre-fader (sortida directa) o l'entrada.
 - **Inserts** (després del COMP, abans del fader), a la pàgina CANAL: ON, ▲ (l'ordre) i × (treure'l).
-  - **+ EFECTE:** els efectes de Console Lab, els 63 del rack de la WING (reverbs, delays, modulació, pitch,
+  - **+ EFECTE:** els efectes de Console Lab: els 63 del rack de la WING (reverbs, delays, modulació, pitch,
     excitadors, subharmònics, amplificadors, EQ, dinàmica, channel strips), per famílies. Clic al nom: la finestra de
     l'efecte, la mateixa que la pàgina d'efectes de Console Lab: la pantalla (la cua de la reverb, les repeticions del
     delay, el LFO, la corba d'EQ, la dinàmica, l'amplificador...) amb els mesuradors IN / OUT, què el fa sonar, tots
     els controls, el MIX (sec / processat), l'ON i un desplegable per **canviar de model** (posa els valors per defecte
     del nou). El GEQ hi té els 31 faders; el C5-Combinator, les 5 bandes amb el SOLO (per escoltar: no es desa).
     Sonen amb el mateix motor que l'emulació de la WING (`fxkit/`, compartit amb Console Lab).
+    A AMP, després del RACKAMP, hi ha la **PSA-1 (circuit)**: la SansAmp PSA-1 feta a partir del seu esquema (com el
+    LA-2A i el 1176 (circuit)), amb els mateixos controls que el RACKAMP (sense CABINET). Té 0,65 ms de latència a
+    48 kHz (es compensa) i gasta més CPU que els altres (~11 % d'un nucli en estèreo). Vegeu `fxkit/circuits/README.md`.
   - **+ PLUGIN:** plugins VST3 / AU. S'obre una finestra amb la **cerca** a dalt (escriu-hi part del nom, del
     fabricant o de la categoria: "pro q", "waves reverb"...), els **fabricants** a l'esquerra (Tots, ★ Recents i cada
     fabricant, amb quants n'hi ha) i els **plugins** a la dreta (fabricant, categoria i format). Doble clic, Retorn o
     Afegeix: el posa al canal. Amb el teclat: escriu, ↑ ↓ i Retorn; Esc tanca. Si tens VST3 i AU, es pot triar el
     format. Recorda el fabricant, el format i els últims plugins fets servir. Clic al nom d'un insert: la finestra del
     plugin. L'estat de cada plugin es desa a l'escena.
+  - **Waves:** el primer plugin de Waves que s'obre (amb la WaveShell encara sense carregar) sovint surt un altre (en
+    demanar el CLA-2A, el Berzerk Distortion...). El mesclador comprova el nom del que s'ha obert i, si no és el bo,
+    el torna a obrir (amb el primer encara obert, el segon ja és el bo); si no, prova el mateix plugin en l'altre
+    format (VST3 / AU) i l'escena passa a dir aquest. Si tot i així no és el bo, el nom de l'insert ho diu en vermell
+    ("⚠ un altre") i el rètol (passant-hi el ratolí) diu quin s'ha obert. És el mateix que fa el FxProbe de M32Emu.
   - **Latència (per al directe):** al cercador, la columna LATÈNCIA (en ms, a la freqüència de la targeta) i a cada
     fila d'insert del canal; a dalt de la caixa INSERTS, la **latència del canal** (GATE / COMP i inserts encesos). Si
     passa de 10 ms, en vermell. La d'un plugin només se sap quan s'ha obert alguna vegada: es recorda cada cop que
@@ -92,11 +103,24 @@ els circuits del LA-2A i el 1176).
   150 % a quedar-se al voltant del 30 %).
 - L'aspecte és el de la WING: pàgines **CANALS** (mini-EQ, GATE / COMP / INS amb la reducció, pan, mute, fader i
   mesuradors; clic al nom: el canal), **CANAL** (ENTRADA, GATE i DINÀMICA amb la corba, EQ amb el gràfic, ENVIAMENTS,
-  INSERTS i el fader) i **E/S**. A CANALS, els bancs **TOTS**, **CANALS**, **BUSOS** i **MAINS · MATRIUS**.
-- **L'ordre dels canals:** sempre per grups, **canals, busos, mains, matrius** (també a TOTS). Per canviar-lo, encén
-  **ORDENA** a CANALS i arrossega el nom d'un canal dins del seu grup (una línia taronja diu on anirà). Amb ORDENA
-  apagat, el nom només obre el canal (no es pot desordenar per error).
-- A la pàgina CANAL, **◀ ▶** van al canal anterior o al següent.
+  INSERTS i el fader) i **E/S**. La barra de reducció del GATE ensenya la reducció d'ara (segueix l'atac, el hold i
+  l'alliberament de la porta); la del COMP, el pic i cau a poc a poc. A CANALS, els bancs **TOTS**, **CANALS**, **BUSOS** i **MAINS · MATRIUS**. Cada banc recorda on el tenies
+  (l'scroll de costat), també quan tornes de CANAL o d'E/S i en tornar a obrir l'app.
+- **L'ordre dels canals:** encén **ORDENA** a CANALS i arrossega el nom d'un canal (una línia taronja diu on anirà).
+  Amb ORDENA apagat, el nom només obre el canal (no es pot desordenar per error).
+  - A **TOTS**, l'ordre és lliure: pots barrejar canals, busos, mains i matrius com vulguis. Es desa amb l'escena. Un
+    canal nou va després de l'últim canal. **PER GRUPS** (al costat d'ORDENA) hi torna a posar l'ordre per grups.
+  - A **CANALS**, **BUSOS** i **MAINS · MATRIUS**, cada tira es mou dins del seu grup. Aquest ordre (canals, busos,
+    mains, matrius) és el de TOTS mentre no n'hi hagis fet un de lliure.
+- **Colors:** clic dret al nom d'una tira a CANALS, o **COLOR** a la pàgina CANAL. Hi ha 12 colors i "Sense color". La
+  tira queda tenyida, translúcida (a CANALS, tota la tira; a CANAL, la franja del nom i la caixa del fader). Es desa
+  amb l'escena, i "NOM I COLOR" l'enganxa a una altra tira.
+- A la pàgina CANAL, **◀ ▶** van al canal anterior o al següent, en l'ordre de TOTS.
+- **Desfer i refer:** Edita → Desfés (⌘Z) i Refés (⇧⌘Z). Desfà qualsevol canvi de l'escena (valors, tires, envios,
+  inserts, ordre, colors...), fins a 200 passos. Moure un fader o girar un potenciòmetre seguit és un sol pas. No
+  desfà els solos (no són de l'escena) ni els paràmetres de dins d'un plugin (cada plugin té el seu desfer); un plugin
+  tret i tornat a posar amb ⌘Z torna amb els paràmetres que tenia. Obrir una escena o fer-ne una de nova esborra la
+  història.
 - **Escenes** `.clmix` (JSON): Arxiu → Escena nova (⌘N), Obre (⌘O), Desa (⌘S), Desa com a (⇧⌘S) (si l'escena encara
   no té fitxer, Desa pregunta on, com Desa com a). L'escena actual es desa sola i es torna
   a obrir en engegar. Configuració → Targeta de so.
@@ -129,6 +153,8 @@ L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre 
 - `"Console Lab Mixer" --shot carpeta`: captures de les pàgines (no obre la targeta ni desa res).
 - `"Console Lab Mixer" --scan-test [VST3|AU]`: la cerca de plugins sencera, amb una llista nova en una carpeta temporal
   (no toca la de l'app); escriu el registre i surt.
+- `"Console Lab Mixer" --check-open [text] [quants]`: obre els plugins de la llista de l'app que contenen el text (els
+  deixa oberts, com els inserts) i diu de cada un si s'ha obert el bo, si s'ha arreglat (Waves) o si és un altre.
 
 ## D'on ve el nucli
 

@@ -87,6 +87,19 @@ public:
     std::function<double (int, double)> bandDb;             // resposta d'una banda
     std::function<bool()> isOn;
     std::vector<float> rta;                                 // dBFS per banda logarítmica (20 Hz - 20 kHz)
+    // Filtres de tall (LO CUT, HI CUT) com a punts sobre la corba: arrossegar-los canvia la freqüència (i l'encén);
+    // doble clic l'encén o l'apaga
+    struct Cut
+    {
+        juce::String label;                                 // "LC", "HC"
+        double lo = 20.0, hi = 20000.0;                     // rang de la freqüència
+        std::function<double()> freq;
+        std::function<void (double)> setFreq;
+        std::function<bool()> on;
+        std::function<void (bool)> setOn;
+    };
+    std::vector<Cut> cuts;
+    juce::Colour cutColour = juce::Colour (0xffb0b8c4);
     juce::Colour backdrop = m32ui::panel;                   // el color del panell on va (el gràfic és opac)
 
     EqGraph() { setOpaque (true); }
@@ -104,7 +117,7 @@ private:
     float xOfFreq (double f) const;
     double freqOfX (float x) const;
     float yOfDb (double db) const;
-    juce::Point<float> handleOf (int band) const;
+    juce::Point<float> handleOf (int band) const;            // (band >= numBands: el filtre de tall band - numBands)
     int bandAt (juce::Point<float> p, float maxDist) const;
 
     // La graella i les corbes es dibuixen en dues imatges que només es tornen a fer quan canvia l'EQ (o la mida);

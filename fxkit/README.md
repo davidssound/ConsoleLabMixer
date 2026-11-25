@@ -1,6 +1,6 @@
 # fxkit — els efectes de Console Lab com si fossin plugins
 
-Cada efecte (els 63 del rack de la WING: reverbs, delays, modulació, pitch, excitadors, subharmònics, amplificadors,
+Cada efecte (els 63 del rack de la WING i els circuits de fxkit, ara la PSA-1 (circuit): reverbs, delays, modulació, pitch, excitadors, subharmònics, amplificadors,
 EQ, dinàmica, channel strips) es fa servir com un plugin, sense ser-ho: té una **descripció**, un **estat**, una
 **unitat que sona**, uns **mesuradors** i un **editor**. Qualsevol mesclador el connecta igual. És **compartit** entre
 M32Emu (Console Lab) i el Console Lab Mixer: el mateix codi fa sonar i dibuixa cada efecte als dos llocs.
@@ -10,6 +10,7 @@ M32Emu (Console Lab) i el Console Lab Mixer: el mateix codi fa sonar i dibuixa c
 | `FxUnit.h` | Descripció (`Info`, `Param`, `catalog()`, `find()`), estat (`defaultState`, `configOf`), la unitat (`Unit`) i els mesuradors (`Meters`). Sense JUCE | `core/` |
 | `ui/FxGraphics.h` | La pantalla de cada família (cua de reverb, repeticions, LFO, corba d'EQ, dinàmica, amplificador, pitch, Combinator), el color de cada família i una unitat de rack (`wingfx::display`, `lookOf`, `rackUnit`) | JUCE, `core/`, `M32LookAndFeel.h` |
 | `ui/FxEditor.h` | L'editor (`fxkit::ui::FxEditor`) i una finestra (`FxWindow`), lligats a l'amfitrió per un `Binding` | el mateix |
+| `circuits/` | Efectes a part, fets a partir de l'esquema (com el LA-2A i el 1176 (circuit) del nucli): ara, la PSA-1 (circuit), `PSA1-C`. Vegeu `circuits/README.md` | res (C++ pur) |
 | `PER_A_M32EMU.md` | Les instruccions per posar-ho a M32Emu | |
 
 `M32LookAndFeel.h` el busca pel camí d'includes: els dos projectes en tenen la mateixa còpia (`ui/` aquí, `plugin/` a
@@ -24,7 +25,7 @@ M32Emu).
 | `prepareToPlay` | `fxkit::Unit u (freqüència)`: tota la memòria es reserva aquí |
 | `processBlock` | `u.process (L, R, n)` al fil d'àudio, en el lloc. `R = nullptr`: mono (rep el mateix als dos costats i en torna la mitjana). Qualsevol `n` (internament, trossos de 256) |
 | canviar paràmetres | `u.setState (json)` o `u.setConfig (wing::Fx)` al fil de missatges. El fil d'àudio ho copia a l'inici del bloc sense esperar mai (si algú ho està escrivint, al bloc següent) |
-| `getLatencySamples` | `u.latency()` (ara, 0 a tots) |
+| `getLatencySamples` | `u.latency()`: 0 a tots, menys la PSA-1 (circuit) (31 mostres a 48 kHz) |
 | mesuradors | `u.meters`: `inL / inR`, `outL / outR` (100 % processat), `gr` (dB), `bandLvl / bandGr` (Combinator). `Meters::take` els llegeix i els posa a zero |
 | `createEditor` | `fxkit::ui::FxEditor (binding)` o `fxkit::ui::FxWindow (títol, binding, enTancar)` |
 

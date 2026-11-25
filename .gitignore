@@ -2,3 +2,5 @@ build/
 .DS_Store
 *.xcuserstate
 xcuserdata/
+sansamp_psa1.py
+spl transient designer.cpp

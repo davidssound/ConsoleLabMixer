@@ -35,7 +35,8 @@ src/MixerMain.cpp      l'app: Session (model, motor, TaskPool, targeta, PluginRa
                        arrossegar), CANAL (◀ ▶: canal anterior / següent; COPIA / ENGANXA la tira: PasteStripDialog; ENTRADA, GATE, EQ,
                        DINÀMICA, ENVIAMENTS, INSERTS, fader), E/S; menús i dreceres (ordres de MixerApp);
                        --shot carpeta (captures) i --plugin-selftest (AU d'Apple)
-src/PluginRack.h       plugins VST3 / AU: PluginInsert (mixer::InsertProcessor), estat a l'escena, latència, finestres
+src/PluginRack.h       plugins VST3 / AU: PluginInsert (mixer::InsertProcessor), estat a l'escena, latència, finestres;
+                       createChecked (Waves: el primer s'obre malament; es torna a obrir i es comprova el nom), --check-open
 src/PluginScan.h       Configuració → Cerca plugins...: al fil de missatges, un fitxer cada vegada (Waves no es deixa obrir des d'un altre fil), diu per on va; --scan-test
 src/PluginBrowser.h    "+ PLUGIN": finestra per triar plugin (cerca, fabricants, plugins, ★ Recents; latència: latui, PluginRack::latencyMs / measureLatency, "pluginLatency" a la configuració)
 core/mixer/            MixerModel.h (escena JSON .clmix: canals, envios sense bucles, sortides, inserts, ordre),
@@ -43,6 +44,8 @@ core/mixer/            MixerModel.h (escena JSON .clmix: canals, envios sense bu
                        bloquejos al fil d'àudio), TaskPool.h (fils; actius, spin, refreshThreads), FxInsert.h (una
                        fxkit::Unit com a insert), MixerState.h. Vegeu core/mixer/README.md
 fxkit/                 els efectes com a plugins, compartit amb M32Emu: FxUnit.h (catàleg, estat JSON, Unit, Meters),
+                       circuits/ (efectes a part, de l'esquema: Psa1Circuit.h, la PSA-1 (circuit), PSA1-C, amb les claus
+                       del RACKAMP; psa1/: el model de Python del David; vegeu circuits/README.md),
                        ui/FxGraphics.h (pantalla de cada família), ui/FxEditor.h (editor i finestra, Binding). Vegeu
                        fxkit/README.md. Al mesclador: fxBinding (MixerMain.cpp), FxInsert / FxRack (core/mixer)
 ui/                    WingLook.h (colors, caixes, mesuradors, fader de la WING), Graphs.h/.cpp (Knob, EqGraph,
@@ -70,7 +73,8 @@ Fils: després de tocar MixerEngine o TaskPool, passa també `mixer_tests` amb `
 - Els fils de càlcul: temps real amb el període de la targeta i al workgroup (Session, `makeRealtime`). Si giren
   esperant feina més del que permet el pressupost de temps real (80 % del període), el sistema els castiga: vigila
   `setSpin`.
-- L'ordre de les tires és sempre per grups (canals, busos, mains, matrius): no ho trenquis al model.
+- L'ordre de les tires és sempre per grups (canals, busos, mains, matrius): no ho trenquis al model. L'ordre lliure
+  de CANALS -> TOTS és a part (`allOrder`, només per mostrar-les).
 
 ## Estat (23-11-2026)
 
@@ -81,7 +85,10 @@ com a plugins, amb la pantalla de M32Emu i canvi de model), fils en
 temps real al workgroup (actius segons l'escena), cerca de plugins pròpia, mode dels busos (PRE / POST / SUBGRUP),
 SOF als busos i matrius, copiar i enganxar GATE / EQ / COMP, copiar una tira sencera i enganxar-ne els mòduls triats
 (també els inserts amb els paràmetres), dreceres de teclat (⌘N / ⌘O / ⌘S / ⇧⌘S, ⇧⌘C / ⇧⌘V: ordres de l'app,
-`ApplicationCommandManager`), ORDENA, RTA a l'EQ (PRE / POST).
+`ApplicationCommandManager`), ORDENA (a TOTS, ordre lliure: `allOrder`), colors de les tires, l'scroll de cada banc
+es recorda, RTA a l'EQ (PRE / POST), desfer / refer (⌘Z / ⇧⌘Z, menú Edita: fotos de l'escena, Session::undo),
+LC / HC com a punts al gràfic de l'EQ, PSA-1 (circuit) a + EFECTE (fxkit/circuits: el model de Python del David,
+fidel; el RACKAMP no es toca).
 
 Pendent: DCA, enllaç de faders, escenes amb noms, que M32Emu adopti fxkit (`fxkit/PER_A_M32EMU.md`), efectes de la M32
 als inserts (com a unitats de fxkit), proves amb UAD i Waves des de diversos fils (el David fa servir UADx).
