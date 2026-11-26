@@ -30,7 +30,9 @@ Cada tira: entrades (físiques i envios) → guany i fase → LO CUT / HI CUT �
 M32: LCUT, LSHV, PEQ, VEQ, HSHV, HCUT) → **COMP** → inserts → *pre* → mute, fader, pan → *post* (sempre L/R).
 
 Els llocs GATE i COMP fan servir el processador propi de la WING (`wing::Engine::NativeChain`): qualsevol dels 32 models
-de `wingdyn/` o un circuit de Console Lab (LA-2A i 1176), amb les mateixes claus que a la WING.
+de `wingdyn/` o un circuit de Console Lab (LA-2A i 1176), amb les mateixes claus que a la WING. El Wave Designer
+(WAVE) i el Transient Designer (circuit) (SPLTD-C) els fa sonar `fxkit::dyn` (`DynSlotCfg::kit`; al motor, `gateK` i
+`dynK` en lloc del `NativeChain`): vegeu `fxkit/dyn/README.md`.
 
 ## Envios (graf lliure)
 

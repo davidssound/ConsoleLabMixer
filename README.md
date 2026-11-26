@@ -9,7 +9,9 @@ els circuits del LA-2A i el 1176).
 - **Canals sense límit**, de quatre menes: **canal** (mono o estèreo), **bus**, **matriu** i **main**. Tots tenen el
   mateix: entrada (qualsevol entrada física), guany, fase, LO CUT / HI CUT, **GATE**, **EQ** de 4 bandes, **COMP**,
   inserts, mute, fader i pan. Als llocs GATE i COMP hi va qualsevol dels 32 models de dinàmica de la WING o els circuits
-  (LA-2A i 1176). Es creen amb els botons de dalt (+ CANAL, + CANAL ST, + BUS, + MATRIU, + MAIN) o el menú Canal.
+  (LA-2A, 1176 i Transient Designer). El **Wave Designer** (modelador de transitoris: ATTACK, SUSTAIN) sona com el Waves
+  Smack Attack, amb què s'ha calibrat; el **Transient Designer (circuit)** és l'SPL Transient Designer fet a partir de
+  l'esquema, amb els mateixos controls (vegeu `fxkit/dyn/README.md`). Es creen amb els botons de dalt (+ CANAL, + CANAL ST, + BUS, + MATRIU, + MAIN) o el menú Canal.
 - **Envios lliures:** qualsevol canal pot enviar a qualsevol altre (un canal a un bus, un bus a un altre bus, un main a
   una matriu...), amb nivell, pan i presa (entrada, pre-fader o post-fader). No deixa fer bucles: la llista "+ Envia a..." només
   mostra on es pot enviar.
@@ -57,9 +59,11 @@ els circuits del LA-2A i el 1176).
     els controls, el MIX (sec / processat), l'ON i un desplegable per **canviar de model** (posa els valors per defecte
     del nou). El GEQ hi té els 31 faders; el C5-Combinator, les 5 bandes amb el SOLO (per escoltar: no es desa).
     Sonen amb el mateix motor que l'emulació de la WING (`fxkit/`, compartit amb Console Lab).
-    A AMP, després del RACKAMP, hi ha la **PSA-1 (circuit)**: la SansAmp PSA-1 feta a partir del seu esquema (com el
-    LA-2A i el 1176 (circuit)), amb els mateixos controls que el RACKAMP (sense CABINET). Té 0,65 ms de latència a
-    48 kHz (es compensa) i gasta més CPU que els altres (~11 % d'un nucli en estèreo). Vegeu `fxkit/circuits/README.md`.
+    El **RACKAMP** sona com la SansAmp PSA-1 de Tech 21 (el plugin AP SansAmp Rack, amb què s'ha ajustat). Després, a
+    AMP, hi ha la **PSA-1 (circuit)**: el mateix circuit, amb els valors de l'esquema tal com són i els mateixos
+    controls (sense CABINET). Tots dos tenen 0,65 ms de latència a 48 kHz (es compensa) i gasten més CPU que els altres
+    (~11 % d'un nucli en estèreo). A DINÀMICA, al final, hi ha els **circuits** dels llocs GATE / COMP (LA-2A, 1176 i
+    Transient Designer), per posar-los en un insert. Vegeu `fxkit/circuits/README.md`.
   - **+ PLUGIN:** plugins VST3 / AU. S'obre una finestra amb la **cerca** a dalt (escriu-hi part del nom, del
     fabricant o de la categoria: "pro q", "waves reverb"...), els **fabricants** a l'esquerra (Tots, ★ Recents i cada
     fabricant, amb quants n'hi ha) i els **plugins** a la dreta (fabricant, categoria i format). Doble clic, Retorn o
@@ -155,6 +159,9 @@ L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre 
   (no toca la de l'app); escriu el registre i surt.
 - `"Console Lab Mixer" --check-open [text] [quants]`: obre els plugins de la llista de l'app que contenen el text (els
   deixa oberts, com els inserts) i diu de cada un si s'ha obert el bo, si s'ha arreglat (Waves) o si és un altre.
+- `"Console Lab Mixer" --render "plugin" entrada.wav sortida.wav ["Nom=valor" ...]`: fa passar un fitxer per un plugin
+  de la llista de l'app, com un insert, amb els paràmetres que es diguin (el text del plugin o `n:0.5`), i en desa la
+  sortida. Serveix per mesurar plugins amb senyals propis (el Smack Attack: `fxkit/dyn/wave/`).
 
 ## D'on ve el nucli
 

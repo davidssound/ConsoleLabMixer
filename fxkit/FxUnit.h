@@ -32,7 +32,8 @@
                                                     // PER_A_M32EMU.md: allà ha d'anar a un fitxer propi, NativeChain.h)
 #include "../core/FxDsp.h"                          // m32::FxProcessor (els motors de la M32)
 #include "../core/WingCombinator.h"
-#include "circuits/Psa1Circuit.h"                   // la SansAmp PSA-1 (PSA1-C), del seu esquema
+#include "circuits/Psa1Circuit.h"                   // la SansAmp PSA-1 (PSA1-C i el RACKAMP), del seu esquema
+#include "dyn/DynKit.h"                             // el Transient Designer (circuit), com a insert
 
 namespace fxkit {
 
@@ -100,10 +101,13 @@ namespace detail
     }
 }
 
-// ---- Circuits de fxkit (fxkit/circuits/): efectes a part, fets a partir de l'esquema de l'aparell ------------------
-// Com el LA-2A (circuit) i el 1176 (circuit) dels llocs de dinàmica: tenen les claus del model de la WING del mateix
-// aparell (perquè una memòria de la WING el pugui desar com aquell model) i van just després a la llista.
-inline constexpr int kCircuitPsa1 = 1;                    // PSA1-C: la SansAmp PSA-1 (circuits/Psa1Circuit.h); claus del RACKAMP
+// ---- Circuits de fxkit: efectes a part, fets a partir de l'esquema de l'aparell ---------------------------------------
+// Tenen les claus del model de la WING del mateix aparell (perquè una memòria de la WING el pugui desar com aquell
+// model). A la llista van just després d'aquell model (la PSA-1) o al final de la seva família (els de dinàmica).
+inline constexpr int kCircuitPsa1 = 1;                    // PSA1-C: la SansAmp PSA-1 de l'esquema (circuits/Psa1Circuit.h); claus del RACKAMP
+inline constexpr int kCircuitRackAmp = 2;                 // (el RACKAMP: la mateixa PSA-1 amb els valors ajustats al plugin)
+inline constexpr int kCircuitDyn = 3;                     // LA2A-C, 1176-C: els circuits dels llocs de dinàmica (NativeChain), com a insert
+inline constexpr int kCircuitSplTd = 4;                   // SPLTD-C: el Transient Designer (circuit) (dyn/), com a insert
 inline constexpr const char* kPsa1Code = "PSA1-C";
 
 // Tots els efectes, en l'ordre de la pàgina d'efectes de la WING (per famílies), i els circuits de fxkit
@@ -123,6 +127,21 @@ inline const std::vector<Info>& catalog()
                 v.push_back (i);
             }
         }
+        // Els circuits dels llocs de dinàmica (LA-2A, 1176, Transient Designer), també com a efectes: al final de la
+        // família DYN. Les claus del lloc de dinàmica, sense "mix" (el MIX és el de l'efecte, "fxmix"). La pantalla és
+        // la de dinàmica (amb el Precision Limiter de la WING com a model: la família i la barra de reducció).
+        const wing::FxModel* look = wing::findFxModel ("LIMITER");
+        int at = 0;
+        for (int k = 0; k < (int) v.size(); ++k) if (v[(size_t) k].family == "DYN") at = k + 1;
+        auto add = [&] (const wing::DynModel& dm, int kind)
+        {
+            Info i;
+            i.code = dm.code; i.name = dm.name; i.family = "DYN"; i.model = look; i.circuit = kind; i.emulated = true;
+            for (const auto& p : dm.params) if (std::string (p.key) != "mix") i.params.push_back (detail::paramOf (p));
+            v.insert (v.begin() + at++, i);
+        };
+        for (const auto& dm : wing::circuitLibrary()) add (dm, kCircuitDyn);
+        for (const auto& dm : dyn::circuits()) add (dm, kCircuitSplTd);
         return v;
     }();
     return c;
@@ -197,8 +216,14 @@ inline circuit::Psa1Circuit::Knobs psa1Knobs (const wing::Fx& f)
 {
     circuit::Psa1Circuit::Knobs k;
     const auto& r = f.real;
-    k.pre = r[0]; k.drive = r[1]; k.buzz = r[2]; k.punch = r[3]; k.crunch = r[4]; k.high = r[5]; k.low = r[6]; k.level = r[7];
+    k.pre = r[0]; k.drive = r[1]; k.buzz = r[2]; k.punch = r[3]; k.crunch = r[4]; k.high = r[5]; k.low = r[6]; k.level = r[7]; k.cab = r[8] > 0.5f;
     return k;
+}
+inline dyn::Cfg splTdCfg (const wing::Fx& f)
+{
+    dyn::Cfg c;
+    c.kind = dyn::kSplTd; c.att = f.real[0]; c.sust = f.real[1]; c.outDb = f.real[2]; c.mix = 1.0f;   // (el MIX: el de l'efecte)
+    return c;
 }
 // Amb què sona (per explicar-ho a la finestra; UTF-8)
 inline std::string soundNote (const std::string& code, const wing::Fx& fx)
@@ -208,6 +233,12 @@ inline std::string soundNote (const std::string& code, const wing::Fx& fx)
     if (fx.type < 0) return "No s'emula: el so passa sense tocar. Els controls es conserven.";
     if (circuitOf (fx) == kCircuitPsa1)
         return "So: el circuit de la SansAmp PSA-1 (Tech 21), de l'esquema: cada etapa amb els seus components, els díodes i els rails. Els valors de les zones tapades de l'esquema són l'esbós del traçador.";
+    if (circuitOf (fx) == kCircuitRackAmp)
+        return "So: el circuit de la SansAmp PSA-1 (Tech 21), ajustat amb l'AP SansAmp Rack (el plugin de Tech 21). S'hi assembla molt.";
+    if (circuitOf (fx) == kCircuitSplTd)
+        return "So: el circuit de l'SPL Transient Designer, de l'esquema (el mateix que al lloc de dinàmica).";
+    if (fx.type == wing::kNativeFx && (fx.nat.la2a.on || fx.nat.fet.on))
+        return std::string ("So: el circuit del ") + (fx.nat.la2a.on ? "LA-2A" : "1176") + ", de l'esquema (el mateix que al lloc de dinàmica).";
     if (fx.type == wing::kNativeFx) return "So: processador propi (filtres, gate, EQ, bandes dinàmiques, compressor, limitador). S'hi assembla, no és idèntic.";
     if (fx.type == wing::kCombinatorFx) return "So: compressor de 5 bandes propi (crossovers Linkwitz-Riley, un compressor per banda, SBC). S'hi assembla, no és idèntic.";
     if (fx.type < m32::FX_NUM_TYPES) return "So: " + m32::fxTypes()[(size_t) fx.type].name + " de l'emulació, amb els paràmetres convertits. S'hi assembla, no és idèntic.";
@@ -219,7 +250,38 @@ inline wing::Fx configOf (const wing::JValue& state)
 {
     const wing::JValue* m = state.child ("mdl");
     const Info* inf = m != nullptr ? find (m->str()) : nullptr;
+    const wing::FxRead r { &state };
+    if (inf != nullptr && inf->circuit == 0 && inf->code == "RACKAMP")
+    {
+        // el RACKAMP: la PSA-1 amb els valors ajustats a l'AP SansAmp Rack (el processador propi, només per a la pantalla)
+        wing::Fx fx = wing::detail::fxOf (&state);
+        fx.type = wing::kNativeFx;
+        const char* keys[] = { "pre", "drive", "buzz", "punch", "crunch", "heq", "leq", "out" };
+        for (int i = 0; i < 8; ++i) fx.real[(size_t) i] = (float) r.num (keys[i], 5);
+        fx.real[8] = r.flag ("cab", true) ? 1.0f : 0.0f;
+        fx.real[(size_t) kCircuitTagAt] = kCircuitTag;
+        fx.real[(size_t) kCircuitTagAt + 1] = (float) kCircuitRackAmp;
+        return fx;
+    }
     if (inf == nullptr || inf->circuit == 0) return wing::detail::fxOf (&state);
+    if (inf->circuit == kCircuitDyn)
+    {
+        // LA-2A (circuit), 1176 (circuit): el NativeChain, amb la conversió del lloc de dinàmica
+        wing::Fx fx;
+        fx.mix = (float) r.num ("fxmix", 100) / 100.0f;
+        if (const wing::DynModel* dm = wing::findCircuit (inf->code); dm != nullptr && dm->make != nullptr && dm->make (r, fx.nat)) fx.type = wing::kNativeFx;
+        return fx;
+    }
+    if (inf->circuit == kCircuitSplTd)
+    {
+        wing::Fx fx;
+        fx.type = wing::kNativeFx;
+        fx.mix = (float) r.num ("fxmix", 100) / 100.0f;
+        fx.real[0] = (float) r.num ("att", 0); fx.real[1] = (float) r.num ("sust", 0); fx.real[2] = (float) (r.num ("g", 0) + r.num ("gain", 0));
+        fx.real[(size_t) kCircuitTagAt] = kCircuitTag;
+        fx.real[(size_t) kCircuitTagAt + 1] = (float) kCircuitSplTd;
+        return fx;
+    }
     // un circuit: el processador propi del model de la WING (per a la pantalla) i la marca
     wing::JValue as = state;
     as.make ("mdl")->setString (inf->model != nullptr ? inf->model->code : "");
@@ -227,9 +289,9 @@ inline wing::Fx configOf (const wing::JValue& state)
     fx.type = wing::kNativeFx;
     if (inf->circuit == kCircuitPsa1)
     {
-        const wing::FxRead r { &state };
         const char* keys[] = { "pre", "drive", "buzz", "punch", "crunch", "heq", "leq", "out" };
         for (int i = 0; i < 8; ++i) fx.real[(size_t) i] = (float) r.num (keys[i], 5);
+        fx.real[8] = 1.0f;                                           // (la PSA-1 no té CABINET: sempre la caixa)
     }
     fx.real[(size_t) kCircuitTagAt] = kCircuitTag;
     fx.real[(size_t) kCircuitTagAt + 1] = (float) inf->circuit;
@@ -317,19 +379,36 @@ private:
             cmb.configure (cfg.cmb);
         }
     }
-    int latencyOf (const wing::Fx& f) const { return circuitOf (f) == kCircuitPsa1 ? circuit::Psa1Circuit::latencyFor (fs) : 0; }
+    // El retard d'una configuració: el canvi de freqüència de la PSA-1, o el 1176 (circuit) del NativeChain
+    int latencyOf (const wing::Fx& f) const
+    {
+        const int c = circuitOf (f);
+        if (c == kCircuitPsa1 || c == kCircuitRackAmp) return circuit::Psa1Circuit::latencyFor (fs);
+        if (c == 0 && f.type == wing::kNativeFx && f.nat.fet.on) return wing::Fet1176Circuit::kLatency;
+        return 0;
+    }
     void configure()
     {
         const int circ = circuitOf (cfg);
-        if (circ == kCircuitPsa1)
+        const int was = circuitNow;
+        const int newLat = latencyOf (cfg);
+        if (newLat != latNow) { latNow = newLat; dryPos = 0; dryL.fill (0.0f); dryR.fill (0.0f); }
+        circuitNow = circ;
+        if (circ == kCircuitPsa1 || circ == kCircuitRackAmp)
         {
             const auto k = psa1Knobs (cfg);
-            if (circuitNow != kCircuitPsa1) { psa.configure (k, fs); psa.reset(); dryPos = 0; dryL.fill (0.0f); dryR.fill (0.0f); }
-            else if (! (k == psa.current())) psa.configure (k, fs);
-            circuitNow = circ;
+            const auto& vals = circ == kCircuitRackAmp ? circuit::psa1::rackAmp() : circuit::psa1::schematic();
+            if (was != circ) { psa.configure (k, fs, vals); psa.reset(); }
+            else if (! (k == psa.current())) psa.configure (k, fs, vals);
             return;
         }
-        circuitNow = 0;
+        if (circ == kCircuitSplTd)
+        {
+            const auto c = splTdCfg (cfg);
+            if (was != circ) { td.configure (c, fs); td.reset(); }
+            else if (! (c == td.current())) td.configure (c, fs);
+            return;
+        }
         if (cfg.type == wing::kNativeFx) nat.configure (cfg.nat, fs);
         else if (cfg.type == wing::kCombinatorFx) { cfg.cmb.solo = solo.load (std::memory_order_relaxed); cmb.configure (cfg.cmb); }
     }
@@ -346,11 +425,16 @@ private:
         Meters::raise (meters.inL, peakOf (L, n));
         Meters::raise (meters.inR, peakOf (R, n));
         float gr = 0.0f;
-        if (circuitNow == kCircuitPsa1)
+        if (circuitNow == kCircuitPsa1 || circuitNow == kCircuitRackAmp)
         {
             psa.process (L, b != nullptr ? R : nullptr, n);
             if (b == nullptr) std::copy (L, L + n, R);
-            delayDry (a, b, n, psa.latency());                          // (el sec, amb el mateix retard que el circuit)
+        }
+        else if (circuitNow == kCircuitSplTd)
+        {
+            td.process (L, b != nullptr ? R : nullptr, n);
+            if (b == nullptr) std::copy (L, L + n, R);
+            gr = td.grDb;
         }
         else if (cfg.type == wing::kNativeFx) { nat.process (L, R, n); gr = nat.grDb; }
         else if (cfg.type == wing::kCombinatorFx)
@@ -365,6 +449,7 @@ private:
             gr = proc->gainReductionDb();
             if (cfg.outDb != 0.0f) { const float og = dbGain (cfg.outDb); for (int i = 0; i < n; ++i) { L[i] *= og; R[i] *= og; } }
         }
+        delayDry (a, b, n, latNow);                                     // (el sec, amb el mateix retard que el processat)
         Meters::raise (meters.gr, std::abs (gr));
         Meters::raise (meters.outL, peakOf (L, n));
         Meters::raise (meters.outR, peakOf (R, n));
@@ -400,8 +485,9 @@ private:
     std::atomic<bool> busy { false }, dirty { false };
     std::atomic<int> solo { 0 };
     std::array<float, kBlock> tmpL {}, tmpR {};
-    circuit::Psa1Circuit psa;                                           // PSA1-C (circuitOf)
-    int circuitNow = 0;
+    circuit::Psa1Circuit psa;                                           // PSA1-C i el RACKAMP (circuitOf)
+    dyn::Unit td;                                                       // SPLTD-C (com a insert)
+    int circuitNow = 0, latNow = 0;
     std::array<float, 128> dryL {}, dryR {};
     int dryPos = 0;
     std::atomic<int> lat { 0 };

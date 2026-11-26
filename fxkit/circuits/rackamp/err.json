@@ -1,0 +1,10 @@
+{
+ "text": [
+  "Error que queda (model menys plugin, en dB, mitjana quadr\u00e0tica; entre par\u00e8ntesis, el pitjor):",
+  "  resposta neta, cada control sol (64 mesures, 20 Hz - 16 kHz): 1.7 (9.7)",
+  "  resposta saturada (a les 12, LOW / HIGH): 2.6 (14.6)",
+  "  guany en petit senyal de cada valor de cada control (174 mesures): 0.8 (3.4)",
+  "  corba a 1 kHz, net (DRIVE i CRUNCH a 0, LEVEL al 10): 0.2 dB (0.3); THD model / plugin a -18 i 0 dBFS: 0 / 0 %, 48 / 52 %",
+  "  corba a 1 kHz, a les 12: 0.2 dB (0.2); THD model / plugin a -18 i 0 dBFS: 55 / 58 %, 55 / 59 %"
+ ]
+}

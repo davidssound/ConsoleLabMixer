@@ -4,6 +4,7 @@
 #include "mixer/MixerModel.h"
 #include "mixer/MixerEngine.h"
 #include "mixer/FxInsert.h"
+#include "../fxkit/dyn/spltd/spl_transient_designer.cpp"   // l'original del David (per comparar SplTdCircuit)
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -599,9 +600,9 @@ int main()
         for (const auto& i : cat) for (const auto& p : i.params) if (p.type == fxkit::Param::Hybrid) ++hybrids;
         int circuits = 0;
         for (const auto& i : cat) if (i.circuit != 0) ++circuits;
-        CHECK (cat.size() == wing::fxLibrary().size() + (size_t) circuits && circuits == 1 && fxkit::find ("STDL") == fxkit::find ("ST-DL")
+        CHECK (cat.size() == wing::fxLibrary().size() + (size_t) circuits && circuits == 4 && fxkit::find ("STDL") == fxkit::find ("ST-DL")
                && fxkit::find ("ST-DL") != nullptr && fxkit::find ("RACKAMP")->circuit == 0 && fxkit::find ("NO-HI-ES") == nullptr && geqBands == 31,
-               "catàleg: %d efectes (els %d de la WING i %d circuit de fxkit); ST-DL per l'àlies; el GEQ amb les 31 bandes (%d); %d paràmetres número-o-opció",
+               "catàleg: %d efectes (els %d de la WING i %d circuits de fxkit); ST-DL per l'àlies; el GEQ amb les 31 bandes (%d); %d paràmetres número-o-opció",
                (int) cat.size(), (int) wing::fxLibrary().size(), circuits, geqBands, hybrids);
         // L'estat per defecte de cada un sona (si s'emula) i té totes les claus
         std::string noSound, missing;
@@ -695,11 +696,9 @@ int main()
                "PSA-1 (circuit) al catàleg: després del RACKAMP, amb les seves claus (menys CABINET: la PSA-1 no en té)");
         const wing::JValue st = fxkit::defaultState ("PSA1-C");
         fxkit::Unit u (48000.0); u.setState (st);
-        fxkit::Unit ur (48000.0); ur.setState (fxkit::defaultState ("RACKAMP"));
         CHECK (fxkit::circuitOf (fxkit::configOf (st)) == fxkit::kCircuitPsa1 && u.latency() == 31
-               && fxkit::circuit::Psa1Circuit::latencyFor (96000.0) == 63 && fxkit::circuit::Psa1Circuit::latencyFor (192000.0) == 0
-               && fxkit::circuitOf (fxkit::configOf (fxkit::defaultState ("RACKAMP"))) == 0 && ur.latency() == 0,
-               "sona amb el circuit (latència: 31 mostres a 48 kHz, 63 a 96 kHz, 0 a 192 kHz); el RACKAMP, com abans (processador propi)");
+               && fxkit::circuit::Psa1Circuit::latencyFor (96000.0) == 63 && fxkit::circuit::Psa1Circuit::latencyFor (192000.0) == 0,
+               "sona amb el circuit (latència: 31 mostres a 48 kHz, 63 a 96 kHz, 0 a 192 kHz)");
         // Igual que el model de Python (psa1/sansamp_psa1.py), a 48 kHz. Referències: guany (dB) i THD (%)
         struct Ref { const char* what; std::vector<std::pair<const char*, double>> knobs; double f, lvl, g, thd; };
         const std::vector<Ref> refs = {
@@ -741,6 +740,25 @@ int main()
         ud.process (imp.data(), nullptr, 256);
         int pk = -1; for (int i = 0; i < 256; ++i) if (imp[(size_t) i] == 1.0f) pk = i;
         CHECK (pk == 10 + ud.latency(), "MIX a 0: el sec surt amb el retard del circuit (a la mostra %d)", pk);
+        // El RACKAMP: la mateixa PSA-1 amb els valors ajustats a l'AP SansAmp Rack (el plugin de Tech 21)
+        {
+            wing::JValue ra = fxkit::defaultState ("RACKAMP");
+            fxkit::Unit urk (48000.0); urk.setState (ra);
+            double g60, t60, g18, t18, gc, tc, g0, t0, gnc, tnc;
+            measure (ra, 1000, -60, g60, t60); measure (ra, 1000, -18, g18, t18);
+            wing::JValue nc = ra; nc.make ("cab")->setBool (false);
+            measure (nc, 1000, -60, gnc, tnc);
+            wing::JValue cl = ra; cl.make ("drive")->setNumber (0); cl.make ("crunch")->setNumber (0); cl.make ("out")->setNumber (10);
+            measure (cl, 1000, -30, gc, tc); measure (cl, 1000, 0, g0, t0);
+            double r100, r8k; measure (cl, 125, -30, r100, tc); measure (cl, 8000, -30, r8k, tc); measure (cl, 1000, -30, gc, tc);
+            CHECK (fxkit::circuitOf (fxkit::configOf (ra)) == fxkit::kCircuitRackAmp && urk.latency() == 31
+                   && std::abs (g60 - 20.5) < 1.5 && std::abs (g18 + 1.9) < 1.0 && t18 > 45 && t18 < 65
+                   && std::abs (gc + 4.5) < 1.0 && std::abs (g0 + 14.0) < 1.0 && t0 > 40 && t0 < 60
+                   && std::abs ((r100 - gc) - 8.6) < 1.5 && std::abs ((r8k - gc) + 20.1) < 3.0 && std::abs (gnc - g60) > 1.0,
+                   "RACKAMP com l'AP SansAmp Rack: a les 12, %.1f dB amb poc senyal i %.1f dB, %.0f %% a -18 dBFS (plugin 20,5; -1,9, 58 %%); net, %.1f dB "
+                   "i, a 0 dBFS, %.1f dB, %.0f %% (-4,5; -14,0, 52 %%); greus %+.1f, 8 kHz %+.1f (plugin +8,6, -20,1); CABINET canvia el so",
+                   g60, g18, t18, gc, g0, t0, r100 - gc, r8k - gc);
+        }
         // a un insert del canal
         Model m; m.newScene (1);
         const int ch = mainFirst (m)[1];
@@ -754,6 +772,124 @@ int main()
         const auto t1 = std::chrono::steady_clock::now();
         ut.process (tl.data(), tr.data(), 48000);
         std::printf ("       PSA-1 (circuit) estèreo a 48 kHz: %.1f %% d'un nucli\n", 100.0 * std::chrono::duration<double> (std::chrono::steady_clock::now() - t1).count());
+    }
+
+    std::printf ("--- Wave Designer i Transient Designer (circuit): fxkit/dyn ---\n");
+    {
+        // el guany (dB) als ms t d'un so que comença a la mostra 'on': el pic de la sortida / el de l'entrada en una
+        // finestra d'un període (w mostres) centrada a t
+        auto gainAt = [] (const std::vector<float>& x, const std::vector<float>& y, int on, double ms, int w)
+        {
+            const int c = on + (int) (ms * 48.0);
+            float px = 1e-9f, py = 1e-9f;
+            for (int i = std::max (on, c - w / 2); i < c + w / 2; ++i) { px = std::max (px, std::abs (x[(size_t) i])); py = std::max (py, std::abs (y[(size_t) i])); }
+            return 20.0 * std::log10 (py / px);
+        };
+        auto run = [] (const char* mdl, double att, double sus, const std::vector<float>& x)
+        {
+            wing::JValue st; st.type = wing::JValue::Object;
+            st.make ("mdl")->setString (mdl); st.make ("att")->setNumber (att); st.make ("sust")->setNumber (sus);
+            fxkit::dyn::Unit u; u.configure (fxkit::dyn::cfgOf (&st), 48000.0);
+            std::vector<float> y = x;
+            for (size_t i = 0; i < y.size(); i += 256) u.process (y.data() + i, nullptr, (int) std::min<size_t> (256, y.size() - i));
+            return y;
+        };
+        // una ràfega d'1 kHz a -18 dBFS després de 0,4 s de silenci, i un cop (150 Hz que s'apaga amb tau 60 ms) a -12 dBFS
+        const int on = 19200;
+        std::vector<float> burst ((size_t) (on + 24000), 0.0f), hit ((size_t) (on + 24000), 0.0f);
+        for (int i = on; i < (int) burst.size(); ++i)
+        {
+            const double t = (i - on) / 48000.0;
+            burst[(size_t) i] = (float) (0.1259 * std::sin (2 * M_PI * 1000.0 * t));
+            hit[(size_t) i] = (float) (0.2512 * std::sin (2 * M_PI * 150.0 * t) * std::exp (-t / 0.06));
+        }
+        // Wave Designer contra el Smack Attack (Waves; fxkit/dyn/wave): el guany en el temps
+        const auto a100 = run ("WAVE", 100, 0, burst), am100 = run ("WAVE", -100, 0, burst), a50 = run ("WAVE", 50, 0, burst);
+        const double g1 = gainAt (burst, a100, on, 1, 48), g5 = gainAt (burst, a100, on, 5, 48), g20 = gainAt (burst, a100, on, 20, 48), gss = gainAt (burst, a100, on, 400, 48);
+        const double n5 = gainAt (burst, am100, on, 5, 48), n35 = gainAt (burst, am100, on, 35, 48), h1 = gainAt (burst, a50, on, 1, 48);
+        CHECK (std::abs (g1 - 22.0) < 3 && std::abs (g5 - 10.2) < 2 && std::abs (g20 - 3.5) < 1.5 && std::abs (gss - 1.5) < 0.6
+               && std::abs (n5 + 24.0) < 2 && std::abs (n35 + 2.3) < 3 && std::abs (h1 - 12.0) < 1.5,
+               "WAVE, ATTACK +100: %.1f / %.1f / %.1f dB a 1 / 5 / 20 ms, %.1f estable (Smack: 22 / 10,2 / 3,5, 1,5); -100: %.1f a 5 ms, %.1f a 35 ms "
+               "(-24, -2,3); +50: %.1f al principi (12)", g1, g5, g20, gss, n5, n35, h1);
+        const auto s100 = run ("WAVE", 0, 100, hit), sm100 = run ("WAVE", 0, -100, hit), s0 = run ("WAVE", 0, 0, hit);
+        const double sp = gainAt (hit, s100, on, 150, 320), sn = gainAt (hit, sm100, on, 150, 320), z = gainAt (hit, s0, on, 150, 320);
+        const double sb = gainAt (burst, run ("WAVE", 0, 100, burst), on, 300, 48);
+        CHECK (std::abs (sp - 14.8) < 3 && std::abs (sn + 21.8) < 3.5 && std::abs (z) < 0.05 && std::abs (sb) < 0.3,
+               "WAVE, SUSTAIN als 150 ms d'un cop: +100 %.1f dB, -100 %.1f dB (Smack: +14,8, -21,8); a 0, %.2f; amb un so estable, %.2f", sp, sn, z, sb);
+        // Transient Designer (circuit): igual que l'original del David (spl transient designer.cpp), mostra a mostra
+        float worst = 0.0f;
+        for (float a : { -1.0f, 0.0f, 0.6f, 1.0f })
+            for (float s : { -1.0f, 0.0f, 1.0f })
+            {
+                RealisticTransientDesigner o; o.attack = a; o.sustain = s; o.prepare (48000.0f);
+                wing::JValue st; st.type = wing::JValue::Object;
+                st.make ("mdl")->setString ("SPLTD-C"); st.make ("att")->setNumber (a * 100); st.make ("sust")->setNumber (s * 100);
+                fxkit::dyn::Unit u; u.configure (fxkit::dyn::cfgOf (&st), 48000.0);
+                std::vector<float> y = hit;
+                u.process (y.data(), nullptr, (int) y.size());
+                for (size_t i = 0; i < y.size(); ++i) worst = std::max (worst, std::abs (y[i] - o.process (hit[i])));
+            }
+        const auto t100 = run ("SPLTD-C", 100, 0, burst);
+        const double t35 = gainAt (burst, t100, on, 35, 48);
+        CHECK (worst == 0.0f && std::abs (t35 - 8.4) < 1.0,
+               "Transient Designer (circuit): igual que l'original mostra a mostra (12 ajustos; diferència %g); ATTACK +100 a -18 dBFS: %.1f dB als 35 ms (l'original: 8,4)",
+               (double) worst, t35);
+        // al canal: els models, al desplegable de dinàmica, i que sonen al lloc COMP
+        Model m; m.newScene (1);
+        const int ch = mainFirst (m)[1];
+        m.setDynModel (ch, "dyn", "SPLTD-C");
+        const bool tdOk = m.getText (ch, "dyn/mdl") == "SPLTD-C" && m.has (ch, "dyn/att") && m.has (ch, "dyn/sust") && m.has (ch, "dyn/g");
+        m.setDynModel (ch, "dyn", "WAVE"); m.setNum (ch, "dyn/att", 100); m.setFlag (ch, "dyn/on", true);
+        const auto st = m.state();
+        const auto& sc = st.strips[(size_t) m.indexOf (ch)].dyn;
+        Engine e; e.prepare (48000); e.publish (st);
+        Card c (480, 2, 2);
+        double first = 0.0, later = 0.0;
+        for (int b2 = 0; b2 < 60; ++b2)
+        {
+            for (int i = 0; i < c.N; ++i) c.in[0][(size_t) i] = b2 >= 40 ? (float) (0.1 * std::sin (2 * M_PI * 1000.0 * (b2 * c.N + i) / 48000.0)) : 0.0f;
+            c.run (e);
+            double pk = 0; for (float v : c.out[0]) pk = std::max (pk, (double) std::abs (v));
+            if (b2 == 40) first = pk;
+            if (b2 == 59) later = pk;
+        }
+        // Els circuits de dinàmica (LA-2A, 1176, Transient Designer) també com a efectes (insert)
+        {
+            const fxkit::Info* la = fxkit::find ("LA2A-C"), * fet = fxkit::find ("1176-C"), * td = fxkit::find ("SPLTD-C");
+            bool noMix = la != nullptr && fet != nullptr && td != nullptr;
+            if (noMix) for (const auto* i : { la, fet, td }) for (const auto& p : i->params) noMix = noMix && p.key != "mix";
+            // LA-2A: un to fort comprimeix (i la barra de reducció ho diu); 1176: la latència del circuit i el sec alineat
+            wing::JValue sl = fxkit::defaultState ("LA2A-C"); sl.make ("peak")->setNumber (70);
+            fxkit::Unit ul (48000.0); ul.setState (sl);
+            std::vector<float> loud (48000);
+            for (size_t i = 0; i < loud.size(); ++i) loud[i] = (float) (0.5 * std::sin (2 * M_PI * 1000.0 * (double) i / 48000.0));
+            std::vector<float> lo = loud;
+            ul.process (lo.data(), nullptr, (int) lo.size());
+            const float laGr = fxkit::Meters::take (ul.meters.gr);
+            wing::JValue sf = fxkit::defaultState ("1176-C"); sf.make ("fxmix")->setNumber (0);
+            fxkit::Unit uf (48000.0); uf.setState (sf);
+            std::vector<float> imp (256, 0.0f); imp[10] = 1.0f;
+            uf.process (imp.data(), nullptr, 256);
+            int pk = -1; for (int i = 0; i < 256; ++i) if (imp[(size_t) i] == 1.0f) pk = i;
+            // Transient Designer: igual com a insert que al lloc de dinàmica
+            wing::JValue stt = fxkit::defaultState ("SPLTD-C"); stt.make ("att")->setNumber (100);
+            fxkit::Unit ut2 (48000.0); ut2.setState (stt);
+            std::vector<float> ya = burst, yb = burst;
+            ut2.process (ya.data(), nullptr, (int) ya.size());
+            wing::JValue dst; dst.type = wing::JValue::Object; dst.make ("mdl")->setString ("SPLTD-C"); dst.make ("att")->setNumber (100);
+            fxkit::dyn::Unit du; du.configure (fxkit::dyn::cfgOf (&dst), 48000.0);
+            for (size_t i = 0; i < yb.size(); i += 256) du.process (yb.data() + i, nullptr, (int) std::min<size_t> (256, yb.size() - i));
+            float diff = 0.0f; for (size_t i = 0; i < ya.size(); ++i) diff = std::max (diff, std::abs (ya[i] - yb[i]));
+            Model mi; mi.newScene (1);
+            const int ci = mainFirst (mi)[1];
+            const bool ins = mi.addFxInsert (ci, "la", "LA2A-C") == 0 && mi.getText (ci, "ins/0/name") == "LA-2A (circuit)" && mi.has (ci, "ins/0/peak");
+            CHECK (noMix && la->family == "DYN" && laGr > 1.0f && uf.latency() == wing::Fet1176Circuit::kLatency && pk == 10 + uf.latency()
+                   && diff < 1e-6f && ins,
+                   "circuits com a efectes: LA-2A (reducció %.1f dB), 1176 (latència %d, el sec alineat), Transient Designer (igual que al lloc de dinàmica); "
+                   "sense \"mix\" (el MIX és el de l'efecte); a un insert", laGr, uf.latency());
+        }
+        CHECK (tdOk && sc.emulated && sc.kit.kind == fxkit::dyn::kWave && first > later * 3.0,
+               "al canal: SPLTD-C amb les claus del WAVE; el WAVE sona al lloc COMP (el primer bloc, x%.1f del d'estable)", first / std::max (later, 1e-9));
     }
 
     std::printf ("--- Efectes nostres als inserts ---\n");

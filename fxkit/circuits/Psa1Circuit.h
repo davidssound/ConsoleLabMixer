@@ -1,4 +1,5 @@
-// Psa1Circuit.h - Tech 21 SansAmp PSA-1 a partir de l'esquema: l'efecte "PSA-1 (circuit)" (PSA1-C) de fxkit.
+// Psa1Circuit.h - Tech 21 SansAmp PSA-1 a partir de l'esquema: la PSA-1 (circuit) (PSA1-C, amb els valors de l'esquema)
+// i el RACKAMP de la WING (amb els valors ajustats amb l'AP SansAmp Rack). Els dos jocs de valors: Psa1Values.h.
 //
 // Esquema: traçat per av500, redibuixat per DimebuGG (el camí d'àudio analògic). Traducció de sansamp_psa1.py (David,
 // 25-11-2026), com el 1176 (circuit) és la de fet_rack_d.py:
@@ -13,9 +14,8 @@
 // Cadena: IN (U1b) -> PRE-AMP (U2a, díodes) -> BUZZ (U2b, díodes) -> PUNCH (U3a, díodes) -> CRUNCH (U9a) -> DRIVE (U9b)
 //         -> caixa (U10a, U10b) -> LOW / HIGH (U3b) -> LEVEL (U4a) -> post-filtre (U4b) -> sortida (U5a, U5b)
 //
-// Els valors són els del fitxer de Python, tal com són (Psa1Values.h): sense cap ajust amb mesures. Les zones tapades
-// de l'esquema (CRUNCH, DRIVE, la caixa) són l'esbós del traçador, com allà. Els controls van al DS1267 en lineal, a 256
-// passos. Diferències amb el Python (cap no canvia el so de manera apreciable): els filtres de canvi de freqüència
+// Amb els valors de l'esquema (psa1::schematic) és el fitxer de Python tal com és: els controls van al DS1267 en lineal,
+// a 256 passos. Diferències amb el Python (cap no canvia el so de manera apreciable): els filtres de canvi de freqüència
 // (Kaiser de 128 punts en lloc dels de resample_poly) i, quan els díodes no condueixen (|K·i| < 0,1 µV), v = p sense
 // Newton.
 //
@@ -204,23 +204,27 @@ private:
 class Psa1Circuit
 {
 public:
-    // Els controls, de 0 a 10 (5 = a les 12)
+    // Els controls, de 0 a 10 (5 = a les 12); cab = false: les dues etapes de caixa passen sense filtrar (el CABINET del
+    // RACKAMP; la PSA-1 no en té)
     struct Knobs
     {
         double pre = 5, buzz = 5, punch = 5, crunch = 5, drive = 5, low = 5, high = 5, level = 5;
+        bool cab = true;
         bool operator== (const Knobs& o) const
         {
             return pre == o.pre && buzz == o.buzz && punch == o.punch && crunch == o.crunch && drive == o.drive && low == o.low
-                   && high == o.high && level == o.level;
+                   && high == o.high && level == o.level && cab == o.cab;
         }
     };
     static constexpr int kTaps = 128, kMaxOs = 4;
 
-    // (es pot cridar al fil d'àudio: sense memòria nova) Una freqüència nova reinicia l'estat
-    void configure (const Knobs& k, double fs)
+    // (es pot cridar al fil d'àudio: sense memòria nova) Una freqüència nova reinicia l'estat. v: el joc de valors
+    // (psa1::schematic() o psa1::rackAmp()), que ha de viure tant com el circuit
+    void configure (const Knobs& k, double fs, const Psa1Values& v = psa1::schematic())
     {
         const bool newRate = fs != rate;
         rate = fs;
+        vals = &v;
         os = oversampling (fs);
         knobs = k;
         build (k);
@@ -270,10 +274,10 @@ private:
     // Les etapes, de l'esquema (els valors: Psa1Values.h)
     void build (const Knobs& k)
     {
-        namespace V = psa1;
-        const double qPre = V::knobPos (k.pre), qBuzz = V::knobPos (k.buzz), qPunch = V::knobPos (k.punch);
-        const double qCrunch = V::knobPos (k.crunch), qDrive = V::knobPos (k.drive);
-        const double qLow = V::knobPos (k.low), qHigh = V::knobPos (k.high), qLevel = V::knobPos (k.level);
+        const Psa1Values& V = *vals;
+        const double qPre = V.knobPos (k.pre, V.aPre), qBuzz = V.knobPos (k.buzz, V.aBuzz), qPunch = V.punchPos (k.punch);
+        const double qCrunch = V.knobPos (k.crunch, V.aCrunch), qDrive = V.knobPos (k.drive, V.aDrive);
+        const double qLow = V.knobPos (k.low, V.aLow), qHigh = V.knobPos (k.high, V.aHigh), qLevel = V.knobPos (k.level, V.aLevel);
         for (auto& ch : st)
         {
             auto& S = ch.stage;
@@ -292,57 +296,62 @@ private:
             {   // BUZZ (U2b): Baxandall de greus a la realimentació, díodes
                 auto& s = S[sBuzz];
                 s.c ("in", "a", 2.2e-6); s.r ("a", "p3", 10e3); s.pot ("p3", "w", "p1", 100e3, 1.0 - qBuzz);
-                s.c ("p3", "w", V::buzzC1); s.c ("w", "p1", V::buzzC2); s.r ("w", "s", 10e3); s.r ("p1", "out", 10e3);
+                s.c ("p3", "w", V.buzzC1); s.c ("w", "p1", V.buzzC2); s.r ("w", "s", 10e3); s.r ("p1", "out", 10e3);
                 s.opamp ("gnd", "s", "out"); s.r ("s", "out", 100e3); s.c ("s", "out", 300e-12); s.diode ("s", "out"); s.out ("out");
             }
             {   // PUNCH (U3a): mitjos, díodes
                 auto& s = S[sPunch];
-                s.c ("in", "n", 2.2e-6); s.r ("n", "p3", V::puR); s.r ("n", "s", 100e3); s.pot ("p3", "w", "p1", 100e3, 1.0 - qPunch);
-                s.c ("p3", "p1", V::puC1); s.c ("w", "s", V::puC2); s.r ("p1", "out", V::puR); s.opamp ("gnd", "s", "out");
+                s.c ("in", "n", 2.2e-6); s.r ("n", "p3", V.puR); s.r ("n", "s", 100e3); s.pot ("p3", "w", "p1", 100e3, 1.0 - qPunch);
+                s.c ("p3", "p1", V.puC1); s.c ("w", "s", V.puC2); s.r ("p1", "out", V.puR); s.opamp ("gnd", "s", "out");
                 s.r ("s", "out", 100e3); s.c ("s", "out", 300e-12); s.diode ("s", "out"); s.out ("out");
             }
             {   // CRUNCH (U9a): zona tapada de l'esquema (l'esbós del traçador)
                 auto& s = S[sCrunch];
-                s.c ("in", "a", V::crCin); s.r ("a", "gnd", V::crRa); s.r ("a", "b", V::crRb); s.c ("b", "gnd", V::crCb);
-                s.opamp ("b", "m", "out"); s.r ("m", "out", V::crRf); s.c ("m", "out", V::crCf); s.c ("m", "g", V::crCg); s.r ("g", "r", V::crRg);
-                s.pot ("r", "gnd", "gnd", V::crPot, 1.0 - qCrunch); s.out ("out"); s.setRail (V::kTlcRail);
+                s.c ("in", "a", V.crCin); s.r ("a", "gnd", V.crRa); s.r ("a", "b", V.crRb); s.c ("b", "gnd", V.crCb);
+                s.opamp ("b", "m", "out"); s.r ("m", "out", V.crRf); s.c ("m", "out", V.crCf); s.c ("m", "g", V.crCg); s.r ("g", "r", V.crRg);
+                s.pot ("r", "gnd", "gnd", V.crPot, 1.0 - qCrunch); s.out ("out"); s.setRail (psa1::kTlcRail);
             }
             {   // DRIVE (U9b): zona tapada (l'esbós)
                 auto& s = S[sDrive];
-                s.c ("in", "a", V::drCin); s.r ("a", "gnd", V::drRa); s.opamp ("a", "m", "out");
-                s.r ("m", "out", V::drRf); s.c ("m", "out", V::drCf); s.r ("m", "r", V::drRg); s.pot ("r", "gnd", "gnd", V::drPot, 1.0 - qDrive);
-                s.out ("out"); s.setRail (V::kTlcRail);
+                s.c ("in", "a", V.drCin); s.r ("a", "gnd", V.drRa); s.opamp ("a", "m", "out");
+                s.r ("m", "out", V.drRf); s.c ("m", "out", V.drCf); s.r ("m", "r", V.drRg); s.pot ("r", "gnd", "gnd", V.drPot, 1.0 - qDrive);
+                s.out ("out"); s.setRail (psa1::kTlcRail);
             }
-            {   // caixa 1 (U10a): Sallen-Key i xarxa 10K/47n (l'esbós)
+            {   // caixa 1 (U10a): Sallen-Key i xarxa 10K/47n (l'esbós); sense CABINET, un seguidor
                 auto& s = S[sCab1];
-                s.r ("in", "m", V::c1R1); s.r ("m", "t", V::c1R2); s.c ("t", "gnd", V::c1C2); s.r ("m", "x", V::c1R3);
-                s.c ("x", "gnd", V::c1C3); s.c ("m", "out", V::c1Cf); s.opamp ("x", "out", "out");
-                s.out ("out"); s.setRail (V::kTlcRail);
+                if (k.cab)
+                {
+                    s.r ("in", "m", V.c1R1); s.r ("m", "t", V.c1R2); s.c ("t", "gnd", V.c1C2); s.r ("m", "x", V.c1R3);
+                    s.c ("x", "gnd", V.c1C3); s.c ("m", "out", V.c1Cf); s.opamp ("x", "out", "out");
+                }
+                else { s.r ("in", "x", 1e3); s.r ("x", "gnd", 1e9); s.opamp ("x", "out", "out"); }
+                s.out ("out"); s.setRail (psa1::kTlcRail);
             }
-            {   // caixa 2 (U10b): Sallen-Key (l'esbós)
+            {   // caixa 2 (U10b): Sallen-Key (l'esbós); sense CABINET, un seguidor. Després, V.cabGain (a runChannel)
                 auto& s = S[sCab2];
-                s.r ("in", "m", V::c2R1); s.r ("m", "x", V::c2R2); s.c ("x", "gnd", V::c2C1); s.c ("m", "out", V::c2C2); s.opamp ("x", "out", "out");
-                s.out ("out"); s.setRail (V::kTlcRail);
+                if (k.cab) { s.r ("in", "m", V.c2R1); s.r ("m", "x", V.c2R2); s.c ("x", "gnd", V.c2C1); s.c ("m", "out", V.c2C2); s.opamp ("x", "out", "out"); }
+                else { s.r ("in", "x", 1e3); s.r ("x", "gnd", 1e9); s.opamp ("x", "out", "out"); }
+                s.out ("out"); s.setRail (psa1::kTlcRail);
             }
             {   // LOW / HIGH (U3b), sumats a terra virtual
                 auto& s = S[sTone];
-                s.c ("in", "t", 100e-9); s.r ("t", "l3", V::tLr); s.pot ("l3", "lw", "l1", 100e3, 1.0 - qLow);
-                s.c ("l3", "lw", V::tLc1); s.c ("lw", "l1", V::tLc2); s.r ("l1", "gnd", V::tL1); s.r ("lw", "s", V::tLw);
-                s.c ("t", "h3", V::tHc); s.pot ("h3", "hw", "h1", 100e3, 1.0 - qHigh); s.c ("h1", "gnd", V::tHc1); s.r ("hw", "s", V::tHw);
-                s.opamp ("gnd", "s", "out"); s.r ("s", "out", 100e3); s.c ("s", "out", 300e-12); s.out ("out"); s.setRail (V::kTl072Rail);
+                s.c ("in", "t", 100e-9); s.r ("t", "l3", V.tLr); s.pot ("l3", "lw", "l1", 100e3, 1.0 - qLow);
+                s.c ("l3", "lw", V.tLc1); s.c ("lw", "l1", V.tLc2); s.r ("l1", "gnd", V.tL1); s.r ("lw", "s", V.tLw);
+                s.c ("t", "h3", V.tHc); s.pot ("h3", "hw", "h1", 100e3, 1.0 - qHigh); s.c ("h1", "gnd", V.tHc1); s.r ("hw", "s", V.tHw);
+                s.opamp ("gnd", "s", "out"); s.r ("s", "out", 100e3); s.c ("s", "out", 300e-12); s.out ("out"); s.setRail (psa1::kTl072Rail);
             }
             {   // LEVEL (U4a): atenua l'entrada i canvia el guany alhora
                 auto& s = S[sLevel];
                 s.c ("in", "a", 2.2e-6); s.r ("a", "L", 100e3); s.pot ("L", "w", "top", 100e3, qLevel);
                 s.r ("w", "gnd", 4.7e3); s.r ("top", "F", 10e3); s.opamp ("L", "F", "out"); s.r ("F", "out", 100e3); s.c ("F", "out", 100e-12);
-                s.out ("out"); s.setRail (V::kTl072Rail);
+                s.out ("out"); s.setRail (psa1::kTl072Rail);
             }
             {   // post-filtre (U4b)
                 auto& s = S[sPost];
                 s.c ("in", "g", 100e-9); s.c ("g", "h", 10e-9); s.r ("h", "gnd", 6.2e3); s.c ("h", "j", 22e-9);
                 s.r ("g", "j", 22e3); s.r ("j", "k", 100e3); s.r ("k", "gnd", 1e6); s.c ("k", "q", 10e-9); s.r ("q", "gnd", 100e3); s.c ("k", "gnd", 300e-12);
-                s.opamp ("k", "m", "out"); s.r ("m", "out", 10e3); s.c ("m", "out", V::u4bCap); s.r ("m", "z", 10e3); s.c ("z", "sw", 2.2e-6); s.r ("sw", "gnd", 1e6);
-                s.out ("out"); s.setRail (V::kTl072Rail);
+                s.opamp ("k", "m", "out"); s.r ("m", "out", 10e3); s.c ("m", "out", V.u4bCap); s.r ("m", "z", 10e3); s.c ("z", "sw", 2.2e-6); s.r ("sw", "gnd", 1e6);
+                s.out ("out"); s.setRail (psa1::kTl072Rail);
             }
             {   // sortida: SEND -> RETURN -> U5a -> U5b -> OUTPUT 1
                 auto& s = S[sOut];
@@ -379,16 +388,25 @@ private:
     double runChannel (Chan& c, double in)
     {
         const double I0 = psa1::kDiodeI0, Vk = psa1::kDiodeVk;
+        const Psa1Values& V = *vals;
         auto front = [&] (double u)
         {
-            u *= psa1::kInVolts;
-            for (int s = sInput; s <= kLastFast; ++s) u = c.stage[s].run (u, I0, Vk);
+            u *= V.inVolts;
+            for (int s = sInput; s <= kLastFast; ++s)
+            {
+                u = c.stage[s].run (u, I0, Vk);
+                if (s == sCab2) u *= V.cabGain;
+            }
             return u;
         };
         auto back = [&] (double u)
         {
-            for (int s = kLastFast + 1; s < kStages; ++s) u = c.stage[s].run (u, I0, Vk);
-            return u / psa1::kOutVolts;
+            for (int s = kLastFast + 1; s < kStages; ++s)
+            {
+                u = c.stage[s].run (u, I0, Vk);
+                if (s == sCab2) u *= V.cabGain;
+            }
+            return u / V.outVolts;
         };
         if (os <= 1) return back (front (in));
         const int nin = kTaps / os;
@@ -412,6 +430,7 @@ private:
     }
 
     Knobs knobs;
+    const Psa1Values* vals = &psa1::schematic();
     double rate = 0.0;
     int os = 4;
     std::array<double, kTaps> h {};

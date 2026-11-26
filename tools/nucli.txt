@@ -161,3 +161,8 @@ fxkit/README.md
 fxkit/circuits/Psa1Circuit.h
 fxkit/circuits/Psa1Values.h
 fxkit/circuits/README.md
+fxkit/dyn/DynKit.h
+fxkit/dyn/SplTdCircuit.h
+fxkit/dyn/WaveDesigner.h
+fxkit/dyn/README.md
+fxkit/circuits/RackAmpValues.h

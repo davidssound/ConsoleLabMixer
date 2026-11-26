@@ -462,6 +462,8 @@ private:
         int neq = 0;
         bool eqOn = false;
         wing::Engine::NativeChain gate, dyn;
+        fxkit::dyn::Unit gateK, dynK;                 // (els models que fa sonar fxkit::dyn: WAVE, SPLTD-C)
+        bool gateKit = false, dynKit = false;
         bool gateOn = false, dynOn = false;
         Ramp trimL { 1.0f }, trimR { 1.0f }, fdrL, fdrR;
         uint64_t applied = 0;
@@ -544,8 +546,10 @@ private:
             }
             gateOn = c.gate.on && c.gate.emulated;
             dynOn = c.dyn.on && c.dyn.emulated;
-            if (gateOn) gate.configure (c.gate.cfg, fs);
-            if (dynOn) dyn.configure (c.dyn.cfg, fs);
+            gateKit = gateOn && c.gate.kit.kind != fxkit::dyn::kNone;      // (WAVE, SPLTD-C: fxkit::dyn)
+            dynKit = dynOn && c.dyn.kit.kind != fxkit::dyn::kNone;
+            if (gateKit) gateK.configure (c.gate.kit, fs); else if (gateOn) gate.configure (c.gate.cfg, fs);
+            if (dynKit) dynK.configure (c.dyn.kit, fs); else if (dynOn) dyn.configure (c.dyn.cfg, fs);
             if (wasStereo != stereo) { for (auto& b : lc) b.reset(); for (auto& b : hc) b.reset(); }
         }
 
@@ -573,8 +577,12 @@ private:
             {
                 // a trossos de kGateMeter (sona igual: l'estat del processador és de mostra a mostra): grDb és el
                 // màxim de cada crida, i el de l'últim tros és la reducció d'ara
-                for (int i = 0; i < len; i += kGateMeter) gate.process (L + i, R != nullptr ? R + i : nullptr, std::min (kGateMeter, len - i));
-                m.gateGr.store (gate.grDb, std::memory_order_relaxed);
+                for (int i = 0; i < len; i += kGateMeter)
+                {
+                    if (gateKit) gateK.process (L + i, R != nullptr ? R + i : nullptr, std::min (kGateMeter, len - i));
+                    else gate.process (L + i, R != nullptr ? R + i : nullptr, std::min (kGateMeter, len - i));
+                }
+                m.gateGr.store (gateKit ? gateK.grDb : gate.grDb, std::memory_order_relaxed);
             }
             else m.gateGr.store (0.0f, std::memory_order_relaxed);
             if (rt != nullptr && ! rtPost) rtaPush (*rt, L, R, len);
@@ -589,7 +597,11 @@ private:
                 }
             if (rt != nullptr && rtPost) rtaPush (*rt, L, R, len);
             // COMP
-            if (dynOn) { dyn.process (L, R, len); raise (m.dynGr, dyn.grDb); }
+            if (dynOn)
+            {
+                if (dynKit) { dynK.process (L, R, len); raise (m.dynGr, dynK.grDb); }
+                else { dyn.process (L, R, len); raise (m.dynGr, dyn.grDb); }
+            }
             // inserts
             runInserts (c, L, R, len, fade);
             // pre-fader

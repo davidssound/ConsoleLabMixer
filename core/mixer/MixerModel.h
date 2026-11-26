@@ -59,7 +59,8 @@ inline int eqTypeOf (const std::string& s)
 inline const wing::DynModel* findDyn (const std::string& code)
 {
     if (const wing::DynModel* m = wing::findDynModel (code)) return m;
-    return wing::findCircuit (code);
+    if (const wing::DynModel* m = wing::findCircuit (code)) return m;
+    return fxkit::dyn::findCircuit (code);                        // (els circuits de fxkit: SPLTD-C)
 }
 
 class Model
@@ -773,6 +774,8 @@ private:
         c.on = flag (v, "on");
         const wing::DynModel* m = findDyn (c.mdl);
         c.emulated = m != nullptr && m->make != nullptr && m->make (wing::FxRead { v }, c.cfg);
+        c.kit = fxkit::dyn::cfgOf (v);                               // (WAVE, SPLTD-C: els fa sonar fxkit::dyn)
+        if (c.kit.kind != fxkit::dyn::kNone) c.emulated = true;
     }
 };
 

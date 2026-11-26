@@ -70,10 +70,15 @@ A `core/WingEngine.h`:
    `applyNow` és per a aquest cas: la configuració ja és al fil d'àudio. No facis servir `setConfig` aquí: és per al fil
    de missatges i es podria esperar.
 
-   **Els circuits de fxkit (la PSA-1 (circuit), `PSA1-C`):** són models a part del catàleg de fxkit, que la WING no
-   té, amb les claus del model de la WING del mateix aparell (`PSA1-C`: les del RACKAMP, sense `cab`). Perquè sonin,
-   `mix.fx[f]` s'ha d'omplir amb `fxkit::configOf (json de fx/N)`, no amb `wing::detail::fxOf`: `configOf` hi posa la
-   marca del circuit (`fxkit::circuitOf`). On es fa el `MixState` (al fil de missatges), canvia la crida. Si allà no es
+   **Els circuits de fxkit:** models a part del catàleg de fxkit, que la WING no té, amb les claus del model de la WING
+   del mateix aparell:
+   - `PSA1-C`: les del RACKAMP, sense `cab`;
+   - `LA2A-C`, `1176-C` i `SPLTD-C`: els circuits dels llocs de dinàmica, com a efectes.
+
+   A més, **el RACKAMP sona amb el circuit de la PSA-1 ajustat a l'AP SansAmp Rack**. El GTR de
+   `core/wingfx/amp/RackAmp.h` ja no sona: només es fa servir per a la pantalla. Perquè tot això soni, `mix.fx[f]`
+   s'ha d'omplir amb `fxkit::configOf (json de fx/N)`, no amb `wing::detail::fxOf`: `configOf` hi posa la marca del
+   circuit (`fxkit::circuitOf`). On es fa el `MixState` (al fil de missatges), canvia la crida. Si allà no es
    pot incloure `fxkit/FxUnit.h`, fes-ho al `WingEngine` en rebre el `mix`, no al fil d'àudio: `configOf` fa servir
    `std::string`.
 
@@ -87,8 +92,8 @@ A `core/WingEngine.h`:
    ```
    `b = nullptr` és mono, com ara. La unitat fa el MIX (`fxmix`), els mesuradors i el `outDb`.
 
-   **Latència:** `units[k]->latency()` ja no és sempre 0. La PSA-1 (circuit) té el retard dels filtres de canvi de
-   freqüència: 31 mostres a 48 kHz, 63 a 96 kHz. El sec del MIX ja va retardat dins la unitat. Un insert del canal amb
+   **Latència:** `units[k]->latency()` ja no és sempre 0. El RACKAMP, la PSA-1 (circuit) i el 1176 (circuit) tenen el
+   retard del seu canvi de freqüència: 31 mostres a 48 kHz (la PSA-1, 63 a 96 kHz). El sec del MIX ja va retardat dins la unitat. Un insert del canal amb
    la PSA-1 (circuit) arriba 0,65 ms tard; si M32Emu no compensa la latència dels inserts, es pot deixar així o
    compensar-la.
 6. Els mesuradors:
@@ -145,6 +150,27 @@ o d'una memòria nova sense fer res més.
    al rack.
 5. Fes les captures (`"Console Lab" --wing-shot carpeta`) i mira-les. La pàgina d'efectes ha de quedar com abans, amb
    els controls a la mateixa placa.
+
+## 4b. Els llocs GATE i COMP: Wave Designer i Transient Designer (circuit)
+
+`fxkit/dyn/` fa sonar dos models de dinàmica que el `NativeChain` no fa sonar (vegeu `fxkit/dyn/README.md`):
+- **WAVE** (Wave Designer): el model de la WING, que el nucli té sense so (`wingdyn/WaveDesigner.h`, `make` nul). Està
+  calibrat amb el Smack Attack.
+- **SPLTD-C** (Transient Designer (circuit)): l'SPL Transient Designer de l'esquema del David, amb les claus del WAVE.
+
+Al `WingEngine`, a cada lloc GATE / COMP (`NativeSlot`):
+1. Una `fxkit::dyn::Unit` més per lloc.
+2. Al fil de missatges (on es fa el `MixState`): `fxkit::dyn::cfgOf (json de ch/N/dyn)`. Si `kind != kNone`, el lloc
+   sona amb la `Unit` (`configure`, sense memòria nova; `process (L, R, n)` en el lloc), no amb el `NativeChain`.
+   Ara el WAVE dona `emulated = false`: s'ha de fer `true` quan `kindOf (mdl)` no és `kNone`.
+3. El mesurador de reducció: `unit.grDb`.
+4. El desplegable de models: `fxkit::dyn::circuits()` a la secció de circuits, al costat de `wing::circuitLibrary()`.
+   `mixer::findDyn` (`core/mixer/MixerModel.h`) mostra com buscar-hi.
+
+A la memòria (.snap), el SPLTD-C es desa com un WAVE (amb els seus valors) i la marca nostra fora d'`ae_data`, com el
+LA-2A (circuit): `Model::setLabModel` / `labModel`.
+
+Quan això estigui fet, posa al dia `core/wingdyn/README.md`: el WAVE ja sona (fxkit/dyn).
 
 ## 5. Proves i documentació
 

@@ -1825,17 +1825,25 @@ private:
         auto box = std::make_unique<juce::ComboBox>();
         const auto& lib = wing::dynLibrary();
         const auto& circ = wing::circuitLibrary();
+        const auto& kit = fxkit::dyn::circuits();                  // (els circuits de fxkit: SPLTD-C)
         const std::string curM = ses.model.getText (id, sl + "/mdl");
-        for (size_t k = 0; k < lib.size(); ++k) box->addItem (S (lib[k].name) + (lib[k].make == nullptr ? U ("  · sense so") : juce::String()), (int) k + 1);
+        for (size_t k = 0; k < lib.size(); ++k)
+        {
+            const bool sounds = lib[k].make != nullptr || fxkit::dyn::kindOf (lib[k].code) != fxkit::dyn::kNone;
+            box->addItem (S (lib[k].name) + (sounds ? juce::String() : U ("  · sense so")), (int) k + 1);
+        }
         box->addSectionHeading (U ("Circuits (Console Lab)"));
         for (size_t k = 0; k < circ.size(); ++k) box->addItem (S (circ[k].name), 1000 + (int) k);
+        for (size_t k = 0; k < kit.size(); ++k) box->addItem (S (kit[k].name), 2000 + (int) k);
         for (size_t k = 0; k < lib.size(); ++k) if (curM == lib[k].code) box->setSelectedId ((int) k + 1, juce::dontSendNotification);
         for (size_t k = 0; k < circ.size(); ++k) if (curM == circ[k].code) box->setSelectedId (1000 + (int) k, juce::dontSendNotification);
+        for (size_t k = 0; k < kit.size(); ++k) if (curM == kit[k].code) box->setSelectedId (2000 + (int) k, juce::dontSendNotification);
         auto* b = box.get();
         box->onChange = [this, b, id, sl]
         {
             const int sel = b->getSelectedId();
-            const std::string code = sel >= 1000 ? wing::circuitLibrary()[(size_t) (sel - 1000)].code : wing::dynLibrary()[(size_t) sel - 1].code;
+            const std::string code = sel >= 2000 ? fxkit::dyn::circuits()[(size_t) (sel - 2000)].code
+                                   : sel >= 1000 ? wing::circuitLibrary()[(size_t) (sel - 1000)].code : wing::dynLibrary()[(size_t) sel - 1].code;
             juce::MessageManager::callAsync ([this, id, sl, code] { ses.model.setDynModel (id, sl, code); ses.changed(); });
         };
         own (std::move (box), head);
@@ -2795,7 +2803,7 @@ public:
     bool moreThanOneInstanceAllowed() override
     {
         const auto p = getCommandLineParameters();
-        return p.contains ("--shot") || p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info") || p.contains ("--check-open");
+        return p.contains ("--shot") || p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info") || p.contains ("--check-open") || p.contains ("--render");
     }
 
     void initialise (const juce::String& cmd) override
@@ -2813,6 +2821,16 @@ public:
         if (args.contains ("--latency-info")) { latencyInfo(); quit(); return; }
         // --check-open [text] [quants]: obre els plugins de la llista de l'app (els que contenen el text) un per un, i diu
         // si s'obre el que diu el nom (Waves: vegeu PluginRack::createChecked). Els deixa oberts, com els inserts.
+        // --render "plugin" entrada.wav sortida.wav ["Nom=valor" ...]: fa passar un fitxer per un plugin de la llista de l'app
+        // (com un insert: estèreo, a la freqüència del fitxer) i desa el que en surt (WAV de 32 bits). El valor és el
+        // text del plugin ("50", "8.00 ms") o normalitzat ("n:0.5"). Per mesurar plugins amb senyals propis (transitoris).
+        if (const int rd = args.indexOf ("--render"); rd >= 0)
+        {
+            juce::StringArray sets;
+            for (int i = rd + 4; i < args.size() && ! args[i].startsWith ("--"); ++i) sets.add (args[i].unquoted());
+            setApplicationReturnValue (renderPlugin (args[rd + 1].unquoted(), args[rd + 2].unquoted(), args[rd + 3].unquoted(), sets) ? 0 : 1);
+            quit(); return;
+        }
         if (const int co = args.indexOf ("--check-open"); co >= 0)
         {
             setApplicationReturnValue (checkOpen (args[co + 1].unquoted(), args[co + 2].getIntValue()) ? 0 : 1);
@@ -3070,6 +3088,11 @@ private:
         v.setPage (1); snap ("mixer_canal");
         s.selected = ids[2]; s.changed(); snap ("mixer_canal_la2a");
         s.selected = bus; s.changed(); snap ("mixer_canal_bus");
+        {   // el Wave Designer al COMP i el Transient Designer (circuit) al GATE (fxkit/dyn)
+            m.setDynModel (ids[3], "dyn", "WAVE"); m.setFlag (ids[3], "dyn/on", true); m.setNum (ids[3], "dyn/att", 60);
+            m.setDynModel (ids[3], "gate", "SPLTD-C"); m.setFlag (ids[3], "gate/on", true); m.setNum (ids[3], "gate/sust", -40);
+            s.publishNow(); s.selected = ids[3]; s.changed(); snap ("mixer_canal_wave");
+        }
         v.setPage (2); snap ("mixer_es");
         {
             // Enganxar una tira: el diàleg (quins mòduls i a on)
@@ -3081,7 +3104,7 @@ private:
             juce::PNGImageFormat().writeImageToStream (pd.createComponentSnapshot (pd.getLocalBounds(), true, 1.0f), out);
         }
         // La finestra d'un efecte (fxkit): uns quants models, un de cada mena de pantalla
-        for (const char* code : { "HALL", "ST-DL", "C5-CMB", "GEQ", "*EVEN*", "RACKAMP", "PSA1-C", "CHORUS" })
+        for (const char* code : { "HALL", "ST-DL", "C5-CMB", "GEQ", "*EVEN*", "RACKAMP", "PSA1-C", "LA2A-C", "1176-C", "SPLTD-C", "CHORUS" })
         {
             m.setFxModel (ids[2], 0, code);
             s.publishNow();
@@ -3119,6 +3142,56 @@ private:
     }
 
     // Prova dels plugins: els AU d'Apple (sempre hi són al Mac). Escriu el resultat i torna si tot és correcte.
+    bool renderPlugin (const juce::String& name, const juce::String& inPath, const juce::String& outPath, const juce::StringArray& sets)
+    {
+        const auto cwd = juce::File::getCurrentWorkingDirectory();
+        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> rd (fm.createReaderFor (cwd.getChildFile (inPath)));
+        if (rd == nullptr) { std::printf ("No es pot llegir %s\n", inPath.toRawUTF8()); return false; }
+        juce::PropertiesFile::Options po;
+        po.applicationName = "Console Lab Mixer"; po.folderName = "Console Lab Mixer"; po.filenameSuffix = "settings";
+        po.osxLibrarySubFolder = "Application Support";
+        juce::PropertiesFile app (po);                                        // (només es llegeix)
+        juce::PropertiesFile tmp (juce::File::createTempFile ("settings"), juce::PropertiesFile::Options());
+        PluginRack rack (tmp);
+        if (auto xml = app.getXmlValue ("knownPlugins")) rack.known.recreateFromXml (*xml);
+        const double fs = rd->sampleRate;
+        rack.setRate (fs);
+        juce::PluginDescription d;                                           // (getTypes() torna una còpia: es copia)
+        for (const auto& t : rack.known.getTypes()) if (t.name == name) { d = t; break; }
+        if (d.name.isEmpty()) { std::printf ("No hi ha \"%s\" a la llista de plugins de l'app\n", name.toRawUTF8()); return false; }
+        juce::String err, note;
+        juce::PluginDescription used;
+        auto inst = rack.createChecked (d, used, err, note);
+        if (inst == nullptr) { std::printf ("No s'obre: %s\n", err.toRawUTF8()); return false; }
+        if (note.isNotEmpty()) std::printf ("(%s)\n", note.toRawUTF8());
+        for (const auto& kv : sets)
+        {
+            const juce::String key = kv.upToFirstOccurrenceOf ("=", false, false).trim(), val = kv.fromFirstOccurrenceOf ("=", false, false).trim();
+            juce::AudioProcessorParameter* par = nullptr;
+            for (auto* p : inst->getParameters()) if (p->getName (100).trim() == key) { par = p; break; }
+            if (par == nullptr) { std::printf ("No hi ha el paràmetre \"%s\"\n", key.toRawUTF8()); return false; }
+            const float v = val.startsWith ("n:") ? val.substring (2).getFloatValue() : par->getValueForText (val);
+            par->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, v));
+            std::printf ("  %s = %s\n", key.toRawUTF8(), par->getCurrentValueAsText().toRawUTF8());
+        }
+        PluginInsert p (std::move (inst), fs);
+        const int n = (int) rd->lengthInSamples;
+        juce::AudioBuffer<float> buf (2, n);
+        rd->read (&buf, 0, n, 0, true, true);
+        if (rd->numChannels == 1) buf.copyFrom (1, 0, buf, 0, 0, n);
+        for (int off = 0; off < n; off += mixer::Engine::kChunk)
+            p.process (buf.getWritePointer (0, off), buf.getWritePointer (1, off), std::min (mixer::Engine::kChunk, n - off));
+        const juce::File out = cwd.getChildFile (outPath);
+        out.deleteFile();
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (new juce::FileOutputStream (out), fs, 2, 32, {}, 0));
+        if (w == nullptr) return false;
+        w->writeFromAudioSampleBuffer (buf, 0, n);
+        std::printf ("%s: %d mostres a %.0f Hz, latència %d mostres -> %s\n", used.name.toRawUTF8(), n, fs, p.latency(), out.getFullPathName().toRawUTF8());
+        return true;
+    }
+
     bool checkOpen (const juce::String& text, int most)
     {
         juce::PropertiesFile::Options po;

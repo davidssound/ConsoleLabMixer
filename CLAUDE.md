@@ -44,8 +44,11 @@ core/mixer/            MixerModel.h (escena JSON .clmix: canals, envios sense bu
                        bloquejos al fil d'àudio), TaskPool.h (fils; actius, spin, refreshThreads), FxInsert.h (una
                        fxkit::Unit com a insert), MixerState.h. Vegeu core/mixer/README.md
 fxkit/                 els efectes com a plugins, compartit amb M32Emu: FxUnit.h (catàleg, estat JSON, Unit, Meters),
-                       circuits/ (efectes a part, de l'esquema: Psa1Circuit.h, la PSA-1 (circuit), PSA1-C, amb les claus
-                       del RACKAMP; psa1/: el model de Python del David; vegeu circuits/README.md),
+                       circuits/ (efectes de l'esquema: Psa1Circuit.h, la PSA-1 (circuit), PSA1-C, fidel al Python del
+                       David (psa1/), i el RACKAMP, el mateix circuit ajustat a l'AP SansAmp Rack (RackAmpValues.h,
+                       rackamp/); els circuits de dinàmica també com a efectes; vegeu circuits/README.md), dyn/ (models dels
+                       llocs GATE / COMP que fa sonar fxkit: WAVE calibrat amb el Smack Attack, SPLTD-C de l'esquema del
+                       David; vegeu dyn/README.md),
                        ui/FxGraphics.h (pantalla de cada família), ui/FxEditor.h (editor i finestra, Binding). Vegeu
                        fxkit/README.md. Al mesclador: fxBinding (MixerMain.cpp), FxInsert / FxRack (core/mixer)
 ui/                    WingLook.h (colors, caixes, mesuradors, fader de la WING), Graphs.h/.cpp (Knob, EqGraph,
@@ -88,7 +91,9 @@ SOF als busos i matrius, copiar i enganxar GATE / EQ / COMP, copiar una tira sen
 `ApplicationCommandManager`), ORDENA (a TOTS, ordre lliure: `allOrder`), colors de les tires, l'scroll de cada banc
 es recorda, RTA a l'EQ (PRE / POST), desfer / refer (⌘Z / ⇧⌘Z, menú Edita: fotos de l'escena, Session::undo),
 LC / HC com a punts al gràfic de l'EQ, PSA-1 (circuit) a + EFECTE (fxkit/circuits: el model de Python del David,
-fidel; el RACKAMP no es toca).
+fidel), RACKAMP com l'AP SansAmp Rack (el circuit de la PSA-1 ajustat; res del GTR), els circuits de dinàmica (LA-2A,
+1176, Transient Designer) també com a efectes d'insert, Wave Designer amb so (calibrat amb el Smack Attack) i Transient Designer (circuit) als
+llocs GATE / COMP (fxkit/dyn), --render (fer passar un WAV per un plugin, per mesurar).
 
 Pendent: DCA, enllaç de faders, escenes amb noms, que M32Emu adopti fxkit (`fxkit/PER_A_M32EMU.md`), efectes de la M32
 als inserts (com a unitats de fxkit), proves amb UAD i Waves des de diversos fils (el David fa servir UADx).

@@ -10,7 +10,8 @@ M32Emu (Console Lab) i el Console Lab Mixer: el mateix codi fa sonar i dibuixa c
 | `FxUnit.h` | Descripció (`Info`, `Param`, `catalog()`, `find()`), estat (`defaultState`, `configOf`), la unitat (`Unit`) i els mesuradors (`Meters`). Sense JUCE | `core/` |
 | `ui/FxGraphics.h` | La pantalla de cada família (cua de reverb, repeticions, LFO, corba d'EQ, dinàmica, amplificador, pitch, Combinator), el color de cada família i una unitat de rack (`wingfx::display`, `lookOf`, `rackUnit`) | JUCE, `core/`, `M32LookAndFeel.h` |
 | `ui/FxEditor.h` | L'editor (`fxkit::ui::FxEditor`) i una finestra (`FxWindow`), lligats a l'amfitrió per un `Binding` | el mateix |
-| `circuits/` | Efectes a part, fets a partir de l'esquema (com el LA-2A i el 1176 (circuit) del nucli): ara, la PSA-1 (circuit), `PSA1-C`. Vegeu `circuits/README.md` | res (C++ pur) |
+| `circuits/` | Efectes fets a partir de l'esquema: la PSA-1 (circuit), `PSA1-C`, i el mateix circuit ajustat a l'AP SansAmp Rack, que fa sonar el RACKAMP. Els circuits de dinàmica (LA-2A, 1176, Transient Designer) també hi són com a efectes. Vegeu `circuits/README.md` | res (C++ pur) |
+| `dyn/` | Models dels llocs GATE i COMP que fa sonar fxkit (no el `NativeChain` del nucli): el Wave Designer (WAVE, calibrat amb el Smack Attack) i el Transient Designer (circuit) (SPLTD-C). Vegeu `dyn/README.md` | `core/wingdyn/` |
 | `PER_A_M32EMU.md` | Les instruccions per posar-ho a M32Emu | |
 
 `M32LookAndFeel.h` el busca pel camí d'includes: els dos projectes en tenen la mateixa còpia (`ui/` aquí, `plugin/` a
@@ -25,7 +26,7 @@ M32Emu).
 | `prepareToPlay` | `fxkit::Unit u (freqüència)`: tota la memòria es reserva aquí |
 | `processBlock` | `u.process (L, R, n)` al fil d'àudio, en el lloc. `R = nullptr`: mono (rep el mateix als dos costats i en torna la mitjana). Qualsevol `n` (internament, trossos de 256) |
 | canviar paràmetres | `u.setState (json)` o `u.setConfig (wing::Fx)` al fil de missatges. El fil d'àudio ho copia a l'inici del bloc sense esperar mai (si algú ho està escrivint, al bloc següent) |
-| `getLatencySamples` | `u.latency()`: 0 a tots, menys la PSA-1 (circuit) (31 mostres a 48 kHz) |
+| `getLatencySamples` | `u.latency()`: 0 a tots, menys el RACKAMP, la PSA-1 (circuit) i el 1176 (circuit) (31 mostres a 48 kHz) |
 | mesuradors | `u.meters`: `inL / inR`, `outL / outR` (100 % processat), `gr` (dB), `bandLvl / bandGr` (Combinator). `Meters::take` els llegeix i els posa a zero |
 | `createEditor` | `fxkit::ui::FxEditor (binding)` o `fxkit::ui::FxWindow (títol, binding, enTancar)` |
 

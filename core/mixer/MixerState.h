@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include "../wingfx/Common.h"                       // NativeCfg
+#include "../../fxkit/dyn/DynKit.h"                 // els models de dinàmica que fa sonar fxkit (WAVE, SPLTD-C)
 
 namespace mixer {
 
@@ -37,6 +38,7 @@ struct DynSlotCfg
     std::string mdl;                                 // codi del model (wingdyn/ o un circuit de Console Lab)
     bool on = false, emulated = false;
     wing::NativeCfg cfg;
+    fxkit::dyn::Cfg kit;                             // kit.kind != 0: el fa sonar fxkit::dyn (no el NativeChain)
 };
 struct InsertCfg
 {
