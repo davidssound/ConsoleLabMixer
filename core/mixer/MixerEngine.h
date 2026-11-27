@@ -44,7 +44,6 @@ class Engine
 {
 public:
     static constexpr int kChunk = 256;               // el bloc es fa a trossos d'aquesta mida
-    static constexpr int kMaxEq = 8;
     static constexpr int kMaxPhys = 256;             // entrades i sortides físiques
     static constexpr double kFadeMs = 20.0;          // el fos quan canvia un retard o entra / surt un insert
     static constexpr int kMaxIns = 16;               // inserts per tira amb fos (els de més, sense)
@@ -57,6 +56,7 @@ public:
     {
         std::atomic<float> inL { 0 }, inR { 0 };       // després del guany d'entrada (el nivell que veuen GATE i COMP)
         std::atomic<float> preL { 0 }, preR { 0 }, postL { 0 }, postR { 0 }, gateGr { 0 }, dynGr { 0 };   // GR en dB (positiu)
+        std::array<std::atomic<float>, pq::kMaxBands> eqDyn {};   // la variació d'ara (dB) de cada banda dinàmica de l'EQ
     };
     static constexpr int kGateMeter = 32;
 
@@ -113,6 +113,7 @@ public:
             int l = 0;
             if (s.gate.on && s.gate.cfg.fet.on) l += wing::Fet1176Circuit::kLatency;
             if (s.dyn.on && s.dyn.cfg.fet.on) l += wing::Fet1176Circuit::kLatency;
+            for (const DynSlotCfg* sl : { &s.gate, &s.dyn }) if (sl->on && sl->proc) l += std::max (0, sl->proc->latency());   // (un plugin al lloc)
             for (const auto& in : s.ins) if (in.on && in.proc) l += std::max (0, in.proc->latency());
             lat[(size_t) index[s.id]] = l;
         }
@@ -174,7 +175,15 @@ public:
         for (const auto& lv : p->levels)
         {
             int u = 0;
-            for (int i : lv) { u += 1; if (const auto& cfg = p->strips[(size_t) i].cfg) for (const auto& in : cfg->ins) if (in.on && in.proc) u += 4; }
+            for (int i : lv)
+            {
+                u += 1;
+                if (const auto& cfg = p->strips[(size_t) i].cfg)
+                {
+                    for (const auto& in : cfg->ins) if (in.on && in.proc) u += 4;
+                    for (const DynSlotCfg* sl : { &cfg->gate, &cfg->dyn }) if (sl->on && sl->proc) u += 4;
+                }
+            }
             widest = std::max (widest, u);
         }
         work = widest;
@@ -459,9 +468,8 @@ private:
         std::array<float, kChunk> inL {}, inR {}, tinL {}, tinR {}, preL {}, preR {}, postL {}, postR {}, tmpL {}, tmpR {};
         bool stereo = false;
         m32::Biquad lc[2], hc[2];
-        std::array<m32::EqBand, kMaxEq> eqL, eqR;
-        int neq = 0;
-        bool eqOn = false;
+        pq::Eq eq;                                       // l'EQ (la Pro-Q 3): les bandes, també les dinàmiques
+        bool eqOn = false, eqDyn = false, dynShown = false;
         wing::Engine::NativeChain gate, dyn;
         fxkit::dyn::Unit gateK, dynK;                 // (els models que fa sonar fxkit::dyn: WAVE, SPLTD-C)
         bool gateKit = false, dynKit = false;
@@ -484,48 +492,48 @@ private:
             return r ? preR.data() : preL.data();
         }
 
-        // Els inserts, amb el fos quan n'entra un o se n'apaga un (la primera vegada que sona la tira, sense)
-        void runInserts (const StripCfg& c, float* L, float* R, int len, int fade)
+        // Els inserts i els plugins dels llocs GATE / COMP, amb el fos quan n'entra un o se n'apaga un (la primera
+        // vegada que sona la tira, sense). Per bloc: beginFades, faded per a cada un, endFades.
+        void beginFades() { for (auto& f : fx) f.used = false; }
+        void endFades()
         {
-            for (auto& f : fx) f.used = false;
-            for (const auto& in : c.ins)
-            {
-                InsertProcessor* proc = in.proc.get();
-                if (proc == nullptr) continue;
-                InsFade* f = nullptr;
-                for (auto& s : fx) if (s.p == proc) { f = &s; break; }
-                if (f == nullptr)
-                {
-                    if (! in.on) continue;
-                    for (auto& s : fx) if (s.p == nullptr) { f = &s; break; }
-                    if (f == nullptr) { proc->process (L, R, len); continue; }          // (massa inserts: sense fos)
-                    f->p = proc;
-                    f->mix = started ? 0.0f : 1.0f;
-                    f->hold = started ? std::max (0, proc->latency()) : 0;
-                }
-                f->used = true;
-                const float target = in.on ? 1.0f : 0.0f;
-                if (f->mix == 0.0f && target == 0.0f) continue;                        // apagat
-                if (f->mix == 1.0f && target == 1.0f) { proc->process (L, R, len); continue; }
-                std::copy (L, L + len, dryL.data());
-                if (R) std::copy (R, R + len, dryR.data());
-                proc->process (L, R, len);
-                const float step = 1.0f / (float) std::max (1, fade);
-                float mix = f->mix;
-                int hold = f->hold;
-                for (int i = 0; i < len; ++i)
-                {
-                    if (hold > 0 && target > 0.0f) --hold;
-                    else mix = target > mix ? std::min (target, mix + step) : std::max (target, mix - step);
-                    const float x = fadeShape (mix);
-                    L[i] = dryL[(size_t) i] + (L[i] - dryL[(size_t) i]) * x;
-                    if (R) R[i] = dryR[(size_t) i] + (R[i] - dryR[(size_t) i]) * x;
-                }
-                f->mix = mix;
-                f->hold = hold;
-            }
             for (auto& f : fx) if (! f.used) f = InsFade();
             started = true;
+        }
+        void faded (InsertProcessor* proc, bool on, float* L, float* R, int len, int fade)
+        {
+            if (proc == nullptr) return;
+            InsFade* f = nullptr;
+            for (auto& s : fx) if (s.p == proc) { f = &s; break; }
+            if (f == nullptr)
+            {
+                if (! on) return;
+                for (auto& s : fx) if (s.p == nullptr) { f = &s; break; }
+                if (f == nullptr) { proc->process (L, R, len); return; }              // (massa inserts: sense fos)
+                f->p = proc;
+                f->mix = started ? 0.0f : 1.0f;
+                f->hold = started ? std::max (0, proc->latency()) : 0;
+            }
+            f->used = true;
+            const float target = on ? 1.0f : 0.0f;
+            if (f->mix == 0.0f && target == 0.0f) return;                              // apagat
+            if (f->mix == 1.0f && target == 1.0f) { proc->process (L, R, len); return; }
+            std::copy (L, L + len, dryL.data());
+            if (R) std::copy (R, R + len, dryR.data());
+            proc->process (L, R, len);
+            const float step = 1.0f / (float) std::max (1, fade);
+            float mix = f->mix;
+            int hold = f->hold;
+            for (int i = 0; i < len; ++i)
+            {
+                if (hold > 0 && target > 0.0f) --hold;
+                else mix = target > mix ? std::min (target, mix + step) : std::max (target, mix - step);
+                const float x = fadeShape (mix);
+                L[i] = dryL[(size_t) i] + (L[i] - dryL[(size_t) i]) * x;
+                if (R) R[i] = dryR[(size_t) i] + (R[i] - dryR[(size_t) i]) * x;
+            }
+            f->mix = mix;
+            f->hold = hold;
         }
 
         void apply (const StripCfg& c, double fs)
@@ -538,13 +546,11 @@ private:
                 if (c.hc) hc[k].setPass (false, fs, c.hcf, 0.7071); else hc[k].bypass = true;
             }
             eqOn = c.eqOn;
-            neq = std::min ((int) c.eq.size(), kMaxEq);
-            for (int k = 0; k < neq; ++k)
-            {
-                const auto& b = c.eq[(size_t) k];
-                eqL[(size_t) k].set (b.type, b.type == m32::map::LCut, fs, b.f, b.g, b.q);
-                eqR[(size_t) k].set (b.type, b.type == m32::map::LCut, fs, b.f, b.g, b.q);
-            }
+            // (al fil d'àudio: pq::Eq no reserva memòria. L'estat de les seccions es queda: sense clics en moure una
+            // banda; les seccions noves comencen de zero)
+            eq.configure (c.eq.data(), (int) c.eq.size(), fs);
+            eqDyn = false;
+            for (const auto& b : c.eq) eqDyn = eqDyn || pq::isDynamic (b);
             gateOn = c.gate.on && c.gate.emulated;
             dynOn = c.dyn.on && c.dyn.emulated;
             gateKit = gateOn && c.gate.kit.kind != fxkit::dyn::kNone;      // (WAVE, SPLTD-C: fxkit::dyn)
@@ -573,7 +579,9 @@ private:
                 for (int i = 0; i < len; ++i) L[i] = hc[0].process (lc[0].process (L[i]));
                 if (R) for (int i = 0; i < len; ++i) R[i] = hc[1].process (lc[1].process (R[i]));
             }
-            // GATE
+            beginFades();
+            // GATE (o el plugin del lloc)
+            faded (c.gate.proc.get(), c.gate.on, L, R, len, fade);
             if (gateOn)
             {
                 // a trossos de kGateMeter (sona igual: l'estat del processador és de mostra a mostra): grDb és el
@@ -588,23 +596,24 @@ private:
             else m.gateGr.store (0.0f, std::memory_order_relaxed);
             if (rt != nullptr && ! rtPost) rtaPush (*rt, L, R, len);
             // EQ
-            if (eqOn && neq > 0)
-                for (int i = 0; i < len; ++i)
-                {
-                    float x = L[i];
-                    for (int k = 0; k < neq; ++k) x = eqL[(size_t) k].process (x);
-                    L[i] = x;
-                    if (R) { float y = R[i]; for (int k = 0; k < neq; ++k) y = eqR[(size_t) k].process (y); R[i] = y; }
-                }
+            if (eqOn) eq.process (L, R, len);
+            if (eqDyn || dynShown)
+            {
+                for (int b = 0; b < (int) m.eqDyn.size(); ++b)
+                    m.eqDyn[(size_t) b].store (eqOn && eqDyn ? (float) eq.dynDb (b) : 0.0f, std::memory_order_relaxed);
+                dynShown = eqDyn;
+            }
             if (rt != nullptr && rtPost) rtaPush (*rt, L, R, len);
-            // COMP
+            // COMP (o el plugin del lloc)
+            faded (c.dyn.proc.get(), c.dyn.on, L, R, len, fade);
             if (dynOn)
             {
                 if (dynKit) { dynK.process (L, R, len); raise (m.dynGr, dynK.grDb); }
                 else { dyn.process (L, R, len); raise (m.dynGr, dyn.grDb); }
             }
             // inserts
-            runInserts (c, L, R, len, fade);
+            for (const auto& in : c.ins) faded (in.proc.get(), in.on, L, R, len, fade);
+            endFades();
             // pre-fader
             std::copy (L, L + len, preL.data());
             std::copy (R ? R : L, (R ? R : L) + len, preR.data());

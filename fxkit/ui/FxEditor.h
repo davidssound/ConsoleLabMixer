@@ -24,6 +24,7 @@ struct Binding
     // Opcionals
     std::function<void (const std::string& code)> setModel;      // canviar de model (sense: no es pot triar)
     bool allowNone = false;                                       // el desplegable també té "NONE" (un lloc de rack buit)
+    std::function<bool (const Info&)> showModel;                  // quins models surten al desplegable (sense: tots; l'actual, sempre)
     std::function<Unit*()> unit;                                  // la unitat que sona: mesuradors i SOLO del Combinator
     std::function<std::string()> where;                           // on és, per a la capçalera ("INSERT 2 · Veu"; UTF-8)
     std::function<bool()> isOn;                                   // l'ON de l'insert (sense: no hi ha botó ON)
@@ -473,6 +474,7 @@ private:
             for (size_t k = 0; k < catalog().size(); ++k)
             {
                 const auto& i = catalog()[k];
+                if (bind.showModel && &i != inf && ! bind.showModel (i)) continue;
                 if (i.family != fam) { modelBox.addSectionHeading (str (familyName (i.family))); fam = i.family; }
                 modelBox.addItem (str (i.name) + "   (" + str (i.code) + ")" + (i.emulated ? juce::String() : juce::String::fromUTF8 ("  · sense so")), (int) k + 1);
                 if (&i == inf) sel = (int) k + 1;

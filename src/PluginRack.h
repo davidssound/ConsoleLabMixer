@@ -176,7 +176,7 @@ public:
         else state.fromBase64Encoding (S (mixer::Model::text (&ins, "state")));
         juce::PluginDescription d;
         const auto xml = juce::XmlDocument::parse (S (mixer::Model::text (&ins, "desc")));
-        if (xml == nullptr || ! d.loadFromXml (*xml)) { failed[uid] = "sense descripció"; return nullptr; }
+        if (xml == nullptr || ! d.loadFromXml (*xml)) { failed[uid] = U ("sense descripció"); return nullptr; }
         // (si ja s'havia canviat de format, el que es va fer servir)
         if (auto f = swapped.find (uid); f != swapped.end()) d = f->second;
         juce::String err, note;
@@ -214,14 +214,14 @@ public:
             }
             else ++it;
     }
-    // Copia l'estat de cada plugin a l'escena (abans de desar; only >= 0: només els d'aquesta tira, abans de copiar-la)
+    // Copia l'estat de cada plugin a l'escena (abans de desar; only >= 0: només els d'aquesta tira, abans de copiar-la).
+    // Els dels inserts i els dels llocs GATE / COMP (Model::pluginPaths).
     void captureStates (mixer::Model& m, int only = -1)
     {
         for (int id : m.stripIds())
             if (only < 0 || id == only)
-            for (int k = 0; k < m.insertCount (id); ++k)
+            for (const std::string& p : m.pluginPaths (id))
             {
-                const std::string p = "ins/" + std::to_string (k);
                 auto it = plugins.find (m.getText (id, p + "/uid"));
                 if (it == plugins.end()) continue;
                 juce::MemoryBlock mb;
@@ -229,8 +229,8 @@ public:
                 m.setQuiet (id, p + "/state", mb.toBase64Encoding().toStdString());
                 // s'ha obert en l'altre format (createChecked): l'escena passa a dir aquest, amb el seu estat
                 if (auto f = swapped.find (m.getText (id, p + "/uid")); f != swapped.end())
-                    for (const auto& [k, t] : fieldsFor (f->second))
-                        if (k == "desc" || k == "format") m.setQuiet (id, p + "/" + k, t);
+                    for (const auto& [key, t] : fieldsFor (f->second))
+                        if (key == "desc" || key == "format") m.setQuiet (id, p + "/" + key, t);
             }
     }
     // Algun plugin ha canviat de latència? (cal tornar a fer el pla)

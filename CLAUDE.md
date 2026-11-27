@@ -42,7 +42,10 @@ src/PluginBrowser.h    "+ PLUGIN": finestra per triar plugin (cerca, fabricants,
 core/mixer/            MixerModel.h (escena JSON .clmix: canals, envios sense bucles, sortides, inserts, ordre),
                        MixerEngine.h (pla: ordre i nivells del graf, latències; processat de cada canal; pas sense
                        bloquejos al fil d'àudio), TaskPool.h (fils; actius, spin, refreshThreads), FxInsert.h (una
-                       fxkit::Unit com a insert), MixerState.h. Vegeu core/mixer/README.md
+                       fxkit::Unit com a insert), MixerState.h, ProEq.h (l'EQ: emulació de la FabFilter Pro-Q 3,
+                       mesurada, també les bandes dinàmiques (Dynamics) i l'EQ d'una tira (Eq); referències a
+                       tests/proq3_refs.h i proq3_dyn_refs.h, de tools/proq3/), Shown.h (els models dels menús).
+                       Vegeu core/mixer/README.md
 fxkit/                 els efectes com a plugins, compartit amb M32Emu: FxUnit.h (catàleg, estat JSON, Unit, Meters),
                        circuits/ (efectes de l'esquema: Psa1Circuit.h, la PSA-1 (circuit), PSA1-C, fidel al Python del
                        David (psa1/), i el RACKAMP, el mateix circuit ajustat a l'AP SansAmp Rack (RackAmpValues.h,
@@ -51,8 +54,8 @@ fxkit/                 els efectes com a plugins, compartit amb M32Emu: FxUnit.h
                        David; vegeu dyn/README.md),
                        ui/FxGraphics.h (pantalla de cada família), ui/FxEditor.h (editor i finestra, Binding). Vegeu
                        fxkit/README.md. Al mesclador: fxBinding (MixerMain.cpp), FxInsert / FxRack (core/mixer)
-ui/                    WingLook.h (colors, caixes, mesuradors, fader de la WING), Graphs.h/.cpp (Knob, EqGraph,
-                       DynGraph), M32LookAndFeel.h, CpuMeter.h (ÀUDIO, BUFFER, INTERF.)
+ui/                    WingLook.h (colors, caixes, mesuradors, fader de la WING), Graphs.h/.cpp (Knob, EqGraph: el de la
+                       Pro-Q, DynGraph), M32LookAndFeel.h, CpuMeter.h (ÀUDIO, BUFFER, INTERF.)
 tests/mixer_tests.cpp  les proves del nucli
 resources/             icona.png (la icona de l'app, ICON_BIG del CMakeLists) i icona.py (la dibuixa, amb PIL)
 ```
@@ -91,7 +94,10 @@ SOF als busos i matrius, copiar i enganxar GATE / EQ / COMP, copiar una tira sen
 (també els inserts amb els paràmetres), dreceres de teclat (⌘N / ⌘O / ⌘S / ⇧⌘S, ⇧⌘C / ⇧⌘V: ordres de l'app,
 `ApplicationCommandManager`), ORDENA (a TOTS, ordre lliure: `allOrder`), colors de les tires, l'scroll de cada banc
 es recorda, RTA a l'EQ (PRE / POST), desfer / refer (⌘Z / ⇧⌘Z, menú Edita: fotos de l'escena, Session::undo),
-LC / HC com a punts al gràfic de l'EQ, PSA-1 (circuit) a + EFECTE (fxkit/circuits: el model de Python del David,
+LC / HC com a punts al gràfic de l'EQ, l'EQ és una emulació de la Pro-Q 3 (fins a 24 bandes, 9 formes, pendents;
+mesurada amb --render-batch), amb bandes dinàmiques com la Pro-Q 3 (RANG, LLINDAR / AUTO; detector, corba, temps i
+Auto mesurats; ⌘ + arrossegar al gràfic), un plugin VST3 / AU als llocs GATE / COMP (el GATE: abans de l'EQ), els menús de models
+només amb els que tenim fets (Shown.h; sense "WING" al nom), PSA-1 (circuit) a + EFECTE (fxkit/circuits: el model de Python del David,
 fidel), RACKAMP com l'AP SansAmp Rack (el circuit de la PSA-1 ajustat; res del GTR), els circuits de dinàmica (LA-2A,
 1176, Transient Designer) també com a efectes d'insert, Wave Designer amb so (calibrat amb el Smack Attack) i Transient Designer (circuit) als
 llocs GATE / COMP (fxkit/dyn), --render (fer passar un WAV per un plugin, per mesurar).

@@ -6,7 +6,8 @@
 #include <string>
 #include <vector>
 #include "../wingfx/Common.h"                       // NativeCfg
-#include "../../fxkit/dyn/DynKit.h"                 // els models de dinàmica que fa sonar fxkit (WAVE, SPLTD-C)
+#include "../../fxkit/dyn/DynKit.h"                // els models de dinàmica que fa sonar fxkit (WAVE, SPLTD-C)
+#include "ProEq.h"                                  // l'EQ (la Pro-Q 3)
 
 namespace mixer {
 
@@ -32,13 +33,13 @@ public:
 };
 
 struct SendCfg  { int to = -1; bool on = true; float lvl = 0.0f; int tap = TapPost; float pan = 0.0f; };
-struct EqBandCfg { int type = 2; float f = 1000.0f, g = 0.0f, q = 1.0f; };       // type: m32::map::EqType
 struct DynSlotCfg
 {
     std::string mdl;                                 // codi del model (wingdyn/ o un circuit de Console Lab)
     bool on = false, emulated = false;
     wing::NativeCfg cfg;
     fxkit::dyn::Cfg kit;                             // kit.kind != 0: el fa sonar fxkit::dyn (no el NativeChain)
+    std::shared_ptr<InsertProcessor> proc;           // mdl "PLUGIN": el plugin del lloc (nullptr: no s'ha pogut obrir)
 };
 struct InsertCfg
 {
@@ -59,7 +60,7 @@ struct StripCfg
     float lcf = 80.0f, hcf = 18000.0f;
     DynSlotCfg gate, dyn;                            // GATE (abans de l'EQ) i COMP (després)
     bool eqOn = true;
-    std::vector<EqBandCfg> eq;
+    std::vector<pq::Band> eq;                        // l'EQ (ProEq.h: la Pro-Q 3), fins a pq::kMaxBands
     std::vector<InsertCfg> ins;                      // després del COMP, abans del fader
     bool mute = false;
     float fdr = 0.0f, pan = 0.0f;

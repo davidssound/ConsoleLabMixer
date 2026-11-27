@@ -3,6 +3,9 @@
 // en paral·lel (ha de donar el mateix que en sèrie) i el canvi de pla mentre sona.
 #include "mixer/MixerModel.h"
 #include "mixer/MixerEngine.h"
+#include "mixer/Shown.h"
+#include "proq3_refs.h"                     // la Pro-Q 3 de veritat (tools/proq3/referencies.py)
+#include "proq3_dyn_refs.h"                 // i amb bandes dinàmiques (tools/proq3/dinamica.py)
 #include "mixer/FxInsert.h"
 #include "../fxkit/dyn/spltd/spl_transient_designer.cpp"   // l'original del David (per comparar SplTdCircuit)
 #include <chrono>
@@ -68,8 +71,8 @@ int main()
         CHECK (mains == 1 && chans == 8 && m.getNum (ch1, "in/l", -9) == 0 && m.getNum (ch8, "in/l", -9) == 7 && m.sendIndex (ch1, main) == 0,
                "escena nova: 1 main i 8 canals (entrades 1-8), cada canal al main");
         CHECK (m.outs().size() == 2 && m.outs()[0].strip == main && m.outs()[1].side == 1, "el main surt per les sortides 1-2");
-        CHECK (m.getText (ch1, "gate/mdl") == "GATE" && m.getText (ch1, "dyn/mdl") == "COMP" && m.has (ch1, "dyn/thr") && m.has (ch1, "eq/bands/3/f"),
-               "cada tira porta GATE, EQ (4 bandes) i COMP amb els valors per defecte");
+        CHECK (m.getText (ch1, "gate/mdl") == "GATE" && m.getText (ch1, "dyn/mdl") == "COMP" && m.has (ch1, "dyn/thr") && m.getFlag (ch1, "eq/on") && m.eqBandCount (ch1) == 0,
+               "cada tira porta GATE, EQ (sense bandes, com la Pro-Q) i COMP amb els valors per defecte");
         const int bus = m.addStrip (Kind::Bus, true), mtx = m.addStrip (Kind::Matrix, true);
         CHECK (m.name (bus) == "BUS 1" && m.sendIndex (bus, main) == 0 && m.sendTargets (mtx).empty(), "un bus nou va al main; una matriu nova no envia enlloc");
         CHECK (m.addSend (ch1, bus) && m.addSend (main, mtx), "canal -> bus; main -> matriu");
@@ -88,6 +91,7 @@ int main()
             const auto v = mainFirst (o);
             const int a = v[1], b = v[2], bus = o.addStrip (Kind::Bus, true);
             o.setDynModel (a, "dyn", "LA2A-C"); o.setFlag (a, "dyn/on", true); o.setNum (a, "dyn/peak", 63);
+            o.addEqBand (a, mixer::pq::Bell, 2000, 0, 1); o.addEqBand (a, mixer::pq::Bell, 3000, 0, 1); o.addEqBand (a, mixer::pq::Bell, 4000, 0, 1);
             o.setNum (a, "eq/bands/2/g", 4.5); o.setFlag (a, "gate/on", true); o.setNum (a, "gate/thr", -33);
             for (const char* k : { "gate", "eq", "dyn" }) { CHECK (o.pasteSection (b, k, o.copySection (a, k)) && o.pasteSection (bus, k, o.copySection (a, k)), "enganxar %s", k); }
             CHECK (o.getText (b, "dyn/mdl") == "LA2A-C" && o.getFlag (b, "dyn/on") && o.getNum (b, "dyn/peak", 0) == 63 && o.getNum (bus, "eq/bands/2/g", 0) == 4.5
@@ -103,6 +107,7 @@ int main()
             const auto v = mainFirst (o);
             const int a = v[1], b = v[2], c = v[3], bus = o.addStrip (Kind::Bus, true);
             o.setNum (a, "trim", 6); o.setFlag (a, "lc/on", true); o.setNum (a, "lc/f", 120);
+            o.addEqBand (a, mixer::pq::LowShelf, 100, 0, 1); o.addEqBand (a, mixer::pq::Bell, 500, 0, 1);
             o.setFlag (a, "gate/on", true); o.setNum (a, "eq/bands/1/g", -3); o.setDynModel (a, "dyn", "LA2A-C");
             o.addFxInsert (a, "fx-a", "ST-DL"); o.setNum (a, "ins/0/fxmix", 40);
             o.addInsert (a, { { "uid", "pl-a" }, { "type", "plugin" }, { "name", "Un plugin" }, { "state", "QUJD" } });
@@ -396,6 +401,342 @@ int main()
         CHECK (e2.latency() == wing::Fet1176Circuit::kLatency, "1176 (circuit) al COMP: %d mostres de latència compensades", e2.latency());
     }
 
+    std::printf ("--- EQ: la FabFilter Pro-Q 3 (ProEq.h) ---\n");
+    {
+        namespace pq = mixer::pq;
+        // contra la Pro-Q 3 de veritat (tests/proq3_refs.h, de tools/proq3/): la resposta a 32 freqüències. La campana,
+        // exacta; la resta, fins a fs/10, a menys de 0,8 dB; més amunt (a prop de Nyquist) s'hi aparta més
+        double bellErr = 0, lowErr = 0, highErr = 0;
+        int n = 0;
+        const char* worstLow = "";
+        for (const auto& r : kProQ3Refs)
+        {
+            pq::Band b; b.shape = pq::shapeOf (r.shape); b.f = r.f; b.g = r.g; b.q = r.q; b.slope = r.slope;
+            pq::Sos sos[pq::kMaxSos];
+            const int ns = pq::design (b, r.fs, sos);
+            double e = 0;
+            for (int i = 0; i < 32; ++i)
+            {
+                const double f = 20.0 * std::pow (1000.0, i / 31.0);
+                if (r.db[i] < -40 || f > 0.45 * r.fs) continue;
+                e = std::max (e, std::abs (pq::magDb (sos, ns, f, r.fs) - r.db[i]));
+            }
+            if (b.shape == pq::Bell) bellErr = std::max (bellErr, e);
+            else if (r.f <= r.fs / 10) { if (e > lowErr) worstLow = r.shape; lowErr = std::max (lowErr, e); }
+            else highErr = std::max (highErr, e);
+            ++n;
+        }
+        CHECK (bellErr < 0.01 && lowErr < 0.8 && highErr < 6.0,
+               "%d bandes contra la Pro-Q 3: campana %.4f dB; la resta fins a fs/10 %.2f dB (%s); més amunt %.2f dB", n, bellErr, lowErr, worstLow, highErr);
+        // totes les formes i pendents, a 44,1 / 48 / 96 / 192 kHz i de 10 Hz a 30 kHz: estables i sense NaN
+        int bad = 0, tried = 0;
+        for (double fs : { 44100.0, 48000.0, 96000.0, 192000.0 })
+            for (int sh = 0; sh < pq::kShapes; ++sh)
+                for (int sl : pq::kSlopes)
+                    for (double f : { 10.0, 100.0, 1000.0, 10000.0, 19000.0, 30000.0 })
+                        for (double q : { 0.025, 0.7, 4.0, 40.0 })
+                        {
+                            pq::Band b; b.shape = sh; b.slope = sl; b.f = f; b.q = q; b.g = 18;
+                            pq::Sos s[pq::kMaxSos];
+                            const int ns = pq::design (b, fs, s);
+                            ++tried;
+                            bool ok = ns > 0;
+                            for (int i = 0; i < ns; ++i)
+                                ok = ok && std::isfinite (s[i].b0 + s[i].b1 + s[i].b2 + s[i].a1 + s[i].a2) && std::abs (s[i].a2) < 1.0 && std::abs (s[i].a1) < 1.0 + s[i].a2;
+                            if (! ok) ++bad;
+                        }
+        CHECK (bad == 0, "%d bandes (totes les formes i pendents, de 10 Hz a 30 kHz, a 44,1-192 kHz): totes estables (%d no)", tried, bad);
+        // el model: fins a 24 bandes; afegir i treure
+        Model m; m.newScene (1);
+        const int ch = mainFirst (m)[1];
+        int last = 0;
+        for (int k = 0; k < 25; ++k) last = m.addEqBand (ch, pq::Bell, 100 + 100 * k, 1, 1);
+        const int full = m.eqBandCount (ch);
+        m.removeEqBand (ch, 0);
+        CHECK (full == 24 && last == -1 && m.eqBandCount (ch) == 23 && m.getNum (ch, "eq/bands/0/f", 0) == 200, "fins a 24 bandes; treure'n una");
+        // les escenes d'abans (l'EQ de la WING: "type"): es converteixen amb el mateix so
+        {
+            Model o; o.newScene (1);
+            const int c = mainFirst (o)[1];
+            wing::JValue* bands = Model::node (o.strip (c), "eq/bands");
+            const struct { const char* t; double f, g, q; } old[] = { { "LCUT", 80, 0, 0.7 }, { "LSHV", 150, -4, 0.7 }, { "PEQ", 400, 0, 1 },
+                                                                     { "PEQ", 1200, 5, 2 }, { "HSHV", 8000, 3, 0.9 } };
+            for (const auto& b : old)
+            {
+                wing::JValue v; v.type = wing::JValue::Object;
+                v.make ("type")->setString (b.t); v.make ("f")->setNumber (b.f); v.make ("g")->setNumber (b.g); v.make ("q")->setNumber (b.q);
+                bands->items.push_back (v);
+            }
+            Model r;
+            const bool loaded = r.load (o.save());
+            const auto st = r.state();
+            const auto& eq = st.strips[(size_t) r.indexOf (c)].eq;
+            double worst = 0;
+            for (double f : { 30.0, 80.0, 150.0, 400.0, 1200.0, 3000.0, 8000.0 })
+            {
+                double was = 0, now = 0;
+                for (const auto& b : old)
+                {
+                    m32::EqBand e;
+                    const int t = std::string (b.t) == "LCUT" ? m32::map::LCut : std::string (b.t) == "LSHV" ? m32::map::LShv
+                                : std::string (b.t) == "HSHV" ? m32::map::HShv : m32::map::PEQ;
+                    e.set (t, t == m32::map::LCut, 96000.0, b.f, b.g, b.q);
+                    was += e.magnitudeDb (f, 96000.0);
+                }
+                for (const auto& b : eq) now += pq::bandDb (b, f, 96000.0);
+                worst = std::max (worst, std::abs (now - was));
+            }
+            CHECK (loaded && eq.size() == 4 && r.getText (c, "eq/bands/0/shape") == "LCUT" && r.getText (c, "eq/bands/2/shape") == "BELL"
+                       && std::abs (r.getNum (c, "eq/bands/2/q", 0) - 2.0 * std::sqrt (2.0)) < 1e-6 && worst < 0.05,
+                   "una escena d'abans: les bandes passen a la Pro-Q (la plana no hi és), amb el mateix so (%.3f dB, fins a 8 kHz)", worst);
+        }
+        // sona: una campana de +12 dB a 1 kHz al canal, i un sinus d'1 kHz
+        {
+            Model o; o.newScene (1);
+            const auto ids = mainFirst (o);
+            const int c = ids[1];
+            o.addEqBand (c, pq::Bell, 1000, 12, 1);
+            Engine e; e.prepare (48000);
+            e.publish (o.state());
+            Card cd (256, 1, 2);
+            double pk = 0;
+            long t = 0;
+            for (int b = 0; b < 200; ++b)
+            {
+                for (int i = 0; i < 256; ++i, ++t) cd.in[0][(size_t) i] = 0.1f * (float) std::sin (2.0 * M_PI * 1000.0 * (double) t / 48000.0);
+                cd.run (e);
+                if (b > 100) for (float v : cd.out[0]) pk = std::max (pk, (double) std::abs (v));
+            }
+            const double gain = 20.0 * std::log10 (pk / (0.1 * 0.70710678));
+            CHECK (std::abs (gain - 12.0) < 0.05, "una campana de +12 dB a 1 kHz: el sinus d'1 kHz surt %.2f dB més fort", gain);
+        }
+    }
+
+    std::printf ("--- EQ: les bandes dinàmiques de la Pro-Q 3 (pq::Dynamics) ---\n");
+    {
+        namespace pq = mixer::pq;
+        // contra la Pro-Q 3 de veritat (tests/proq3_dyn_refs.h, de tools/proq3/dinamica.py): els mateixos senyals, i el
+        // guany mesurat igual (lock-in a la freqüència del to)
+        constexpr double FS = 48000.0;
+        double worst[4] = {}, rmsB = 0, rmsA = 0;
+        int nB = 0, nA = 0;
+        std::string worstName[4];
+        for (const auto& c : proq3dyn::cases)
+        {
+            std::vector<double> lv;
+            auto seg = [&] (double l, double s) { lv.insert (lv.end(), (size_t) (s * FS), l); };
+            if (c.kind == 'S' || c.kind == 'T') for (int i = 0; i <= 40; ++i) seg (-80.0 + 2.0 * i, 0.5);
+            else if (c.kind == 'B') for (auto [l, s] : { std::pair { -60.0, 1.0 }, { -20.0, 1.0 }, { -50.0, 2.0 }, { -20.0, 0.05 }, { -50.0, 1.0 }, { -30.0, 1.0 }, { -50.0, 1.5 } }) seg (l, s);
+            else { seg (c.l1, c.dur); seg (-50.0, 4.0); }
+            const size_t n = lv.size();
+            std::vector<float> x (n), y (n);
+            for (size_t i = 0; i < n; ++i)
+            {
+                const double t = (double) i / FS;
+                double v = std::pow (10.0, lv[i] / 20.0) * std::sin (2.0 * M_PI * c.tone * t);
+                if (c.kind == 'T') v += 1e-4 * std::sin (2.0 * M_PI * c.probe * t);
+                x[i] = y[i] = (float) v;
+            }
+            pq::Band b;
+            b.shape = pq::shapeOf (c.shape); b.f = c.f; b.q = c.q; b.dyn = true; b.range = c.range; b.thr = c.thr; b.autoThr = c.autoThr;
+            static pq::Eq eq;                                       // (gran: fora de la pila)
+            eq.configure (&b, 1, FS);
+            eq.reset();
+            for (size_t i = 0; i < n; i += 256) eq.process (y.data() + i, nullptr, (int) std::min<size_t> (256, n - i));
+            const double fr = c.kind == 'T' ? c.probe : c.tone;
+            double e = 0, ss = 0;
+            for (int k = 0; k < c.n; ++k)
+            {
+                const int a = c.at[k], len = c.len[k];
+                std::complex<double> X, Y;
+                for (int i = 0; i < len; ++i)
+                {
+                    const double w = len >= 2400 ? 0.42 - 0.5 * std::cos (2 * M_PI * i / (len - 1)) + 0.08 * std::cos (4 * M_PI * i / (len - 1)) : 1.0;
+                    const auto ph = w * std::polar (1.0, -2.0 * M_PI * fr * (double) (a + i) / FS);     // (w pot ser -1e-17: polar no ho vol)
+                    X += (double) x[(size_t) (a + i)] * ph; Y += (double) y[(size_t) (a + i)] * ph;
+                }
+                const double d = 20.0 * std::log10 (std::abs (Y) / std::abs (X)) - c.db[k];
+                e = std::max (e, std::abs (d)); ss += d * d;
+            }
+            const int cat = c.kind == 'S' ? 0 : c.kind == 'T' ? 1 : c.kind == 'B' ? 2 : 3;
+            if (e > worst[cat]) { worst[cat] = e; worstName[cat] = c.name; }
+            if (cat == 2) { rmsB += ss; nB += c.n; }
+            if (cat == 3) { rmsA += ss; nA += c.n; }
+        }
+        rmsB = std::sqrt (rmsB / std::max (1, nB)); rmsA = std::sqrt (rmsA / std::max (1, nA));
+        CHECK (worst[0] < 0.2, "la corba estàtica (campana, prestatgeries, Tilt, Auto) contra la Pro-Q: %.2f dB (%s)", worst[0], worstName[0].c_str());
+        CHECK (worst[1] < 0.4, "el detector (un to lluny de la banda) contra la Pro-Q: %.2f dB (%s)", worst[1], worstName[1].c_str());
+        CHECK (rmsB < 0.15 && worst[2] < 1.5, "l'atac i l'alliberament contra la Pro-Q: %.3f dB rms, %.2f dB el pitjor punt (%s)", rmsB, worst[2], worstName[2].c_str());
+        CHECK (rmsA < 0.25 && worst[3] < 0.8, "el llindar Auto contra la Pro-Q: %.3f dB rms, %.2f dB el pitjor punt (%s)", rmsA, worst[3], worstName[3].c_str());
+
+        // els talls, el Notch i el Band Pass no són dinàmics (com la Pro-Q: el rang no hi fa res)
+        {
+            bool ok = true;
+            for (int sh = 0; sh < pq::kShapes; ++sh)
+            {
+                pq::Band b; b.shape = sh; b.range = -12; b.dyn = true;
+                ok = ok && pq::isDynamic (b) == pq::hasGain (sh);
+            }
+            pq::Band b; b.range = -12;
+            CHECK (ok && ! pq::isDynamic (b), "només són dinàmiques les formes amb guany (Bell, prestatgeries, Tilt), i amb DIN encès (per defecte, no)");
+        }
+        // moure una banda dinàmica (configure de nou) no la fa començar de zero
+        {
+            static pq::Eq eq;
+            pq::Band b; b.dyn = true; b.range = -12; b.thr = -40; b.autoThr = false;
+            eq.configure (&b, 1, FS);
+            std::vector<float> s (4800);
+            for (int blk = 0; blk < 20; ++blk)
+            {
+                for (size_t i = 0; i < s.size(); ++i) s[i] = 0.1f * (float) std::sin (2.0 * M_PI * 1000.0 * (double) (blk * 4800 + (int) i) / FS);
+                eq.process (s.data(), nullptr, (int) s.size());
+            }
+            const double before = eq.dynDb (0);
+            b.f = 1100;
+            eq.configure (&b, 1, FS);
+            const double after = eq.dynDb (0);
+            b.shape = pq::LowShelf;
+            eq.configure (&b, 1, FS);
+            CHECK (before < -11.9 && std::abs (after - before) < 1e-9 && eq.dynDb (0) == 0.0,
+                   "moure una banda dinàmica no fa salts (%.2f -> %.2f dB); canviar-ne la forma, sí que la torna a començar", before, after);
+        }
+        // el model: les claus (una banda nova, una escena d'abans sense), desar i enganxar
+        {
+            Model o; o.newScene (2);
+            const auto ids = mainFirst (o);
+            const int c = ids[1], c2 = ids[2];
+            o.addEqBand (c, pq::Bell, 1000, 0, 1);
+            const bool keys = o.has (c, "eq/bands/0/dyn") && ! o.getFlag (c, "eq/bands/0/dyn") && o.getNum (c, "eq/bands/0/range", 9) == 0 && o.getFlag (c, "eq/bands/0/auto")
+                           && o.getNum (c, "eq/bands/0/thr", 0) == -30;
+            wing::JValue* b0 = Model::node (o.strip (c), "eq/bands/0");
+            for (const char* k : { "dyn", "range", "auto", "thr" })
+                b0->members.erase (std::remove_if (b0->members.begin(), b0->members.end(), [&] (const auto& v) { return v.first == k; }), b0->members.end());
+            Model r;
+            const bool loaded = r.load (o.save());
+            const bool added = r.has (c, "eq/bands/0/dyn") && ! r.getFlag (c, "eq/bands/0/dyn") && r.has (c, "eq/bands/0/range") && r.getFlag (c, "eq/bands/0/auto");
+            r.setFlag (c, "eq/bands/0/dyn", true); r.setNum (c, "eq/bands/0/range", -9); r.setFlag (c, "eq/bands/0/auto", false); r.setNum (c, "eq/bands/0/thr", -45);
+            Model r2;
+            r2.load (r.save());
+            const auto st = r2.state();
+            const auto& bd = st.strips[(size_t) r2.indexOf (c)].eq[0];
+            r2.pasteSection (c2, "eq", r2.copySection (c, "eq"));
+            CHECK (keys && loaded && added && bd.range == -9 && ! bd.autoThr && bd.thr == -45 && bd.dyn && r2.getNum (c2, "eq/bands/0/range", 0) == -9,
+                   "les claus de la dinàmica: una banda nova les té (apagada), una escena d'abans les rep, es desen i s'enganxen");
+        }
+        // sona al motor: una campana dinàmica (-10 dB, llindar -40) al canal; un to fort la fa baixar, i el mesurador ho diu
+        {
+            Model o; o.newScene (1);
+            const auto ids = mainFirst (o);
+            const int c = ids[1];
+            o.addEqBand (c, pq::Bell, 1000, 3, 1);
+            o.setNum (c, "eq/bands/0/range", -10); o.setFlag (c, "eq/bands/0/auto", false); o.setNum (c, "eq/bands/0/thr", -40);
+            Engine e; e.prepare (48000);
+            e.publish (o.state());
+            Card cd0 (256, 1, 2);
+            double pk0 = 0;
+            for (int b = 0; b < 100; ++b)
+            {
+                for (int i = 0; i < 256; ++i) cd0.in[0][(size_t) i] = (float) (0.3 * std::sin (2.0 * M_PI * 1000.0 * (double) (b * 256 + i) / 48000.0));
+                cd0.run (e);
+                if (b > 60) for (float v : cd0.out[0]) pk0 = std::max (pk0, (double) std::abs (v));
+            }
+            const double off = 20.0 * std::log10 (pk0 / (0.3 * 0.70710678));
+            CHECK (std::abs (off - 3.0) < 0.05, "amb RANG però DIN apagat (per defecte), la banda és estàtica: +%.2f dB a -10 dBFS", off);
+            o.setFlag (c, "eq/bands/0/dyn", true);
+            e.publish (o.state());
+            Card cd (256, 1, 2);
+            auto level = [&] (double amp)
+            {
+                double pk = 0;
+                long t = 0;
+                for (int b = 0; b < 200; ++b)
+                {
+                    for (int i = 0; i < 256; ++i, ++t) cd.in[0][(size_t) i] = (float) (amp * std::sin (2.0 * M_PI * 1000.0 * (double) t / 48000.0));
+                    cd.run (e);
+                    if (b > 150) for (float v : cd.out[0]) pk = std::max (pk, (double) std::abs (v));
+                }
+                return 20.0 * std::log10 (pk / (amp * 0.70710678));
+            };
+            const double quiet = level (0.001), loud = level (0.3);
+            const auto m = e.meters (c);
+            const double shown = m ? m->eqDyn[0].load() : 0.0;
+            CHECK (std::abs (quiet - 3.0) < 0.1 && std::abs (loud - (3.0 - 10.0)) < 0.1 && std::abs (shown + 10.0) < 0.1,
+                   "al motor: a -60 dBFS la campana fa +%.2f dB; a -10 dBFS, %.2f dB (+3 - 10); el mesurador diu %.2f dB", quiet, loud, shown);
+        }
+    }
+
+    std::printf ("--- Un plugin al lloc GATE / COMP ---\n");
+    {
+        Model m; m.newScene (2);
+        const auto ids = mainFirst (m);
+        const int ch1 = ids[1], ch2 = ids[2];
+        const bool set = m.setDynPlugin (ch1, "gate", { { "uid", "u1" }, { "type", "plugin" }, { "name", "Prova" } });
+        const auto paths = m.pluginPaths (ch1);
+        CHECK (set && m.getText (ch1, "gate/mdl") == kPluginModel && paths.size() == 1 && paths[0] == "gate/plugin" && m.getText (ch1, "gate/plugin/name") == "Prova",
+               "setDynPlugin: el lloc GATE té el plugin (mdl PLUGIN, gate/plugin)");
+        auto fake = std::make_shared<FakeInsert> (100, 0.5f);
+        int asked = 0;
+        InsertResolver res = [&] (int id, int k, const wing::JValue& v) -> std::shared_ptr<InsertProcessor>
+        {
+            if (id == ch1 && (k == kGateSlot || k == kDynSlot) && Model::text (&v, "uid") == "u1") { ++asked; return fake; }
+            return nullptr;
+        };
+        Engine e; e.prepare (48000);
+        Card c (256, 2, 2);
+        auto peak = [&]
+        {
+            e.publish (m.state (res));
+            for (int b = 0; b < 4; ++b) c.run (e);                 // (que acabin les rampes)
+            c.in[0][10] = 1.0f;
+            std::vector<float> L;
+            for (int b = 0; b < 2; ++b) { c.run (e); L.insert (L.end(), c.out[0].begin(), c.out[0].end()); c.in[0][10] = 0.0f; }
+            int pk = 0; for (int i = 0; i < (int) L.size(); ++i) if (std::abs (L[(size_t) i]) > std::abs (L[(size_t) pk])) pk = i;
+            return std::make_pair (pk, L[(size_t) pk]);
+        };
+        auto [p0, v0] = peak();
+        CHECK (asked > 0 && p0 == 10 && near (v0, 0.70710678, 1e-4) && e.latency() == 0, "GATE apagat: el plugin no sona ni té latència (pic a %d, %.3f)", p0, v0);
+        m.setFlag (ch1, "gate/on", true);
+        auto [p1, v1] = peak();
+        CHECK (p1 == 110 && near (v1, 0.5 * 0.70710678, 1e-4) && e.latency() == 100 && e.stripLatency (ch1) == 100,
+               "GATE encès: sona el plugin (pic a %d, %.3f) i la seva latència es compensa (%d)", p1, v1, e.latency());
+        const std::string sig0 = m.state().strips[0].sig + m.state().strips[1].sig;
+        m.setText (ch1, "gate/plugin/state", "abc");
+        const std::string sig1 = m.state().strips[0].sig + m.state().strips[1].sig;
+        CHECK (sig0 == sig1, "l'estat del plugin no reconfigura la tira (no és a la signatura)");
+        // copiar el GATE a un altre canal: el mateix plugin amb el mateix estat, però un altre uid
+        const bool pasted = m.pasteSection (ch2, "gate", m.copySection (ch1, "gate"));
+        const std::string uid2 = m.getText (ch2, "gate/plugin/uid");
+        CHECK (pasted && m.getText (ch2, "gate/mdl") == kPluginModel && ! uid2.empty() && uid2 != "u1" && m.getText (ch2, "gate/plugin/state") == "abc",
+               "enganxar un GATE amb plugin: el mateix estat, un uid nou (%s)", uid2.c_str());
+        Model t; t.newScene (1);
+        const int tc = mainFirst (t)[1];
+        const int mods = t.pasteStrip (tc, m.copyStrip (ch1), Model::ModGate, [] { return std::string ("nou"); });
+        CHECK (mods == 1 && t.getText (tc, "gate/plugin/state") == "abc" && t.getText (tc, "gate/plugin/uid") != "u1", "enganxar la tira (mòdul GATE): també el plugin, amb un altre uid");
+        // al COMP
+        m.setDynModel (ch1, "gate", "GATE"); m.setFlag (ch1, "gate/on", false);
+        m.setDynPlugin (ch1, "dyn", { { "uid", "u1" }, { "type", "plugin" }, { "name", "Prova" } });
+        m.setFlag (ch1, "dyn/on", true);
+        auto [p2, v2] = peak();
+        CHECK (m.pluginPaths (ch1).size() == 1 && m.pluginPaths (ch1)[0] == "dyn/plugin" && p2 == 110 && near (v2, 0.5 * 0.70710678, 1e-4) && e.latency() == 100,
+               "un altre model al GATE treu el plugin; al COMP sona igual (pic a %d, %.3f, latència %d)", p2, v2, e.latency());
+    }
+
+    std::printf ("--- Els models que surten als menús (mixer::shown) ---\n");
+    {
+        int shownFx = 0, reverbs = 0, others = 0;
+        for (const auto& i : fxkit::catalog())
+            if (mixer::shown::fx (i)) { ++shownFx; if (i.family == "REVERB") ++reverbs; else if (i.circuit == 0 && i.code != "RACKAMP") ++others; }
+        CHECK (reverbs == 16 && shownFx == 16 + 5 && others == 0 && ! mixer::shown::fx (*fxkit::find ("ST-DL")) && mixer::shown::fx (*fxkit::find ("PSA1-C")),
+               "+ EFECTE: les reverbs (%d), els circuits i el RACKAMP (%d en total); cap altre", reverbs, shownFx);
+        int gate = 0, comp = 0;
+        for (const auto& d : wing::dynLibrary()) { gate += mixer::shown::dyn (d.code, "gate"); comp += mixer::shown::dyn (d.code, "dyn"); }
+        CHECK (gate == 4 && comp == 2 && mixer::shown::dyn ("PSE", "gate") && ! mixer::shown::dyn ("COMP", "gate") && ! mixer::shown::dyn ("B160", "dyn")
+                   && mixer::shown::dyn ("1176-C", "gate") && mixer::shown::dyn ("SPLTD-C", "dyn"),
+               "GATE: Gate/Expander, Expander, Source Extractor (i el Wave Designer); COMP: Compressor (i el Wave Designer); els circuits a tots dos");
+        CHECK (mixer::shown::name ("WING Compressor") == "Compressor" && mixer::shown::name ("WING Gate/Expander") == "Gate/Expander" && mixer::shown::name ("LA Leveler") == "LA Leveler",
+               "els noms sense \"WING \" al davant");
+    }
+
     std::printf ("--- Sense talls quan canvia la latència ---\n");
     {
         // Dos canals al main. Mentre sona, al canal 1 hi entra un insert amb 100 mostres de latència, s'apaga, s'encén
@@ -456,12 +797,12 @@ int main()
     std::printf ("--- RTA de l'EQ ---\n");
     {
         // Canal 1: un sinus d'1 kHz a -6 dBFS; canal 2: un de 5 kHz. L'RTA només mira la tira que se li diu, abans o
-        // després de l'EQ (al canal 1, una banda PEQ d'1 kHz a +12 dB).
+        // després de l'EQ (al canal 1, una campana d'1 kHz a +12 dB).
         Model m; m.newScene (2);
         const auto ids = mainFirst (m);
         const int ch1 = ids[1], ch2 = ids[2];
         m.setFlag (ch1, "eq/on", true);
-        m.setText (ch1, "eq/bands/1/type", "PEQ"); m.setNum (ch1, "eq/bands/1/f", 1000); m.setNum (ch1, "eq/bands/1/g", 12); m.setNum (ch1, "eq/bands/1/q", 2);
+        m.addEqBand (ch1, mixer::pq::Bell, 1000, 12, 2 * 1.41421356);
         Engine e; e.prepare (48000);
         e.publish (m.state());
         Card c (256, 2, 2);
@@ -1013,7 +1354,7 @@ int main()
             {
                 m.addSend (id, buses[(size_t) (id % 8)], -6.0f, TapPost);
                 m.setFlag (id, "dyn/on", true); m.setNum (id, "dyn/thr", -20);
-                m.setNum (id, "eq/bands/1/g", 4);
+                m.addEqBand (id, mixer::pq::Bell, 400, 4, 1.4);
                 m.setNum (id, "pan", (id * 37) % 200 - 100);
             }
         const int mtx = m.addStrip (Kind::Matrix, true);

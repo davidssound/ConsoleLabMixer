@@ -5,7 +5,13 @@
 //                   "in": { "l": 0, "r": -1 },                       entrades físiques (0 = la 1; -1 = cap)
 //                   "trim": 0, "inv": false, "lc": { "on": false, "f": 80 }, "hc": { "on": false, "f": 18000 },
 //                   "gate": { "mdl": "GATE", "on": false, ...les claus del model },     wingdyn/ o un circuit
-//                   "eq": { "on": true, "bands": [ { "type": "PEQ", "f": 1000, "g": 0, "q": 1 }, ... ] },
+//                          o { "mdl": "PLUGIN", "on": true, "plugin": { ...com un insert de plugin } }   un VST3 / AU al lloc
+//                   "eq": { "on": true, "bands": [ { "on": true, "shape": "BELL", "f": 1000, "g": 0, "q": 1, "slope": 12 }, ... ] },
+//                          l'EQ és la de la Pro-Q 3 (ProEq.h): "shape" BELL, LSHV, LCUT, HSHV, HCUT, NOTCH, BP, TILT, FTILT;
+//                          "slope" en dB/oct (0: Brickwall); fins a 24 bandes. Les escenes d'abans ("type": "PEQ"...)
+//                          es converteixen en obrir-les (migrateEq). Dinàmica (Bell, prestatgeries, Tilt): "range" (dB,
+//                          ±30; 0 o sense: estàtica), "dyn" (encesa; per defecte no), "auto" (el llindar Auto; per
+//                          defecte sí) i "thr" (dBFS, -90..0, si no és Auto)
 //                   "dyn": { "mdl": "COMP", "on": false, ... },
 //                   "ins": [ { "on": true, "type": "plugin", ... } ],    (l'app els omple; vegeu InsertResolver)
 //                          o { "on": true, "uid": ..., "type": "fx", "name": "Hall Reverb", "mdl": "HALL", "fxmix": 100, ...claus }
@@ -29,7 +35,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <functional>
+#include <cstdio>
 #include <map>
+#include <random>
 #include <string>
 #include <vector>
 #include "MixerState.h"
@@ -41,20 +49,15 @@
 
 namespace mixer {
 
-// L'app hi dona el processador de cada insert (un plugin obert); nullptr: buit
+// L'app hi dona el processador de cada insert (un plugin obert); nullptr: buit. slot: la posició a "ins", o
+// kGateSlot / kDynSlot per al plugin dels llocs GATE i COMP
 using InsertResolver = std::function<std::shared_ptr<InsertProcessor> (int stripId, int slot, const wing::JValue& ins)>;
 
-inline const char* eqTypeKey (int t)
-{
-    static const char* k[] = { "LCUT", "LSHV", "PEQ", "VEQ", "HSHV", "HCUT" };
-    return t >= 0 && t < 6 ? k[t] : "PEQ";
-}
-inline int eqTypeOf (const std::string& s)
-{
-    static const char* k[] = { "LCUT", "LSHV", "PEQ", "VEQ", "HSHV", "HCUT" };
-    for (int i = 0; i < 6; ++i) if (s == k[i]) return i;
-    return 2;
-}
+// Un plugin (VST3 / AU) al lloc GATE o COMP, en lloc d'un model de dinàmica: "mdl": "PLUGIN" i "plugin": { "uid",
+// "type": "plugin", "name", "desc", "state"... } (els camps d'un insert de plugin)
+inline constexpr const char* kPluginModel = "PLUGIN";
+inline constexpr int kGateSlot = -1, kDynSlot = -2;
+
 // Un model de dinàmica: de la WING (wingdyn/) o un circuit de Console Lab
 inline const wing::DynModel* findDyn (const std::string& code)
 {
@@ -103,9 +106,79 @@ public:
         groupOrder();
         ensureMon();
         busModes();
+        for (auto& x : strips()->items) if (JValue* e = x.child ("eq")) migrateEq (*e);
         solos.clear(); ++soloVer;
         changed();
         return true;
+    }
+
+    // ---- L'EQ (la Pro-Q 3: ProEq.h) ------------------------------------------------------------------------
+    int eqBandCount (int id) const { const JValue* v = node (strip (id), "eq/bands"); return v ? (int) v->items.size() : 0; }
+    // Una banda nova al final (torna la posició; -1: ja n'hi ha 24, o la tira no hi és)
+    int addEqBand (int id, int shape, double f, double g, double q, int slope = 12)
+    {
+        JValue* e = node (strip (id), "eq");
+        if (e == nullptr) return -1;
+        JValue* v = e->child ("bands");
+        if (v == nullptr || v->type != JValue::Array) v = &arr (*e, "bands");
+        if ((int) v->items.size() >= pq::kMaxBands) return -1;
+        v->items.push_back (eqBand (shape, f, g, q, slope));
+        changed();
+        return (int) v->items.size() - 1;
+    }
+    bool removeEqBand (int id, int k)
+    {
+        JValue* v = node (strip (id), "eq/bands");
+        if (v == nullptr || k < 0 || k >= (int) v->items.size()) return false;
+        v->items.erase (v->items.begin() + k);
+        changed();
+        return true;
+    }
+    static JValue eqBand (int shape, double f, double g, double q, int slope)
+    {
+        JValue b; b.type = JValue::Object;
+        b.make ("on")->setBool (true);
+        b.make ("shape")->setString (pq::shapeKey (shape));
+        b.make ("f")->setNumber (std::clamp (f, pq::kMinF, pq::kMaxF));
+        b.make ("g")->setNumber (std::clamp (g, -pq::kMaxG, pq::kMaxG));
+        b.make ("q")->setNumber (std::clamp (q, pq::kMinQ, pq::kMaxQ));
+        b.make ("slope")->setNumber (slope);
+        dynKeys (b);
+        return b;
+    }
+    // Les claus de la dinàmica d'una banda (les que hi falten): apagada, rang 0, llindar Auto
+    static void dynKeys (JValue& b)
+    {
+        if (b.child ("dyn") == nullptr) b.make ("dyn")->setBool (false);
+        if (b.child ("range") == nullptr) b.make ("range")->setNumber (0);
+        if (b.child ("auto") == nullptr) b.make ("auto")->setBool (true);
+        if (b.child ("thr") == nullptr) b.make ("thr")->setNumber (-30);
+    }
+    // Les bandes d'abans (l'EQ de la WING: "type" LCUT, LSHV, PEQ, VEQ, HSHV, HCUT; Q de RBJ) -> la Pro-Q, amb el mateix
+    // so: la campana amb Q·√2, les prestatgeries amb la Q que fa la mateixa forma, els talls de 12 dB/oct amb Q 1. Les
+    // bandes planes (0 dB) no hi passen (la Pro-Q comença sense bandes). A totes, les claus de la dinàmica que hi faltin.
+    static void migrateEq (JValue& eq)
+    {
+        JValue* v = eq.child ("bands");
+        if (v == nullptr || v->type != JValue::Array) return;
+        JValue out; out.type = JValue::Array;
+        bool old = false;
+        for (const auto& b : v->items)
+        {
+            if (b.child ("type") == nullptr) { out.items.push_back (b); continue; }
+            old = true;
+            const std::string t = text (&b, "type");
+            const double f = num (&b, "f", 1000), g = num (&b, "g", 0), q = num (&b, "q", 1);
+            if (t == "LCUT") { out.items.push_back (eqBand (pq::LowCut, f, 0, 1, 12)); continue; }
+            if (t == "HCUT") { out.items.push_back (eqBand (pq::HighCut, f, 0, 1, 12)); continue; }
+            if (std::abs (g) < 0.01) continue;
+            if (t == "LSHV" || t == "HSHV")
+                out.items.push_back (eqBand (t == "LSHV" ? pq::LowShelf : pq::HighShelf, f, g, pq::detail::qForShelf (std::clamp (q, 0.3, 1.5)), 12));
+            else if (t == "VEQ") out.items.push_back (eqBand (pq::Bell, f, g, std::max (q, 0.05) * 1.41421356 * (0.4 + 0.6 * std::min (std::abs (g), 15.0) / 15.0), 12));
+            else out.items.push_back (eqBand (pq::Bell, f, g, std::max (q, 0.05) * 1.41421356, 12));
+        }
+        if (old) *v = out;
+        for (auto& b : v->items) if (b.type == JValue::Object) dynKeys (b);
     }
     std::string save() const { std::string out; wing::serializePretty (root, out, "\n", 2, 0); return out + "\n"; }
     // Desfer / refer: l'escena sencera en JSON compacte, i tornar-hi (els solos es queden, si la tira encara hi és)
@@ -167,14 +240,7 @@ public:
         s.make ("hc/on")->setBool (false); s.make ("hc/f")->setNumber (18000);
         s.make ("gate");
         s.make ("eq/on")->setBool (true);
-        JValue& bands = arr (*s.child ("eq"), "bands");
-        const struct { const char* t; double f, q; } def[] = { { "LSHV", 100, 0.7 }, { "PEQ", 400, 1.0 }, { "PEQ", 2000, 1.0 }, { "HSHV", 8000, 0.7 } };
-        for (const auto& d : def)
-        {
-            JValue b; b.type = JValue::Object;
-            b.make ("type")->setString (d.t); b.make ("f")->setNumber (d.f); b.make ("g")->setNumber (0); b.make ("q")->setNumber (d.q);
-            bands.items.push_back (b);
-        }
+        arr (*s.child ("eq"), "bands");                  // (buida, com la Pro-Q: les bandes es posen al gràfic)
         s.make ("dyn");
         arr (s, "ins");
         if (k == Kind::Bus) s.make ("mode")->setString ("post");
@@ -338,6 +404,44 @@ public:
     int soloTap (int id) const { return tapOf (getText (kMonitorId, kind (id) == Kind::Channel ? "chTap" : "busTap")) == TapPost ? TapPost : TapPre; }
 
     // GATE o COMP (slot "gate" / "dyn"): un model nou, amb els seus valors per defecte (es queda l'ON)
+    // Posa un plugin al lloc "gate" o "dyn" (fields: els camps d'un insert de plugin); es queda l'ON del lloc
+    bool setDynPlugin (int id, const std::string& slot, const std::vector<std::pair<std::string, std::string>>& fields)
+    {
+        JValue* s = strip (id);
+        JValue* v = s != nullptr && (slot == "gate" || slot == "dyn") ? s->child (slot) : nullptr;
+        if (v == nullptr) return false;
+        const bool on = flag (v, "on");
+        *v = JValue();
+        v->type = JValue::Object;
+        v->make ("mdl")->setString (kPluginModel);
+        v->make ("on")->setBool (on);
+        JValue* p = v->make ("plugin");
+        p->type = JValue::Object;
+        for (const auto& [k, t] : fields) p->make (k)->setString (t);
+        changed();
+        return true;
+    }
+    static bool isPluginSlot (const JValue* slot) { return slot != nullptr && text (slot, "mdl") == kPluginModel; }
+    // Els plugins (VST3 / AU) d'una tira: on és cadascun ("ins/2", "gate/plugin", "dyn/plugin")
+    std::vector<std::string> pluginPaths (int id) const
+    {
+        std::vector<std::string> r;
+        const JValue* s = strip (id);
+        for (const char* sl : { "gate", "dyn" })
+            if (isPluginSlot (node (s, sl)) && node (s, std::string (sl) + "/plugin") != nullptr) r.push_back (std::string (sl) + "/plugin");
+        for (int k = 0; k < insertCount (id); ++k)
+            if (getText (id, "ins/" + std::to_string (k) + "/type") != "fx") r.push_back ("ins/" + std::to_string (k));
+        return r;
+    }
+    // Un uid nou (per a un plugin copiat: cada un és un altre plugin)
+    static std::string freshUid()
+    {
+        static std::mt19937_64 r { std::random_device {}() };
+        char b[40];
+        std::snprintf (b, sizeof b, "%016llx%016llx", (unsigned long long) r(), (unsigned long long) r());
+        return b;
+    }
+
     void setDynModel (int id, const std::string& slot, const std::string& code)
     {
         JValue* s = strip (id);
@@ -364,10 +468,13 @@ public:
         if (s == nullptr || ! isSection (key) || v.type != JValue::Object) return false;
         if (key == "eq" && (node (&v, "bands") == nullptr || node (&v, "bands")->type != JValue::Array)) return false;
         const wing::DynModel* dm = key == "eq" ? nullptr : findDyn (text (&v, "mdl"));
-        if (key != "eq" && dm == nullptr) return false;
+        const bool plug = key != "eq" && isPluginSlot (&v);
+        if (key != "eq" && dm == nullptr && ! plug) return false;
         JValue* dst = s->make (key);
         *dst = v;
+        if (key == "eq") migrateEq (*dst);                             // (un EQ copiat d'una escena d'abans)
         if (dm != nullptr) fillParams (*dst, dm->params);              // (els valors que hi faltin, per defecte)
+        if (plug) if (JValue* u = node (dst, "plugin/uid")) u->setString (freshUid());   // (un altre plugin, amb el mateix estat)
         changed();
         return true;
     }
@@ -590,10 +697,26 @@ public:
             c.hc = flag (&x, "hc/on"); c.hcf = (float) num (&x, "hc/f", 18000);
             slotCfg (node (&x, "gate"), c.gate);
             slotCfg (node (&x, "dyn"), c.dyn);
+            if (ins)
+            {
+                if (isPluginSlot (node (&x, "gate"))) if (const JValue* p = node (&x, "gate/plugin")) c.gate.proc = ins (c.id, kGateSlot, *p);
+                if (isPluginSlot (node (&x, "dyn")))  if (const JValue* p = node (&x, "dyn/plugin"))  c.dyn.proc = ins (c.id, kDynSlot, *p);
+            }
             c.eqOn = flag (&x, "eq/on");
             if (const JValue* b = node (&x, "eq/bands"))
                 for (const auto& e : b->items)
-                    c.eq.push_back ({ eqTypeOf (text (&e, "type")), (float) num (&e, "f", 1000), (float) num (&e, "g", 0), (float) num (&e, "q", 1) });
+                {
+                    if ((int) c.eq.size() >= pq::kMaxBands) break;
+                    pq::Band bd;
+                    bd.on = e.child ("on") == nullptr || flag (&e, "on");
+                    bd.shape = pq::shapeOf (text (&e, "shape"));
+                    bd.f = num (&e, "f", 1000); bd.g = num (&e, "g", 0); bd.q = num (&e, "q", 1);
+                    bd.slope = (int) num (&e, "slope", 12);
+                    bd.dyn = flag (&e, "dyn");
+                    bd.range = num (&e, "range", 0); bd.thr = num (&e, "thr", -30);
+                    bd.autoThr = e.child ("auto") == nullptr || flag (&e, "auto");
+                    c.eq.push_back (bd);
+                }
             if (const JValue* in = node (&x, "ins"))
                 for (size_t k = 0; k < in->items.size(); ++k)
                 {
@@ -621,6 +744,9 @@ public:
             JValue sig = x;
             for (const char* k : { "sends", "name", "color", "fdr", "pan", "mute", "ins" })
                 sig.members.erase (std::remove_if (sig.members.begin(), sig.members.end(), [k] (const auto& m) { return m.first == k; }), sig.members.end());
+            for (const char* sl : { "gate", "dyn" })                // (el plugin d'un lloc també es configura sol)
+                if (JValue* g = sig.child (sl))
+                    g->members.erase (std::remove_if (g->members.begin(), g->members.end(), [] (const auto& m) { return m.first == "plugin"; }), g->members.end());
             c.sig = wing::serialize (sig);
             st.strips.push_back (std::move (c));
         }

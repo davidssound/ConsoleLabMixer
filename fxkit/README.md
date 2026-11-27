@@ -47,6 +47,7 @@ L'amfitrió ha de fer tres coses:
 | `state` | sí | torna el JSON de l'efecte (`nullptr`: ja no hi és; l'editor crida `onGone`) |
 | `set (clau, valor)` | sí | canvia un valor (`fxmix` o una clau del model); l'amfitrió el desa i fa que soni |
 | `setModel (codi)` | no | canviar de model (si no hi és, no surt el desplegable) |
+| `showModel (Info)` | no | quins models surten al desplegable (si no hi és, tots; el que hi ha, sempre). El mesclador hi posa `mixer::shown::fx` |
 | `unit` | no | la `Unit` que sona: mesuradors a la pantalla i SOLO del Combinator |
 | `where` | no | on és, per a la capçalera ("INSERT 2 · Veu") |
 | `isOn`, `setOn` | no | el botó ON de l'insert |

@@ -7,9 +7,18 @@ els circuits del LA-2A i el 1176).
 ## Què fa
 
 - **Canals sense límit**, de quatre menes: **canal** (mono o estèreo), **bus**, **matriu** i **main**. Tots tenen el
-  mateix: entrada (qualsevol entrada física), guany, fase, LO CUT / HI CUT, **GATE**, **EQ** de 4 bandes, **COMP**,
-  inserts, mute, fader i pan. Als llocs GATE i COMP hi va qualsevol dels 32 models de dinàmica de la WING o els circuits
-  (LA-2A, 1176 i Transient Designer). El **Wave Designer** (modelador de transitoris: ATTACK, SUSTAIN) sona com el Waves
+  mateix: entrada (qualsevol entrada física), guany, fase, LO CUT / HI CUT, **GATE**, **EQ** (la FabFilter Pro-Q 3:
+  vegeu més avall), **COMP**, inserts, mute, fader i pan. Als llocs GATE i COMP hi va un model de dinàmica, un circuit
+  (LA-2A, 1176 i Transient Designer) o un **plugin** (VST3 / AU).
+- **Els menús de models**, només amb els que ja tenim fets: al GATE, Gate/Expander, Expander i Source Extractor; a
+  la DINÀMICA, Compressor; a tots dos, els circuits i el Wave Designer; a + EFECTE, les reverbs, els circuits i el
+  RACKAMP. Els noms van sense "WING" al davant. Els altres models de la WING hi continuen sent: una escena que en té un
+  sona igual i el desplegable l'ensenya a "De l'escena" (`core/mixer/Shown.h`).
+- **Un plugin al GATE o a la DINÀMICA:** al desplegable del model, "Plugin (VST3 / AU)..." obre la finestra de plugins
+  i el posa en aquell lloc, en lloc del model de dinàmica. Al GATE sona **abans de l'EQ** (per als plugins que hi
+  interessa: un de-esser, un gate extern, un preamp...); a la DINÀMICA, on hi ha el compressor. Clic al nom: la seva
+  finestra. El botó GATE / COMP l'encén i l'apaga (amb fos); la latència es compensa, i l'estat es desa a l'escena
+  (i es copia i s'enganxa amb la secció o la tira, com un plugin nou). El **Wave Designer** (modelador de transitoris: ATTACK, SUSTAIN) sona com el Waves
   Smack Attack, amb què s'ha calibrat; el **Transient Designer (circuit)** és l'SPL Transient Designer fet a partir de
   l'esquema, amb els mateixos controls (vegeu `fxkit/dyn/README.md`). Es creen amb els botons de dalt (+ CANAL, + CANAL ST, + BUS, + MATRIU, + MAIN) o el menú Canal.
 - **Envios lliures:** qualsevol canal pot enviar a qualsevol altre (un canal a un bus, un bus a un altre bus, un main a
@@ -42,8 +51,45 @@ els circuits del LA-2A i el 1176).
   - FADER: fader, pan i mute.
   - A un grup, la tira d'on s'ha copiat no es toca. No es pot desfer.
   - Les icones de GATE, EQ i COMP també enganxen aquella secció d'una tira copiada sencera.
-- **El gràfic de l'EQ:** línies cada 10 Hz fins a 100, cada 100 fins a 1k i cada 1k fins a 20k (amb el número a 100,
-  1k i 10k). **LC** i **HC** (els filtres de la caixa ENTRADA) també hi surten com a punts: arrossegar-los canvia la
+- **L'EQ és una emulació de la FabFilter Pro-Q 3** (mode Zero Latency, fase mínima: sense latència). Fins a 24
+  bandes, com a la Pro-Q: comença buida. Al gràfic:
+  - **doble clic** al buit: una banda nova (Bell) allà; a una banda: l'apaga o l'encén;
+  - **arrossegar** un punt: la freqüència i el guany (els talls, el Notch i el Band Pass, només la freqüència);
+  - la **roda** sobre un punt: la Q;
+  - **⌘ + arrossegar** un punt amunt o avall: el rang dinàmic (vegeu més avall);
+  - **clic dret** a un punt: la forma (Bell, Low Shelf, Low Cut, High Shelf, High Cut, Notch, Band Pass, Tilt Shelf,
+    Flat Tilt), el pendent (de 6 a 96 dB/oct, i Brickwall als talls), fer-la dinàmica, apagar-la o esborrar-la;
+    **Alt + clic**: l'esborra;
+  - **clic dret** al buit: l'escala del gràfic (±3, ±6, ±12, ±30 dB).
+
+  Sota el gràfic, un botó per banda (del color de la banda; la tria) i **+**, i els controls de la triada: ON, FORMA,
+  PENDENT, FREQ (10 Hz - 30 kHz), GUANY (±30 dB), Q (0,025 - 40), DIN, RANG, AUTO, LLINDAR i ×. Com a la Pro-Q, només
+  hi ha els que la forma fa servir. La banda triada surt plena al gràfic.
+
+  **Bandes dinàmiques** (com a la Pro-Q 3): les que tenen guany (Bell, Low / High Shelf, Tilt Shelf, Flat Tilt) poden
+  moure's amb el nivell. Per defecte, la dinàmica és apagada: **DIN** l'encén (si no hi havia rang, a -6 dB) i llavors
+  surten RANG, AUTO i LLINDAR; també ⌘ + arrossegar el punt, o clic dret, "Fes-la dinàmica". **RANG** (±30 dB; 0: estàtica) és fins on va el guany: negatiu, la banda baixa quan el
+  senyal de la banda passa del llindar (un de-esser, domar una ressonància); positiu, puja. **LLINDAR** (-90 - 0 dBFS),
+  o **AUTO** (el de la Pro-Q, per defecte): el rang sencer s'aplica als pics més forts d'ara, que es van oblidant a
+  1,8 dB/s (mai per sota de -40 dBFS). Tornar a apagar DIN no perd el rang. Al gràfic, la zona entre el guany i el
+  guany + rang (ratlla de punts), una barra des del punt fins al rang i una ratlla blanca on és el guany ara; la corba
+  es mou mentre sona. Cada banda escolta la seva part de l'entrada de l'EQ (els dos canals, lligats); no hi ha
+  sidechain extern.
+
+  **Com es mou:** també s'ha mesurat a la Pro-Q (unes 400 configuracions: escales de nivell, dos tons, ràfegues, el
+  llindar Auto) i hi és tot: la corba (la sortida es queda al llindar fins al rang, amb una rodilla suau que depèn del
+  rang i de l'amplada de la banda), el detector (un filtre de la banda: passa-banda, passa-baix o passa-alt), l'atac (de
+  0,3 a 11 ms segons la freqüència i la Q) i l'alliberament en dues etapes (després d'una reducció llarga, en S; després
+  d'una de curta, més de pressa). Amb la Pro-Q: la corba, 0,08 dB; el temps, 0,07 dB rms (vegeu `core/mixer/README.md`).
+
+  **Com sona:** s'ha mesurat la Pro-Q 3 de veritat (unes 1.500 configuracions, amb `--render-batch`) i se n'ha tret
+  la forma analògica de cada banda i com la passa a digital (vegeu `core/mixer/README.md`). Les campanes són iguals
+  (0,002 dB); la resta, fins a fs/10, a menys de 0,6 dB; a prop de Nyquist (a 48 kHz, bandes de més de ~8 kHz amb Q
+  baixa) s'hi aparta més, fins a uns quants dB en els casos extrems. Les escenes d'abans (l'EQ de 4 bandes de la WING)
+  es converteixen soles en obrir-les, amb el mateix so; les bandes planes (0 dB) no hi passen.
+
+  Al gràfic hi ha línies cada 10 Hz fins a 100, cada 100 fins a 1k i cada 1k fins a 20k (amb el número a 100, 1k i
+  10k). **LC** i **HC** (els filtres de la caixa ENTRADA) també hi surten com a punts: arrossegar-los canvia la
   freqüència (i, si eren apagats, els encén); doble clic els encén o els apaga. Apagats, només en surt la vora.
 - **RTA a l'EQ:** l'espectre del canal obert, darrere la corba de l'EQ (100 bandes de 20 Hz a 20 kHz, de -90 a
   0 dBFS, i cau a poc a poc com un mesurador). **RTA** l'encén o l'apaga; **POST EQ / PRE EQ** diu on mira: després de
@@ -52,8 +98,8 @@ els circuits del LA-2A i el 1176).
 - **Entrades i sortides:** cada canal tria les seves entrades físiques; la pàgina **E/S** diu què surt per cada sortida
   física: el post-fader (L o R) d'un canal, el pre-fader (sortida directa) o l'entrada.
 - **Inserts** (després del COMP, abans del fader), a la pàgina CANAL: ON, ▲ (l'ordre) i × (treure'l).
-  - **+ EFECTE:** els efectes de Console Lab: els 63 del rack de la WING (reverbs, delays, modulació, pitch,
-    excitadors, subharmònics, amplificadors, EQ, dinàmica, channel strips), per famílies. Clic al nom: la finestra de
+  - **+ EFECTE:** els efectes de Console Lab, per famílies: les reverbs de la WING, el RACKAMP i els circuits (els
+    altres 63 models del rack de la WING hi són, però no surten al menú fins que els fem bé). Clic al nom: la finestra de
     l'efecte, la mateixa que la pàgina d'efectes de Console Lab: la pantalla (la cua de la reverb, les repeticions del
     delay, el LFO, la corba d'EQ, la dinàmica, l'amplificador...) amb els mesuradors IN / OUT, què el fa sonar, tots
     els controls, el MIX (sec / processat), l'ON i un desplegable per **canviar de model** (posa els valors per defecte
@@ -157,7 +203,8 @@ L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre 
 ## Proves
 
 - `mixer_tests` (des de `tests/`): el model (escena, envios sense bucles, ordre, copiar i enganxar tires), el so, la dinàmica, la latència, l'RTA, els efectes (fxkit),
-  el càlcul en paral·lel (igual bit a bit que en sèrie) i els canvis mentre sona. Ha de dir TOT CORRECTE.
+  l'EQ contra la Pro-Q 3 de veritat (també les bandes dinàmiques: `tests/proq3_refs.h` i `tests/proq3_dyn_refs.h`), el
+  càlcul en paral·lel (igual bit a bit que en sèrie) i els canvis mentre sona. Ha de dir TOT CORRECTE.
 - `"Console Lab Mixer" --plugin-selftest`: obre plugins AU d'Apple com a inserts (so, latència, estat, enganxar-los a un
   altre canal amb els mateixos paràmetres).
 - `"Console Lab Mixer" --shot carpeta`: captures de les pàgines (no obre la targeta ni desa res).
@@ -168,6 +215,10 @@ L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre 
 - `"Console Lab Mixer" --render "plugin" entrada.wav sortida.wav ["Nom=valor" ...]`: fa passar un fitxer per un plugin
   de la llista de l'app, com un insert, amb els paràmetres que es diguin (el text del plugin o `n:0.5`), i en desa la
   sortida. Serveix per mesurar plugins amb senyals propis (el Smack Attack: `fxkit/dyn/wave/`).
+- `"Console Lab Mixer" --render-batch "plugin" entrada.wav feines.txt`: el mateix per a moltes sortides, amb el plugin
+  obert una sola vegada. Cada línia de feines.txt és `sortida.wav<TAB>Nom=valor<TAB>...`; abans de cada una, els
+  paràmetres tornen als d'en obrir-lo. Així s'ha mesurat la Pro-Q 3, també les bandes dinàmiques (`tools/proq3/`).
+- `"Console Lab Mixer" --params "plugin"`: la llista dels paràmetres d'un plugin (nom, valor, passos), per a --render.
 
 ## D'on ve el nucli
 
@@ -192,12 +243,14 @@ src/PluginRack.h     els plugins VST3 / AU dels inserts (obrir, estat, latència
 src/PluginScan.h     la cerca de plugins (al fil principal, dient per on va)
 src/PluginBrowser.h  "+ PLUGIN": la finestra per triar-ne un (cerca, fabricants, plugins, recents)
 core/mixer/          el nucli del mesclador (vegeu core/mixer/README.md): MixerModel (escena), MixerEngine (motor),
-                     TaskPool (fils), FxInsert (els efectes nostres als inserts), MixerState
+                     TaskPool (fils), FxInsert (els efectes nostres als inserts), MixerState, ProEq (l'EQ: la Pro-Q 3),
+                     Shown (els models dels menús)
 core/...             el nucli copiat de M32Emu (tools/nucli.txt)
 fxkit/               els efectes com a plugins (so, pantalla, finestra), compartit amb Console Lab (fxkit/README.md)
 ui/                  aspecte de la WING (WingLook.h), gràfics d'EQ i de dinàmica (Graphs.*), CPU (CpuMeter.h)
-tests/mixer_tests.cpp
-tools/               actualitza_nucli.sh i nucli.txt
+tests/mixer_tests.cpp  (i proq3_refs.h, proq3_dyn_refs.h: la Pro-Q 3 mesurada, generats per tools/proq3/)
+tools/               actualitza_nucli.sh i nucli.txt; proq3/ (les referències de la Pro-Q 3 per a les proves de l'EQ:
+                     mesura.py i referencies.py, l'estàtica; dinamica.py, les bandes dinàmiques)
 resources/           la icona de l'app (icona.png; la dibuixa icona.py: python3 resources/icona.py)
 ```
 

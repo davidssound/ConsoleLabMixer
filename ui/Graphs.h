@@ -5,6 +5,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "M32LookAndFeel.h"
 #include "M32Map.h"
+#include "mixer/ProEq.h"
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -74,17 +75,30 @@ public:
     juce::Label caption;
 };
 
-// Gràfic de l'EQ: corba total, bandes arrossegables i RTA de fons. Serveix per al canal (4 bandes)
-// i per al Main LR (6 bandes): qui el fa servir li dona aquestes funcions.
+// Gràfic de l'EQ, com el de la Pro-Q 3 (l'EQ és mixer::pq, core/mixer/ProEq.h): la corba total, la de cada banda (la
+// triada, plena), els punts de les bandes i l'RTA de fons. Qui el fa servir li dona aquestes funcions.
+//   doble clic al buit: una banda nova (Bell) · arrossegar un punt: freqüència i guany · roda: Q
+//   doble clic a un punt: l'apaga / l'encén · clic dret a un punt: forma, pendent, esborrar · Alt + clic: l'esborra
+//   clic dret al buit: l'escala (±3, ±6, ±12, ±30 dB)
 class EqGraph : public juce::Component
 {
 public:
-    int numBands = 4;
-    std::function<int (int)> bandType;                      // banda -> tipus
-    std::function<float (int, int)> bandRaw;                // banda, camp (1 = freq, 2 = guany, 3 = Q) -> valor 0..1
-    std::function<void (int, int, float)> setBandRaw;
-    std::function<double (double)> totalDb;                 // resposta total a una freqüència
-    std::function<double (int, double)> bandDb;             // resposta d'una banda
+    std::function<int()> count;                             // quantes bandes
+    std::function<mixer::pq::Band (int)> band;
+    std::function<void (int, double, double)> move;         // banda, freq, guany (les que no en tenen: el guany no hi compta)
+    std::function<void (int, double)> setQ;
+    std::function<int (double, double)> add;                // doble clic al buit (freq, guany): torna la banda nova (-1: cap)
+    std::function<void (int)> toggle, remove;
+    std::function<void (int)> menu;                         // clic dret a una banda
+    std::function<void (int)> onSelect;                     // s'ha triat una banda (clic o arrossegar)
+    int selected = -1;
+    std::function<double (double)> totalDb;                 // tota l'EQ, amb els filtres LC / HC
+    std::function<double (int, double)> bandDb;             // una banda (les dinàmiques: amb el guany d'ara)
+    // Les bandes dinàmiques: la corba al guany de la banda (0) o al guany + rang (1); la variació d'ara (dB); posar el
+    // rang (⌘ + arrossegar el punt)
+    std::function<double (int, double, int)> rangeDb;
+    std::function<double (int)> dynDb;
+    std::function<void (int, double)> setRange;
     std::function<bool()> isOn;
     std::vector<float> rta;                                 // dBFS per banda logarítmica (20 Hz - 20 kHz)
     // Filtres de tall (LO CUT, HI CUT) com a punts sobre la corba: arrossegar-los canvia la freqüència (i l'encén);
@@ -101,15 +115,17 @@ public:
     std::vector<Cut> cuts;
     juce::Colour cutColour = juce::Colour (0xffb0b8c4);
     juce::Colour backdrop = m32ui::panel;                   // el color del panell on va (el gràfic és opac)
+    double range = 12.0;                                    // l'escala: ±dB (3, 6, 12 o 30)
 
     EqGraph() { setOpaque (true); }
     // Cridar-ho des del temporitzador en lloc de repaint(): només repinta si l'RTA o l'EQ han canviat
     void update (const std::vector<float>* newRta = nullptr);
+    static juce::Colour colourOf (int band);
 
     void paint (juce::Graphics&) override;
     void mouseDown (const juce::MouseEvent&) override;
     void mouseDrag (const juce::MouseEvent&) override;
-    void mouseUp (const juce::MouseEvent&) override { dragBand = -1; }
+    void mouseUp (const juce::MouseEvent&) override { dragBand = -1; dragRange = false; repaint(); }
     void mouseDoubleClick (const juce::MouseEvent&) override;
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
 
@@ -117,8 +133,11 @@ private:
     float xOfFreq (double f) const;
     double freqOfX (float x) const;
     float yOfDb (double db) const;
-    juce::Point<float> handleOf (int band) const;            // (band >= numBands: el filtre de tall band - numBands)
+    double dbOfY (float y) const;
+    int nBands() const { return count ? count() : 0; }
+    juce::Point<float> handleOf (int band) const;            // (band >= nBands(): el filtre de tall band - nBands())
     int bandAt (juce::Point<float> p, float maxDist) const;
+    bool ready() const { return count && band && totalDb && bandDb && isOn; }
 
     // La graella i les corbes es dibuixen en dues imatges que només es tornen a fer quan canvia l'EQ (o la mida);
     // a cada fotograma només es pinta l'RTA entre totes dues.
@@ -130,7 +149,7 @@ private:
     juce::Rectangle<int> layersSize;
 
     int dragBand = -1;
-    static constexpr double kRange = 15.0;    // ±15 dB
+    bool dragRange = false;                                 // ⌘ + arrossegar: el rang dinàmic
 };
 
 // Corba de transferència del gate o del compressor, amb el nivell actual

@@ -7,6 +7,17 @@ using namespace m32ui;
 namespace mp = m32::map;
 using namespace m32ui::fmt;
 // =============================================================================================== EqGraph
+namespace pq = mixer::pq;
+
+juce::Colour EqGraph::colourOf (int b)
+{
+    // (com la Pro-Q: un color per banda, i torna a començar)
+    static const juce::Colour c[12] = { juce::Colour (0xffe0564c), juce::Colour (0xffe8b04a), juce::Colour (0xffc9d84a), juce::Colour (0xff4cc38a),
+                                        juce::Colour (0xff4cc3c3), juce::Colour (0xff5aa9e6), juce::Colour (0xff6f7fe8), juce::Colour (0xffb37be0),
+                                        juce::Colour (0xffe07bb7), juce::Colour (0xffe8844a), juce::Colour (0xff8fd14a), juce::Colour (0xff4ab0d1) };
+    return c[(b % 12 + 12) % 12];
+}
+
 float EqGraph::xOfFreq (double f) const
 {
     const auto r = getLocalBounds().toFloat().reduced (2.0f);
@@ -22,34 +33,44 @@ double EqGraph::freqOfX (float x) const
 float EqGraph::yOfDb (double db) const
 {
     const auto r = getLocalBounds().toFloat().reduced (2.0f);
-    return r.getCentreY() - (float) (db / kRange) * (r.getHeight() * 0.5f - 8.0f);
+    return r.getCentreY() - (float) (db / range) * (r.getHeight() * 0.5f - 10.0f);
 }
 
-juce::Point<float> EqGraph::handleOf (int band) const
+double EqGraph::dbOfY (float y) const
 {
-    if (band >= numBands)
+    const auto r = getLocalBounds().toFloat().reduced (2.0f);
+    return (r.getCentreY() - y) / (r.getHeight() * 0.5 - 10.0) * range;
+}
+
+juce::Point<float> EqGraph::handleOf (int b) const
+{
+    const auto in = getLocalBounds().toFloat().reduced (2.0f);
+    auto clampPt = [&] (float x, float y) { return juce::Point<float> (juce::jlimit (in.getX() + 9.0f, in.getRight() - 9.0f, x), juce::jlimit (in.getY() + 9.0f, in.getBottom() - 9.0f, y)); };
+    const int n = nBands();
+    if (b >= n)
     {
         // un filtre de tall: a la seva freqüència, sobre la corba (apagat: a 0 dB)
-        const auto& c = cuts[(size_t) (band - numBands)];
+        const auto& c = cuts[(size_t) (b - n)];
         const double f = juce::jlimit (20.0, 20000.0, c.freq());
-        const auto in = getLocalBounds().toFloat().reduced (2.0f);
         const double db = c.on() && totalDb ? totalDb (f) : 0.0;
-        return { juce::jlimit (in.getX() + 12.0f, in.getRight() - 12.0f, xOfFreq (f)), juce::jlimit (in.getY() + 9.0f, in.getBottom() - 9.0f, yOfDb (db)) };
+        return clampPt (xOfFreq (f), yOfDb (db));
     }
-    const int type = bandType (band);
-    const double f = mp::eqFreqHz (bandRaw (band, 1));
-    const double g = mp::isCutType (type) ? 0.0 : mp::eqGainDb (bandRaw (band, 2));
-    return { xOfFreq (f), yOfDb (g) };
+    const pq::Band bd = band (b);
+    double db = 0.0;
+    if (pq::hasGain (bd.shape)) db = bd.g;
+    else if (bd.shape == pq::LowCut || bd.shape == pq::HighCut) db = bandDb (b, juce::jlimit (20.0, 20000.0, bd.f));   // (sobre la seva corba)
+    return clampPt (xOfFreq (juce::jlimit (20.0, 20000.0, bd.f)), yOfDb (db));
 }
 
 int EqGraph::bandAt (juce::Point<float> p, float maxDist) const
 {
     int best = -1;
     float bestD = maxDist;
-    for (int b = 0; b < numBands + (int) cuts.size(); ++b)
+    const int n = nBands();
+    for (int b = 0; b < n + (int) cuts.size(); ++b)
     {
         const float d = handleOf (b).getDistanceFrom (p);
-        if (d < bestD) { bestD = d; best = b; }
+        if (d < bestD || (d <= bestD + 0.01f && b == selected)) { bestD = d; best = b; }
     }
     return best;
 }
@@ -70,17 +91,23 @@ namespace
 uint64_t EqGraph::signature() const
 {
     Sig s;
-    if (! bandType || ! bandRaw || ! totalDb || ! isOn) return 0;
+    if (! ready()) return 0;
     s.add (isOn());
-    s.add (numBands);
+    const int n = nBands();
+    s.add (n);
     s.add (dragBand);
-    for (int b = 0; b < numBands; ++b)
+    s.add (selected);
+    s.add (range);
+    s.add (getWidth()); s.add (getHeight());
+    for (int b = 0; b < n; ++b)
     {
-        s.add (bandType (b));
-        for (int k = 1; k <= 3; ++k) s.add ((double) bandRaw (b, k) * 100.0);
+        const pq::Band bd = band (b);
+        s.add (bd.on); s.add (bd.shape); s.add (bd.f); s.add (bd.g); s.add (bd.q * 100.0); s.add (bd.slope);
+        s.add (bd.dyn); s.add (bd.range);
+        if (dynDb && pq::isDynamic (bd)) s.add (std::round (dynDb (b) * 10.0) / 10.0);    // (es mou de 0,1 en 0,1 dB)
     }
     for (const auto& c : cuts) { s.add (c.freq()); s.add (c.on()); }
-    for (double f : { 25.0, 60.0, 120.0, 300.0, 700.0, 1500.0, 4000.0, 9000.0, 16000.0 }) s.add (totalDb (f));   // filtres que no són bandes
+    for (double f : { 25.0, 60.0, 120.0, 300.0, 700.0, 1500.0, 4000.0, 9000.0, 16000.0 }) s.add (totalDb (f));   // (la freqüència de mostreig)
     return s.h;
 }
 
@@ -106,6 +133,7 @@ void EqGraph::renderLayers (float scale)
     const auto r = getLocalBounds().toFloat();
     const auto in = r.reduced (2.0f);
     const bool eqOn = isOn();
+    const int n = nBands();
 
     {   // Fons i graella
         juce::Graphics g (gridImg);
@@ -131,64 +159,112 @@ void EqGraph::renderLayers (float scale)
                             juce::Rectangle<float> (x + 3, in.getBottom() - 14, 30, 12), juce::Justification::centredLeft);
             }
         }
-        for (int db = -12; db <= 12; db += 6)
+        const double step = range <= 3.0 ? 1.0 : range <= 6.0 ? 2.0 : range <= 12.0 ? 4.0 : 10.0;
+        for (double db = -range; db <= range + 1e-9; db += step)
         {
             const float y = yOfDb (db);
-            g.setColour (db == 0 ? grid.brighter (0.4f) : grid);
+            g.setColour (std::abs (db) < 1e-9 ? grid.brighter (0.4f) : grid);
             g.drawHorizontalLine ((int) y, in.getX(), in.getRight());
             g.setColour (dimText);
-            g.drawText ((db > 0 ? "+" : "") + juce::String (db), juce::Rectangle<float> (in.getX() + 3, y - 12, 30, 12),
+            g.drawText ((db > 0 ? "+" : "") + juce::String ((int) std::round (db)), juce::Rectangle<float> (in.getX() + 3, y - 12, 30, 12),
                         juce::Justification::centredLeft);
         }
     }
 
-    {   // Corba de cada banda (fina), corba total (gruixuda) i punts de les bandes
+    {   // La corba de cada banda (fina; la triada, plena), la total (gruixuda) i els punts
         juce::Graphics g (curveImg);
         g.addTransform (juce::AffineTransform::scale (scale));
-        const int pts = 220;
+        g.reduceClipRegion (in.toNearestInt());
+        const int pts = 260;
         auto curveFor = [&] (const std::function<double (double)>& resp)
         {
             juce::Path p;
             for (int i = 0; i < pts; ++i)
             {
                 const double f = 20.0 * std::pow (1000.0, (double) i / (pts - 1));
-                const float y = juce::jlimit (in.getY(), in.getBottom(), yOfDb (resp (f)));
+                const float y = juce::jlimit (in.getY() - 2.0f, in.getBottom() + 2.0f, yOfDb (resp (f)));
                 if (i == 0) p.startNewSubPath (xOfFreq (f), y); else p.lineTo (xOfFreq (f), y);
             }
             return p;
         };
-        if (eqOn)
-            for (int b = 0; b < numBands; ++b)
+        // les bandes dinàmiques: la zona del rang (del guany de la banda al guany + rang)
+        if (rangeDb)
+            for (int b = 0; b < n; ++b)
             {
-                g.setColour (bandColour (b).withAlpha (0.35f));
-                g.strokePath (curveFor ([&] (double f) { return bandDb (b, f); }), juce::PathStrokeType (1.0f));
+                const pq::Band bd = band (b);
+                if (! eqOn || ! pq::isDynamic (bd)) continue;
+                auto lo = curveFor ([&] (double f) { return rangeDb (b, f, 0); });
+                auto hi = curveFor ([&] (double f) { return rangeDb (b, f, 1); });
+                if (b == selected)
+                {
+                    juce::Path area (hi);
+                    for (int i = pts - 1; i >= 0; --i)
+                    {
+                        const double f = 20.0 * std::pow (1000.0, (double) i / (pts - 1));
+                        area.lineTo (xOfFreq (f), juce::jlimit (in.getY() - 2.0f, in.getBottom() + 2.0f, yOfDb (rangeDb (b, f, 0))));
+                    }
+                    area.closeSubPath();
+                    g.setColour (colourOf (b).withAlpha (0.16f));
+                    g.fillPath (area);
+                }
+                juce::Path dashed;
+                const float dash[] = { 4.0f, 3.0f };
+                juce::PathStrokeType (1.0f).createDashedStroke (dashed, hi, dash, 2);
+                g.setColour (colourOf (b).withAlpha (b == selected ? 0.75f : 0.35f));
+                g.fillPath (dashed);
             }
+        for (int b = 0; b < n; ++b)
+        {
+            const pq::Band bd = band (b);
+            if (! bd.on || ! eqOn) continue;
+            auto c = curveFor ([&] (double f) { return bandDb (b, f); });
+            if (b == selected)
+            {
+                juce::Path fill (c);
+                fill.lineTo (in.getRight(), yOfDb (0)); fill.lineTo (in.getX(), yOfDb (0)); fill.closeSubPath();
+                g.setColour (colourOf (b).withAlpha (0.22f));
+                g.fillPath (fill);
+            }
+            g.setColour (colourOf (b).withAlpha (b == selected ? 0.8f : 0.35f));
+            g.strokePath (c, juce::PathStrokeType (b == selected ? 1.4f : 1.0f));
+        }
         auto total = curveFor ([&] (double f) { return totalDb (f); });
-        juce::Path fill (total);
-        fill.lineTo (in.getRight(), yOfDb (0));
-        fill.lineTo (in.getX(), yOfDb (0));
-        fill.closeSubPath();
-        g.setColour (eq.withAlpha (eqOn ? 0.15f : 0.05f));
-        g.fillPath (fill);
-        g.setColour (eqOn ? eq : eq.withAlpha (0.35f));
+        g.setColour (eqOn ? juce::Colour (0xfff2f2f2) : juce::Colour (0xfff2f2f2).withAlpha (0.35f));
         g.strokePath (total, juce::PathStrokeType (2.0f));
 
-        for (int b = 0; b < numBands; ++b)
+        for (int b = 0; b < n; ++b)
         {
+            const pq::Band bd = band (b);
             const auto hp = handleOf (b);
-            const auto col = bandColour (b).withAlpha (eqOn ? 1.0f : 0.4f);
-            g.setColour (col.withAlpha (b == dragBand ? 0.9f : 0.6f));
-            g.fillEllipse (hp.x - 9, hp.y - 9, 18, 18);
-            g.setColour (col.brighter (0.5f));
-            g.drawEllipse (hp.x - 9, hp.y - 9, 18, 18, 1.5f);
-            g.setColour (juce::Colours::black);
-            g.setFont (font (11.0f, true));
-            g.drawText (juce::String (b + 1), juce::Rectangle<float> (hp.x - 9, hp.y - 9, 18, 18), juce::Justification::centred);
+            const bool on = bd.on && eqOn;
+            const auto col = colourOf (b);
+            const float rad = b == selected ? 10.0f : 9.0f;
+            if (on && pq::isDynamic (bd))
+            {
+                // el rang (una barra des del punt) i on és ara el guany (una ratlla)
+                const float y1 = juce::jlimit (in.getY() + 2.0f, in.getBottom() - 2.0f, yOfDb (bd.g + bd.range));
+                g.setColour (col.withAlpha (0.8f));
+                g.fillRoundedRectangle (juce::Rectangle<float> (hp.x - 2.0f, std::min (hp.y, y1), 4.0f, std::abs (y1 - hp.y)), 2.0f);
+                g.fillEllipse (hp.x - 4.0f, y1 - 4.0f, 8.0f, 8.0f);
+                if (dynDb)
+                {
+                    const float yl = juce::jlimit (in.getY() + 2.0f, in.getBottom() - 2.0f, yOfDb (bd.g + dynDb (b)));
+                    g.setColour (juce::Colours::white.withAlpha (0.9f));
+                    g.fillRect (juce::Rectangle<float> (hp.x - 8.0f, yl - 1.0f, 16.0f, 2.0f));
+                }
+            }
+            g.setColour (on ? col.withAlpha (b == dragBand || b == selected ? 0.95f : 0.75f) : graphBg.brighter (0.15f));
+            g.fillEllipse (hp.x - rad, hp.y - rad, 2 * rad, 2 * rad);
+            g.setColour (b == selected ? juce::Colours::white : (on ? col.brighter (0.5f) : col.withAlpha (0.6f)));
+            g.drawEllipse (hp.x - rad, hp.y - rad, 2 * rad, 2 * rad, b == selected ? 2.0f : 1.5f);
+            g.setColour (on ? juce::Colours::black : col.withAlpha (0.8f));
+            g.setFont (font (10.5f, true));
+            g.drawText (juce::String (b + 1), juce::Rectangle<float> (hp.x - rad, hp.y - rad, 2 * rad, 2 * rad), juce::Justification::centred);
         }
         // els filtres de tall (LC, HC): apagats, només la vora
         for (size_t k = 0; k < cuts.size(); ++k)
         {
-            const int idx = numBands + (int) k;
+            const int idx = n + (int) k;
             const auto hp = handleOf (idx);
             const bool on = cuts[k].on();
             const auto box = juce::Rectangle<float> (hp.x - 11, hp.y - 8, 22, 16);
@@ -205,8 +281,8 @@ void EqGraph::renderLayers (float scale)
         }
         g.setColour (dimText);
         g.setFont (font (10.0f));
-        g.drawText (juce::String::fromUTF8 (cuts.empty() ? "arrossega: freq./guany · roda: Q · doble clic: 0 dB"
-                                                         : "arrossega: freq./guany · roda: Q · doble clic: 0 dB (LC / HC: ON / OFF)"),
+        g.drawText (juce::String::fromUTF8 (n == 0 ? "doble clic: una banda nova · clic dret: l'escala"
+                                                   : "doble clic: banda nova / ON · arrossega: freq./guany · roda: Q · ⌘ + arrossega: rang dinàmic · clic dret: forma"),
                     in.reduced (4.0f).removeFromTop (12), juce::Justification::topRight);
     }
 }
@@ -215,7 +291,7 @@ void EqGraph::paint (juce::Graphics& g)
 {
     const auto r = getLocalBounds().toFloat();
     g.fillAll (backdrop);
-    if (! bandType || ! bandRaw || ! totalDb || ! bandDb || ! isOn)
+    if (! ready())
     {
         g.setColour (graphBg);
         g.fillRoundedRectangle (r, 4.0f);
@@ -257,43 +333,75 @@ void EqGraph::paint (juce::Graphics& g)
 
 void EqGraph::mouseDown (const juce::MouseEvent& e)
 {
-    dragBand = bandAt (e.position, 16.0f);
+    if (! ready()) return;
+    const int b = bandAt (e.position, 14.0f);
+    const int n = nBands();
+    if (e.mods.isPopupMenu())
+    {
+        if (b >= 0 && b < n) { selected = b; if (onSelect) onSelect (b); if (menu) menu (b); }
+        else
+        {
+            juce::PopupMenu m;
+            m.addSectionHeader (juce::String::fromUTF8 ("Escala del gràfic"));
+            for (double v : { 3.0, 6.0, 12.0, 30.0 }) m.addItem ((int) v, juce::String::fromUTF8 ("±") + juce::String ((int) v) + " dB", true, std::abs (range - v) < 0.01);
+            juce::Component::SafePointer<EqGraph> sp (this);
+            m.showMenuAsync (juce::PopupMenu::Options(), [sp] (int r) { if (sp != nullptr && r > 0) { sp->range = r; sp->repaint(); } });
+        }
+        return;
+    }
+    if (b >= 0 && b < n && e.mods.isAltDown()) { if (remove) remove (b); return; }
+    dragBand = b;
+    dragRange = b >= 0 && b < n && e.mods.isCommandDown() && setRange && pq::hasGain (band (b).shape);
+    if (b >= 0 && b < n) { selected = b; if (onSelect) onSelect (b); }
     repaint();
 }
 
 void EqGraph::mouseDrag (const juce::MouseEvent& e)
 {
-    if (dragBand >= numBands)
+    const int n = nBands();
+    if (dragBand >= n)
     {
         // un filtre de tall: la freqüència (i, si era apagat, l'encén)
-        auto& c = cuts[(size_t) (dragBand - numBands)];
+        auto& c = cuts[(size_t) (dragBand - n)];
         if (c.setFreq) c.setFreq (juce::jlimit (c.lo, c.hi, freqOfX (e.position.x)));
         if (! c.on() && c.setOn) c.setOn (true);
         return;
     }
-    if (dragBand < 0 || ! setBandRaw) return;
-    const auto r = getLocalBounds().toFloat().reduced (2.0f);
-    setBandRaw (dragBand, 1, mp::clamp01 ((e.position.x - r.getX()) / r.getWidth()));
-    if (! mp::isCutType (bandType (dragBand)))
+    if (dragBand >= 0 && dragRange)
     {
-        const double db = juce::jlimit (-kRange, kRange, (r.getCentreY() - e.position.y) / (r.getHeight() * 0.5 - 8.0) * kRange);
-        setBandRaw (dragBand, 2, (float) ((db + 15.0) / 30.0));
+        // el rang: de la banda fins on és el ratolí (amunt o avall)
+        const double r = juce::jlimit (-pq::kMaxRange, pq::kMaxRange, dbOfY (e.position.y) - band (dragBand).g);
+        setRange (dragBand, std::round (r * 10.0) / 10.0);
+        return;
     }
+    if (dragBand < 0 || ! move) return;
+    const double f = freqOfX (e.position.x);
+    const double db = juce::jlimit (-pq::kMaxG, pq::kMaxG, dbOfY (e.position.y));
+    move (dragBand, f, db);
 }
 
 void EqGraph::mouseDoubleClick (const juce::MouseEvent& e)
 {
-    const int b = bandAt (e.position, 16.0f);
-    if (b >= numBands) { auto& c = cuts[(size_t) (b - numBands)]; if (c.setOn) c.setOn (! c.on()); return; }
-    if (b >= 0 && setBandRaw) setBandRaw (b, 2, 0.5f);
+    if (! ready()) return;
+    const int b = bandAt (e.position, 14.0f);
+    const int n = nBands();
+    if (b >= n) { auto& c = cuts[(size_t) (b - n)]; if (c.setOn) c.setOn (! c.on()); return; }
+    if (b >= 0) { if (toggle) toggle (b); return; }
+    if (add)
+    {
+        const int k = add (freqOfX (e.position.x), juce::jlimit (-pq::kMaxG, pq::kMaxG, dbOfY (e.position.y)));
+        if (k >= 0) { selected = k; dragBand = k; if (onSelect) onSelect (k); }
+    }
 }
 
 void EqGraph::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
 {
     int b = bandAt (e.position, 40.0f);
-    if (b < 0) b = dragBand;
-    if (b < 0 || b >= numBands || ! setBandRaw) return;                  // (els filtres de tall no tenen Q)
-    setBandRaw (b, 3, mp::clamp01 (bandRaw (b, 3) - w.deltaY * 0.08f));
+    if (b < 0 || b >= nBands()) b = selected;
+    if (b < 0 || b >= nBands() || ! setQ) return;                       // (els filtres de tall no tenen Q)
+    const pq::Band bd = band (b);
+    if (! pq::hasQ (bd.shape)) return;
+    setQ (b, juce::jlimit (pq::kMinQ, pq::kMaxQ, bd.q * std::exp (w.deltaY * 1.2)));
 }
 
 // =============================================================================================== DynGraph

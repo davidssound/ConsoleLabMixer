@@ -11,6 +11,7 @@
 #include "mixer/MixerModel.h"
 #include "mixer/MixerEngine.h"
 #include "mixer/FxInsert.h"
+#include "mixer/Shown.h"
 #include "../fxkit/ui/FxEditor.h"                // la finestra dels efectes (compartida amb M32Emu)
 #include "CpuMeter.h"
 #include "WingLook.h"
@@ -1259,14 +1260,20 @@ private:
         void paintMini (juce::Graphics& g)
         {
             auto& m = ses.model;
-            std::vector<m32::EqBand> bands;
+            // l'EQ (la Pro-Q 3), en biquads a 48 kHz (per dibuixar-la)
+            struct D { mixer::pq::Sos s[mixer::pq::kMaxSos]; int n = 0; };
+            std::vector<D> bands;
             if (m.getFlag (id, "eq/on"))
-                for (int b = 0; b < 8 && m.has (id, "eq/bands/" + std::to_string (b)); ++b)
+                for (int b = 0; b < m.eqBandCount (id); ++b)
                 {
                     const std::string p = "eq/bands/" + std::to_string (b);
-                    const int t = mixer::eqTypeOf (m.getText (id, p + "/type"));
+                    if (! m.getFlag (id, p + "/on")) continue;
+                    mixer::pq::Band bd;
+                    bd.shape = mixer::pq::shapeOf (m.getText (id, p + "/shape"));
+                    bd.f = m.getNum (id, p + "/f", 1000); bd.g = m.getNum (id, p + "/g", 0); bd.q = m.getNum (id, p + "/q", 1);
+                    bd.slope = (int) m.getNum (id, p + "/slope", 12);
                     bands.emplace_back();
-                    bands.back().set (t, t == m32::map::LCut, 48000.0, m.getNum (id, p + "/f", 1000), m.getNum (id, p + "/g", 0), m.getNum (id, p + "/q", 1));
+                    bands.back().n = mixer::pq::design (bd, 48000.0, bands.back().s);
                 }
             m32::Biquad lcq, hcq;
             if (m.getFlag (id, "lc/on")) lcq.setPass (true, 48000.0, m.getNum (id, "lc/f", 80), 0.7071);
@@ -1280,7 +1287,7 @@ private:
             {
                 const double f = 20.0 * std::pow (1000.0, (double) k / 32.0);
                 double db = lcq.magnitudeDb (f, 48000.0) + hcq.magnitudeDb (f, 48000.0);
-                for (auto& bd : bands) db += bd.magnitudeDb (f, 48000.0);
+                for (auto& bd : bands) db += mixer::pq::magDb (bd.s, bd.n, f, 48000.0);
                 any = any || std::abs (db) > 0.05;
                 const float x = e.getX() + e.getWidth() * (float) k / 32.0f;
                 const float y = e.getCentreY() - e.getHeight() * 0.5f * (float) juce::jlimit (-1.0, 1.0, db / 15.0);
@@ -1461,7 +1468,12 @@ public:
             pasteBtn[k] = std::make_unique<IconButton> (IconButton::Paste, c);
             copyBtn[k]->setTooltip (U ("Copia el ") + what + U (" d'aquest canal (el model, l'ON i tots els valors)"));
             pasteBtn[k]->setTooltip (U ("Enganxa el ") + what + U (" copiat: a aquest canal o a uns altres"));
-            copyBtn[k]->onClick = [this, k] { if (cur() >= 0) copySectionToClipboard (ses.model, cur(), sectionKey (k)); };
+            copyBtn[k]->onClick = [this, k]
+            {
+                if (cur() < 0) return;
+                ses.rack->captureStates (ses.model, cur());           // (un plugin al lloc: amb el seu estat d'ara)
+                copySectionToClipboard (ses.model, cur(), sectionKey (k));
+            };
             pasteBtn[k]->onClick = [this, k] { pasteMenu (k); };
             addChildComponent (*copyBtn[k]);
             addChildComponent (*pasteBtn[k]);
@@ -1528,29 +1540,47 @@ public:
         slotFns (gateGraph, "gate");
         slotFns (dynGraph, "dyn");
 
-        eqGraph.numBands = 4;
-        eqGraph.bandType = [this] (int b) { return mixer::eqTypeOf (ses.model.getText (cur(), band (b) + "/type")); };
-        eqGraph.bandRaw = [this] (int b, int field) -> float
+        // L'EQ (la Pro-Q 3: mixer::pq): el gràfic llegeix i escriu les bandes de l'escena
+        eqGraph.count = [this] { return cur() >= 0 ? ses.model.eqBandCount (cur()) : 0; };
+        eqGraph.band = [this] (int b) { return eqBandOf (b); };
+        eqGraph.move = [this] (int b, double f, double g)
         {
-            const std::string p = band (b);
-            if (field == 1) return (float) (std::log (ses.model.getNum (cur(), p + "/f", 1000) / 20.0) / std::log (1000.0));
-            if (field == 2) return (float) ((ses.model.getNum (cur(), p + "/g", 0) + 15.0) / 30.0);
-            return (float) (std::log (ses.model.getNum (cur(), p + "/q", 1) / 10.0) / std::log (0.03));
-        };
-        eqGraph.setBandRaw = [this] (int b, int field, float raw)
-        {
-            const std::string p = band (b);
-            raw = juce::jlimit (0.0f, 1.0f, raw);
-            if (field == 1) ses.model.setNum (cur(), p + "/f", 20.0 * std::pow (1000.0, (double) raw));
-            else if (field == 2) ses.model.setNum (cur(), p + "/g", (double) raw * 30.0 - 15.0);
-            else ses.model.setNum (cur(), p + "/q", 10.0 * std::pow (0.03, (double) raw));
+            if (cur() < 0) return;
+            ses.model.setNum (cur(), band (b) + "/f", juce::jlimit (mixer::pq::kMinF, mixer::pq::kMaxF, f));
+            if (mixer::pq::hasGain (eqBandOf (b).shape)) ses.model.setNum (cur(), band (b) + "/g", std::round (g * 10.0) / 10.0);
             ses.changed();
         };
-        eqGraph.bandDb = [this] (int b, double f) { return b < (int) eqBands.size() ? eqBands[(size_t) b].magnitudeDb (f, 48000.0) : 0.0; };
+        eqGraph.setQ = [this] (int b, double q) { if (cur() >= 0) { ses.model.setNum (cur(), band (b) + "/q", q); ses.changed(); } };
+        eqGraph.add = [this] (double f, double g) -> int
+        {
+            if (cur() < 0) return -1;
+            const int k = ses.model.addEqBand (cur(), mixer::pq::Bell, f, std::round (g * 10.0) / 10.0, 1.0, 12);
+            if (k >= 0) { eqSel = k; ses.changed(); }
+            return k;
+        };
+        eqGraph.toggle = [this] (int b) { if (cur() >= 0) { ses.model.setFlag (cur(), band (b) + "/on", ! ses.model.getFlag (cur(), band (b) + "/on")); ses.changed(); } };
+        eqGraph.remove = [this] (int b) { removeEqBand (b); };
+        eqGraph.menu = [this] (int b) { eqBandMenu (b); };
+        eqGraph.onSelect = [this] (int b) { if (b != eqSel) { eqSel = b; ses.changed(); } };
+        eqGraph.bandDb = [this] (int b, double f) { return b < (int) eqDesign.size() ? mixer::pq::magDb (eqDesign[(size_t) b].s, eqDesign[(size_t) b].n, f, eqRate) : 0.0; };
+        eqGraph.rangeDb = [this] (int b, double f, int which)
+        {
+            const auto& v = which == 0 ? eqLo : eqHi;
+            return b < (int) v.size() ? mixer::pq::magDb (v[(size_t) b].s, v[(size_t) b].n, f, eqRate) : 0.0;
+        };
+        eqGraph.dynDb = [this] (int b) { return b < (int) eqLive.size() ? (double) eqLive[(size_t) b] : 0.0; };
+        eqGraph.setRange = [this] (int b, double r)
+        {
+            if (cur() < 0) return;
+            ses.model.setNum (cur(), band (b) + "/range", r);
+            ses.model.setFlag (cur(), band (b) + "/dyn", true);                // (⌘ + arrossegar l'encén)
+            ses.changed();
+        };
         eqGraph.totalDb = [this] (double f)
         {
-            double db = lcCurve.magnitudeDb (f, 48000.0) + hcCurve.magnitudeDb (f, 48000.0);
-            if (cur() >= 0 && ses.model.getFlag (cur(), "eq/on")) for (auto& b : eqBands) db += b.magnitudeDb (f, 48000.0);
+            double db = lcCurve.magnitudeDb (f, eqRate) + hcCurve.magnitudeDb (f, eqRate);
+            if (cur() >= 0 && ses.model.getFlag (cur(), "eq/on"))
+                for (const auto& d : eqDesign) if (d.on) db += mixer::pq::magDb (d.s, d.n, f, eqRate);
             return db;
         };
         eqGraph.isOn = [this] { return cur() >= 0 && ses.model.getFlag (cur(), "eq/on"); };
@@ -1596,8 +1626,9 @@ public:
         drawFaderScale (g, fader);
         g.setColour (text); g.setFont (font (10.0f));
         g.drawText (dbText (posToDb (fader.getValue())), dbArea, juce::Justification::centred);
-        if (gateGraph.isVisible()) drawGrBar (g, grBarOf (gateGraph), gateOnNow() ? 1.0f - m32::map::dbToGain (-gateGr) : 0.0f, m32ui::gate, 60.0f);
-        if (dynGraph.isVisible()) drawGrBar (g, grBarOf (dynGraph), dynOnNow() ? 1.0f - m32::map::dbToGain (-dynGr) : 0.0f, m32ui::dyn);
+        // (amb un plugin al lloc, el gràfic no hi és: tampoc la barra)
+        if (gateGraph.isVisible() && gateGraph.getParentComponent() != nullptr) drawGrBar (g, grBarOf (gateGraph), gateOnNow() ? 1.0f - m32::map::dbToGain (-gateGr) : 0.0f, m32ui::gate, 60.0f);
+        if (dynGraph.isVisible() && dynGraph.getParentComponent() != nullptr) drawGrBar (g, grBarOf (dynGraph), dynOnNow() ? 1.0f - m32::map::dbToGain (-dynGr) : 0.0f, m32ui::dyn);
     }
 
     void resized() override
@@ -1672,6 +1703,15 @@ public:
             inLevel = std::max (std::max (a, b), inLevel * 0.85f);
             dynGr = std::max (takePeak (m->dynGr), dynGr * 0.85f);
             gateGr = m->gateGr.load (std::memory_order_relaxed);          // (la d'ara: segueix els temps de la porta)
+            // les bandes dinàmiques de l'EQ: la corba es mou amb el guany d'ara
+            for (int b = 0; b < (int) std::min (eqLive.size(), m->eqDyn.size()); ++b)
+            {
+                const float v = m->eqDyn[(size_t) b].load (std::memory_order_relaxed);
+                if (std::abs (v - eqLive[(size_t) b]) < 0.05f) continue;
+                const auto bd = eqBandOf (b);
+                eqLive[(size_t) b] = mixer::pq::isDynamic (bd) ? v : 0.0f;
+                eqBandCurves (b, bd);
+            }
         }
         gateGraph.update();
         dynGraph.update();
@@ -1731,6 +1771,192 @@ private:
     int cur() const { return ses.model.strip (ses.selected) != nullptr ? ses.selected : -1; }
     IdFn idFn() { return [this] { return cur(); }; }
     static std::string band (int b) { return "eq/bands/" + std::to_string (b); }
+    mixer::pq::Band eqBandOf (int b) const
+    {
+        mixer::pq::Band bd;
+        const int id = cur();
+        if (id < 0) return bd;
+        const std::string p = band (b);
+        bd.on = ses.model.getFlag (id, p + "/on");
+        bd.shape = mixer::pq::shapeOf (ses.model.getText (id, p + "/shape"));
+        bd.f = ses.model.getNum (id, p + "/f", 1000); bd.g = ses.model.getNum (id, p + "/g", 0); bd.q = ses.model.getNum (id, p + "/q", 1);
+        bd.slope = (int) ses.model.getNum (id, p + "/slope", 12);
+        bd.dyn = ses.model.getFlag (id, p + "/dyn");
+        bd.range = ses.model.getNum (id, p + "/range", 0);
+        bd.autoThr = ! ses.model.has (id, p + "/auto") || ses.model.getFlag (id, p + "/auto");
+        bd.thr = ses.model.getNum (id, p + "/thr", -30);
+        return bd;
+    }
+    // Les corbes d'una banda per al gràfic: la d'ara (amb la variació dinàmica) i, si és dinàmica, la del guany de la banda
+    // i la del guany + rang
+    void eqBandCurves (int b, const mixer::pq::Band& bd)
+    {
+        namespace pq = mixer::pq;
+        if (b < 0 || b >= (int) eqDesign.size()) return;
+        auto& d = eqDesign[(size_t) b];
+        d.on = bd.on;
+        pq::Band now = bd;
+        if (pq::isDynamic (bd) && b < (int) eqLive.size()) now.g = bd.g + eqLive[(size_t) b];
+        d.n = pq::design (now, eqRate, d.s);
+        if (pq::isDynamic (bd) && b < (int) eqLo.size() && b < (int) eqHi.size())
+        {
+            pq::Band hi = bd;
+            hi.g = bd.g + bd.range;
+            eqLo[(size_t) b].n = pq::design (bd, eqRate, eqLo[(size_t) b].s);
+            eqHi[(size_t) b].n = pq::design (hi, eqRate, eqHi[(size_t) b].s);
+        }
+    }
+    void removeEqBand (int b)
+    {
+        if (cur() < 0) return;
+        ses.model.removeEqBand (cur(), b);
+        if (eqSel >= b) eqSel = std::max (-1, eqSel - 1);
+        if (eqSel < 0 && ses.model.eqBandCount (cur()) > 0) eqSel = 0;
+        ses.changed();
+    }
+    // Clic dret a una banda del gràfic: la forma, el pendent, ON i esborrar
+    void eqBandMenu (int b)
+    {
+        namespace pq = mixer::pq;
+        const int id = cur();
+        if (id < 0) return;
+        const pq::Band bd = eqBandOf (b);
+        juce::PopupMenu m, slopes;
+        m.addSectionHeader (U ("Banda ") + juce::String (b + 1));
+        for (int sh = 0; sh < pq::kShapes; ++sh) m.addItem (100 + sh, S (pq::shapeName (sh)), true, sh == bd.shape);
+        if (pq::hasSlope (bd.shape))
+        {
+            for (int k = 0; k < pq::kNumSlopes; ++k)
+            {
+                const int v = pq::kSlopes[k];
+                if (v == 0 && bd.shape != pq::LowCut && bd.shape != pq::HighCut) continue;      // (el Brickwall: només els talls)
+                slopes.addItem (200 + k, v == 0 ? juce::String ("Brickwall") : juce::String (v) + " dB/oct", true, v == bd.slope);
+            }
+            m.addSubMenu (U ("Pendent"), slopes);
+        }
+        m.addSeparator();
+        if (pq::hasGain (bd.shape))
+        {
+            m.addItem (3, bd.dyn ? U ("Apaga la dinàmica") : U ("Fes-la dinàmica"));
+        }
+        m.addItem (1, bd.on ? U ("Apaga-la") : U ("Encén-la"));
+        m.addItem (2, U ("Esborra-la"));
+        m.showMenuAsync (juce::PopupMenu::Options(), [this, id, b] (int r)
+        {
+            if (r <= 0 || cur() != id || b >= ses.model.eqBandCount (id)) return;
+            const std::string p = band (b);
+            if (r == 1) ses.model.setFlag (id, p + "/on", ! ses.model.getFlag (id, p + "/on"));
+            else if (r == 2) { removeEqBand (b); return; }
+            else if (r == 3)
+            {
+                const bool on = ! ses.model.getFlag (id, p + "/dyn");
+                ses.model.setFlag (id, p + "/dyn", on);
+                if (on && std::abs (ses.model.getNum (id, p + "/range", 0)) < 0.01) ses.model.setNum (id, p + "/range", -6);   // (si no en tenia, -6 dB)
+            }
+            else if (r >= 200) ses.model.setNum (id, p + "/slope", pq::kSlopes[r - 200]);
+            else if (r >= 100)
+            {
+                const int sh = r - 100;
+                ses.model.setText (id, p + "/shape", pq::shapeKey (sh));
+                // (el Brickwall és només dels talls)
+                if ((int) ses.model.getNum (id, p + "/slope", 12) == 0 && sh != pq::LowCut && sh != pq::HighCut) ses.model.setNum (id, p + "/slope", 96);
+            }
+            ses.changed();
+        });
+    }
+    // Sota el gràfic: un botó per banda (la tria) i "+", i els controls de la banda triada: ON, forma, pendent, FREQ,
+    // GUANY, Q i esborrar (com la Pro-Q: només hi ha els que la forma fa servir)
+    void eqControls (int id)
+    {
+        namespace pq = mixer::pq;
+        const int nb = ses.model.eqBandCount (id);
+        if (eqSel >= nb) eqSel = nb - 1;
+        if (eqSel < 0 && nb > 0) eqSel = 0;
+        for (int b = 0; b < nb; ++b)
+        {
+            auto chip = std::make_unique<juce::TextButton> (juce::String (b + 1));
+            const bool on = ses.model.getFlag (id, band (b) + "/on");
+            chip->setColour (juce::TextButton::buttonColourId, EqGraph::colourOf (b).withAlpha (b == eqSel ? 0.9f : on ? 0.45f : 0.12f));
+            chip->setColour (juce::TextButton::textColourOffId, b == eqSel ? juce::Colours::black : text);
+            chip->setTooltip (S (pq::shapeName (pq::shapeOf (ses.model.getText (id, band (b) + "/shape")))) + (on ? juce::String() : U ("  (apagada)")));
+            chip->onClick = [this, b] { eqSel = b; ses.changed(); };
+            own (std::move (chip), gEqChips);
+        }
+        if (nb < pq::kMaxBands)
+        {
+            auto add = std::make_unique<juce::TextButton> ("+");
+            add->setTooltip (U ("Una banda nova (també: doble clic al gràfic)"));
+            add->onClick = [this, id] { const int k = ses.model.addEqBand (id, pq::Bell, 1000.0, 0.0, 1.0, 12); if (k >= 0) { eqSel = k; ses.changed(); } };
+            own (std::move (add), gEqChips);
+        }
+        if (eqSel < 0)
+        {
+            auto l = std::make_unique<juce::Label> (juce::String(), U ("Sense bandes. Doble clic al gràfic (o +) per posar-ne una; com la FabFilter Pro-Q 3."));
+            l->setFont (font (11.0f));
+            l->setColour (juce::Label::textColourId, dimText);
+            own (std::move (l), gEq);
+            return;
+        }
+        const std::string p = band (eqSel);
+        const int shape = pq::shapeOf (ses.model.getText (id, p + "/shape"));
+        const auto col = EqGraph::colourOf (eqSel);
+        own (std::make_unique<MToggle> (ses, idFn(), p + "/on", "ON", col), gEq);
+        juce::StringArray keys, names;
+        for (int sh = 0; sh < pq::kShapes; ++sh) { keys.add (pq::shapeKey (sh)); names.add (S (pq::shapeName (sh))); }
+        own (std::make_unique<MChoice> (ses, idFn(), p + "/shape", U ("FORMA"), keys, std::vector<double> {}, names), gEq);
+        if (pq::hasSlope (shape))
+        {
+            juce::StringArray sl; std::vector<double> vals;
+            for (int k = 0; k < pq::kNumSlopes; ++k)
+            {
+                const int v = pq::kSlopes[k];
+                if (v == 0 && shape != pq::LowCut && shape != pq::HighCut) continue;
+                vals.push_back (v); sl.add (v == 0 ? juce::String ("Brickwall") : juce::String (v) + " dB/oct");
+            }
+            own (std::make_unique<MChoice> (ses, idFn(), p + "/slope", U ("PENDENT"), sl, vals, sl), gEq);
+        }
+        own (std::make_unique<MKnob> (ses, idFn(), p + "/f", "FREQ", col, pq::kMinF, pq::kMaxF, 1000, "Hz", true), gEq);
+        if (pq::hasGain (shape)) own (std::make_unique<MKnob> (ses, idFn(), p + "/g", "GUANY", col, -pq::kMaxG, pq::kMaxG, 0, "dB", false), gEq);
+        if (pq::hasQ (shape)) own (std::make_unique<MKnob> (ses, idFn(), p + "/q", "Q", col, pq::kMinQ, pq::kMaxQ, 1, "", true), gEq);
+        if (pq::hasGain (shape))
+        {
+            // la dinàmica (com la Pro-Q 3): el guany va fins a GUANY + RANG segons el nivell. Per defecte, apagada; en
+            // encendre-la, si no té rang, -6 dB. Apagada, no hi ha els altres controls.
+            auto dn = std::make_unique<MToggle> (ses, idFn(), p + "/dyn", "DIN", col);
+            dn->setTooltip (U ("La dinàmica de la banda (apagada per defecte): amb RANG, el guany es mou de GUANY a GUANY + RANG "
+                               "segons el nivell (com la Pro-Q 3). Al gràfic: ⌘ + arrossegar el punt amunt o avall"));
+            {
+                const int sid = id;
+                const std::string pp = p;
+                dn->onClick = [this, sid, pp]
+                {
+                    const bool on = ! ses.model.getFlag (sid, pp + "/dyn");
+                    ses.model.setFlag (sid, pp + "/dyn", on);
+                    if (on && std::abs (ses.model.getNum (sid, pp + "/range", 0)) < 0.01) ses.model.setNum (sid, pp + "/range", -6);
+                    ses.changed();
+                };
+            }
+            const bool dynOn = ses.model.getFlag (id, p + "/dyn");
+            own (std::move (dn), gEq);
+            if (dynOn)
+            {
+                auto rg = std::make_unique<MKnob> (ses, idFn(), p + "/range", "RANG", col, -pq::kMaxRange, pq::kMaxRange, 0, "dB", false);
+                rg->slider.setTooltip (U ("El rang dinàmic: negatiu, baixa quan el nivell passa del llindar; positiu, puja. 0: estàtica"));
+                own (std::move (rg), gEq);
+                auto au = std::make_unique<MToggle> (ses, idFn(), p + "/auto", "AUTO", col);
+                au->setTooltip (U ("El llindar el posa ella: el rang sencer amb els pics més forts d'ara, que es van oblidant "
+                                   "a 1,8 dB/s (com l'Auto de la Pro-Q 3)"));
+                own (std::move (au), gEq);
+                if (ses.model.has (id, p + "/auto") && ! ses.model.getFlag (id, p + "/auto"))
+                    own (std::make_unique<MKnob> (ses, idFn(), p + "/thr", "LLINDAR", col, pq::kMinThr, 0.0, -30, "dB", false), gEq);
+            }
+        }
+        auto rm = std::make_unique<juce::TextButton> (U ("×"));
+        rm->setTooltip (U ("Esborra la banda (també: Alt + clic al punt, o clic dret)"));
+        const int sel = eqSel;
+        rm->onClick = [this, sel] { juce::MessageManager::callAsync ([this, sel] { removeEqBand (sel); }); };
+        own (std::move (rm), gEq);
+    }
     bool gateOnNow() const { return cur() >= 0 && ses.model.getFlag (cur(), "gate/on"); }
     bool dynOnNow() const { return cur() >= 0 && ses.model.getFlag (cur(), "dyn/on"); }
     juce::Rectangle<float> grBarOf (const juce::Component& gph) const { return { (float) gph.getRight() + 3.0f, (float) gph.getY(), 6.0f, (float) gph.getHeight() }; }
@@ -1750,17 +1976,23 @@ private:
         };
         make ("gate", gateCfg);
         make ("dyn", dynCfg);
-        eqBands.clear();
-        for (int b = 0; b < 8 && ses.model.has (id, band (b)); ++b)
+        // l'EQ, als biquads de la freqüència de la targeta (com sona)
+        eqRate = ses.engine.sampleRate() > 0 ? ses.engine.sampleRate() : 48000.0;
+        const int nb = ses.model.eqBandCount (id);
+        eqDesign.resize ((size_t) nb);
+        eqLo.resize ((size_t) nb); eqHi.resize ((size_t) nb);
+        eqLive.resize ((size_t) nb, 0.0f);
+        for (int b = 0; b < nb; ++b)
         {
-            const int t = mixer::eqTypeOf (ses.model.getText (id, band (b) + "/type"));
-            eqBands.emplace_back();
-            eqBands.back().set (t, t == m32::map::LCut, 48000.0, ses.model.getNum (id, band (b) + "/f", 1000), ses.model.getNum (id, band (b) + "/g", 0), ses.model.getNum (id, band (b) + "/q", 1));
+            const auto bd = eqBandOf (b);
+            if (! mixer::pq::isDynamic (bd)) eqLive[(size_t) b] = 0.0f;
+            eqBandCurves (b, bd);
         }
-        eqGraph.numBands = (int) eqBands.size();
+        if (eqSel >= nb) eqSel = nb - 1;
+        eqGraph.selected = eqSel;
         lcCurve = m32::Biquad(); hcCurve = m32::Biquad();
-        if (ses.model.getFlag (id, "lc/on")) lcCurve.setPass (true, 48000.0, ses.model.getNum (id, "lc/f", 80), 0.7071);
-        if (ses.model.getFlag (id, "hc/on")) hcCurve.setPass (false, 48000.0, ses.model.getNum (id, "hc/f", 18000), 0.7071);
+        if (ses.model.getFlag (id, "lc/on")) lcCurve.setPass (true, eqRate, ses.model.getNum (id, "lc/f", 80), 0.7071);
+        if (ses.model.getFlag (id, "hc/on")) hcCurve.setPass (false, eqRate, ses.model.getNum (id, "hc/f", 18000), 0.7071);
         gateGraph.repaint(); dynGraph.repaint(); eqGraph.repaint();
     }
 
@@ -1784,12 +2016,17 @@ private:
     {
         const int id = cur();
         if (id < 0) return "-";
-        std::string s = std::to_string (id) + "|" + ses.model.getText (id, "gate/mdl") + "|" + ses.model.getText (id, "dyn/mdl") + "|"
+        std::string s = std::to_string (id) + "|" + ses.model.getText (id, "gate/mdl") + ses.model.getText (id, "gate/plugin/uid") + "|"
+                      + ses.model.getText (id, "dyn/mdl") + ses.model.getText (id, "dyn/plugin/uid") + "|"
                       + (ses.model.stereo (id) ? "st" : "mono") + "|" + std::to_string (ses.inChoices()) + "|" + std::to_string (ses.rack->known.getNumTypes());
         for (int t : ses.model.sendTargets (id)) s += "," + std::to_string (t) + ses.model.name (t) + ses.model.getText (t, "mode");
         s += "|" + ses.model.getText (id, "mode");
         for (int o : ses.model.stripIds()) s += ";" + std::to_string (o) + (ses.model.canSend (id, o) ? "y" : "n");
         for (int k = 0; k < ses.model.insertCount (id); ++k) s += "/" + ses.model.getText (id, "ins/" + std::to_string (k) + "/uid");
+        // l'EQ: quantes bandes, la triada i la seva forma (els controls de sota canvien)
+        s += "|eq" + std::to_string (ses.model.eqBandCount (id)) + ":" + std::to_string (eqSel) + ":"
+           + (eqSel >= 0 ? ses.model.getText (id, band (eqSel) + "/shape") + (ses.model.getFlag (id, band (eqSel) + "/auto") ? "A" : "M") + (ses.model.getFlag (id, band (eqSel) + "/dyn") ? "D" : "-") : std::string());
+        for (int b = 0; b < ses.model.eqBandCount (id); ++b) s += ses.model.getFlag (id, band (b) + "/on") ? "1" : "0";
         return s;
     }
 
@@ -1823,30 +2060,76 @@ private:
         const std::string sl = slot;
         own (std::make_unique<MToggle> (ses, idFn(), sl + "/on", sl == "gate" ? "GATE" : "COMP", col), head);
         auto box = std::make_unique<juce::ComboBox>();
-        const auto& lib = wing::dynLibrary();
-        const auto& circ = wing::circuitLibrary();
-        const auto& kit = fxkit::dyn::circuits();                  // (els circuits de fxkit: SPLTD-C)
+        // els bàsics de la WING del lloc, els circuits (i el Wave Designer) i, si n'hi ha un altre a l'escena, aquest
+        // (mixer::shown: els altres models no surten al menú fins que els fem)
         const std::string curM = ses.model.getText (id, sl + "/mdl");
-        for (size_t k = 0; k < lib.size(); ++k)
+        std::vector<const wing::DynModel*> basic, ours;
+        for (const auto& m : wing::dynLibrary())
+            if (mixer::shown::dyn (m.code, sl)) (fxkit::dyn::kindOf (m.code) != fxkit::dyn::kNone ? ours : basic).push_back (&m);
+        for (const auto& m : wing::circuitLibrary()) ours.push_back (&m);
+        for (const auto& m : fxkit::dyn::circuits()) ours.push_back (&m);
+        const wing::DynModel* other = mixer::findDyn (curM);
+        for (const auto* m : basic) if (m == other) other = nullptr;
+        for (const auto* m : ours) if (m == other) other = nullptr;
+        auto codes = std::make_shared<std::vector<std::string>>();
+        auto add = [&] (const wing::DynModel* m)
         {
-            const bool sounds = lib[k].make != nullptr || fxkit::dyn::kindOf (lib[k].code) != fxkit::dyn::kNone;
-            box->addItem (S (lib[k].name) + (sounds ? juce::String() : U ("  · sense so")), (int) k + 1);
-        }
-        box->addSectionHeading (U ("Circuits (Console Lab)"));
-        for (size_t k = 0; k < circ.size(); ++k) box->addItem (S (circ[k].name), 1000 + (int) k);
-        for (size_t k = 0; k < kit.size(); ++k) box->addItem (S (kit[k].name), 2000 + (int) k);
-        for (size_t k = 0; k < lib.size(); ++k) if (curM == lib[k].code) box->setSelectedId ((int) k + 1, juce::dontSendNotification);
-        for (size_t k = 0; k < circ.size(); ++k) if (curM == circ[k].code) box->setSelectedId (1000 + (int) k, juce::dontSendNotification);
-        for (size_t k = 0; k < kit.size(); ++k) if (curM == kit[k].code) box->setSelectedId (2000 + (int) k, juce::dontSendNotification);
+            const bool sounds = m->make != nullptr || fxkit::dyn::kindOf (m->code) != fxkit::dyn::kNone;
+            codes->push_back (m->code);
+            box->addItem (S (mixer::shown::name (m->name)) + (sounds ? juce::String() : U ("  · sense so")), (int) codes->size());
+            if (curM == m->code) box->setSelectedId ((int) codes->size(), juce::dontSendNotification);
+        };
+        for (const auto* m : basic) add (m);
+        box->addSectionHeading (U ("Console Lab"));
+        for (const auto* m : ours) add (m);
+        if (other != nullptr) { box->addSectionHeading (U ("De l'escena")); add (other); }
+        // o un plugin (VST3 / AU) en aquest lloc: el GATE és abans de l'EQ
+        const bool plug = curM == mixer::kPluginModel;
+        const juce::String plugName = S (ses.model.getText (id, sl + "/plugin/name"));
+        box->addSectionHeading (U ("Plugin"));
+        if (plug) box->addItem (plugName, kPlugNow);
+        box->addItem (plug ? U ("Un altre plugin (VST3 / AU)...") : U ("Plugin (VST3 / AU)..."), kPlugPick);
+        if (plug) box->setSelectedId (kPlugNow, juce::dontSendNotification);
         auto* b = box.get();
-        box->onChange = [this, b, id, sl]
+        const int was = box->getSelectedId();
+        box->onChange = [this, b, id, sl, codes, was]
         {
             const int sel = b->getSelectedId();
-            const std::string code = sel >= 2000 ? fxkit::dyn::circuits()[(size_t) (sel - 2000)].code
-                                   : sel >= 1000 ? wing::circuitLibrary()[(size_t) (sel - 1000)].code : wing::dynLibrary()[(size_t) sel - 1].code;
+            if (sel == kPlugNow) return;
+            if (sel == kPlugPick)
+            {
+                b->setSelectedId (was, juce::dontSendNotification);    // (fins que se'n triï un: si es cancel·la, es queda el que hi havia)
+                juce::MessageManager::callAsync ([this, id, sl] { pluginMenu (id, sl); });
+                return;
+            }
+            if (sel < 1 || sel > (int) codes->size()) return;
+            const std::string code = (*codes)[(size_t) sel - 1];
             juce::MessageManager::callAsync ([this, id, sl, code] { ses.model.setDynModel (id, sl, code); ses.changed(); });
         };
         own (std::move (box), head);
+        if (plug)
+        {
+            // el plugin: el nom obre la seva finestra
+            const std::string uid = ses.model.getText (id, sl + "/plugin/uid");
+            const juce::String err = ses.rack->error (uid), note = ses.rack->note (uid);
+            const bool wrong = note.startsWith (U ("ATENCIÓ"));
+            auto name = std::make_unique<juce::TextButton> (plugName + (err.isNotEmpty() ? U (" (no s'obre)") : wrong ? U (" (⚠ un altre)") : juce::String()));
+            name->setColour (juce::TextButton::buttonColourId, col.withAlpha (0.25f));
+            if (wrong) name->setColour (juce::TextButton::textColourOffId, juce::Colour (0xffe0412b));
+            name->setTooltip (err.isNotEmpty() ? err : U ("Obre la finestra del plugin  ·  ") + S (ses.model.getText (id, sl + "/plugin/maker")) + " "
+                                                         + S (ses.model.getText (id, sl + "/plugin/format")) + U ("\nSona al lloc del ")
+                                                         + (sl == "gate" ? U ("GATE (abans de l'EQ)") : U ("COMP")) + U (". La latència es compensa.")
+                                                         + (note.isNotEmpty() ? U ("\n") + note : juce::String()));
+            name->onClick = [this, uid] { ses.rack->openEditor (uid); };
+            own (std::move (name), knobs);
+            auto l = std::make_unique<juce::Label> (juce::String(), sl == "gate" ? U ("Plugin al lloc del GATE: sona abans de l'EQ. La latència es compensa.")
+                                                                              : U ("Plugin al lloc de la DINÀMICA. La latència es compensa."));
+            l->setFont (font (11.0f));
+            l->setColour (juce::Label::textColourId, dimText);
+            l->setJustificationType (juce::Justification::topLeft);
+            own (std::move (l), knobs);
+            return;
+        }
         if (const wing::DynModel* dm = mixer::findDyn (curM))
             for (const auto& p : dm->params)
             {
@@ -1861,7 +2144,7 @@ private:
     void rebuild()
     {
         bound.clear(); comps.clear();
-        for (auto* g : { &gIn, &gGateHead, &gGate, &gEqHead, &gEq, &gDynHead, &gDyn, &gSend, &gIns, &gInsAdd, &gFader, &gBus, &gInsLat, &gInsTotal }) g->clear();
+        for (auto* g : { &gIn, &gGateHead, &gGate, &gEqHead, &gEq, &gEqChips, &gDynHead, &gDyn, &gSend, &gIns, &gInsAdd, &gFader, &gBus, &gInsLat, &gInsTotal }) g->clear();
         addSendBox = addPluginBtn = addFxBtn = busModeBox = nullptr;
         for (auto* c : std::initializer_list<juce::Component*> { &gateGraph, &dynGraph, &eqGraph, &fader, &stereoBtn, &rtaBtn, &rtaPosBtn }) removeChildComponent (c);
         insNote.clear();
@@ -1890,22 +2173,16 @@ private:
                                    "(després del fader i del pan, a 0 dB: només ON)"));
                 busModeBox = own (std::move (mb), gBus);
             }
-            // GATE i DINÀMICA
+            // GATE i DINÀMICA (amb un plugin al lloc, sense gràfic)
             dynControls ("gate", m32ui::gate, gGateHead, gGate);
-            addAndMakeVisible (gateGraph);
+            if (ses.model.getText (id, "gate/mdl") != mixer::kPluginModel) addAndMakeVisible (gateGraph);
             dynControls ("dyn", m32ui::dyn, gDynHead, gDyn);
-            addAndMakeVisible (dynGraph);
+            if (ses.model.getText (id, "dyn/mdl") != mixer::kPluginModel) addAndMakeVisible (dynGraph);
             // EQ
             own (std::make_unique<MToggle> (ses, idFn(), "eq/on", "EQ", m32ui::eq), gEqHead);
             for (auto* b : { &rtaBtn, &rtaPosBtn }) { addAndMakeVisible (*b); gEqHead.push_back (b); }
             addAndMakeVisible (eqGraph);
-            for (int b = 0; b < 8 && ses.model.has (id, band (b)); ++b)
-            {
-                own (std::make_unique<MChoice> (ses, idFn(), band (b) + "/type", juce::String(), juce::StringArray { "LCUT", "LSHV", "PEQ", "VEQ", "HSHV", "HCUT" }), gEq);
-                own (std::make_unique<MKnob> (ses, idFn(), band (b) + "/g", juce::String (b + 1) + " G", m32ui::eq, -15, 15, 0, "dB", false), gEq);
-                own (std::make_unique<MKnob> (ses, idFn(), band (b) + "/f", juce::String (b + 1) + " F", m32ui::eq, 20, 20000, 1000, "Hz", true), gEq);
-                own (std::make_unique<MKnob> (ses, idFn(), band (b) + "/q", juce::String (b + 1) + " Q", m32ui::eq, 0.3, 10, 1, "", true), gEq);
-            }
+            eqControls (id);
             // ENVIAMENTS: una cel·la per envio (destí, nivell, presa, ON, treu) i "+ Envia a..."
             for (int t : ses.model.sendTargets (id))
             {
@@ -2047,7 +2324,8 @@ private:
             return;
         }
         juce::String what = sectionName (k);
-        if (key != "eq") if (const auto* dm = mixer::findDyn (mixer::Model::text (&data, "mdl"))) what += U (" · ") + S (dm->name);
+        if (key != "eq") if (const auto* dm = mixer::findDyn (mixer::Model::text (&data, "mdl"))) what += U (" · ") + S (mixer::shown::name (dm->name));
+        if (mixer::Model::isPluginSlot (&data)) what += U (" · ") + S (mixer::Model::text (&data, "plugin/name"));
         m.addSectionHeader (what + U (" de ") + S (from));
         const auto ids = ses.model.stripIds();
         std::vector<int> chans, buses;
@@ -2089,13 +2367,13 @@ private:
         juce::PopupMenu m;
         const auto& lib = fxkit::catalog();                      // (els de la WING i els circuits de fxkit)
         std::vector<std::string> fams;
-        for (const auto& fm : lib) if (std::find (fams.begin(), fams.end(), fm.family) == fams.end()) fams.push_back (fm.family);
+        for (const auto& fm : lib) if (mixer::shown::fx (fm) && std::find (fams.begin(), fams.end(), fm.family) == fams.end()) fams.push_back (fm.family);
         for (const auto& f : fams)
         {
             juce::PopupMenu sub;
             for (size_t k = 0; k < lib.size(); ++k)
             {
-                if (lib[k].family != f) continue;
+                if (lib[k].family != f || ! mixer::shown::fx (lib[k])) continue;
                 sub.addItem ((int) k + 1, S (lib[k].code) + U ("  ·  ") + S (lib[k].name) + (! lib[k].emulated ? U ("  (encara no s'emula: passa el so)") : juce::String()));
             }
             m.addSubMenu (S (f), sub);
@@ -2135,13 +2413,16 @@ private:
 
     // "+ PLUGIN": la finestra amb la cerca, els fabricants i els plugins (PluginBrowser.h). Una sola; si ja és oberta,
     // passa a ser per a aquest canal.
-    void pluginMenu (int id)
+    // slot "gate" / "dyn": el plugin va en aquest lloc (en lloc del model de dinàmica), no als inserts
+    void pluginMenu (int id, const std::string& slot = {})
     {
         browser.reset();
-        browser = std::make_unique<PluginBrowserWindow> (U ("Afegeix un plugin  ·  ") + S (ses.model.name (id)), *ses.rack, *ses.settings,
-            [this, id] (const juce::PluginDescription& d)
+        const juce::String where = slot.empty() ? U ("Afegeix un plugin") : slot == "gate" ? U ("Plugin al GATE") : U ("Plugin a la DINÀMICA");
+        browser = std::make_unique<PluginBrowserWindow> (where + U ("  ·  ") + S (ses.model.name (id)), *ses.rack, *ses.settings,
+            [this, id, slot] (const juce::PluginDescription& d)
             {
-                ses.model.addInsert (id, PluginRack::fieldsFor (d));
+                if (slot.empty()) ses.model.addInsert (id, PluginRack::fieldsFor (d));
+                else ses.model.setDynPlugin (id, slot, PluginRack::fieldsFor (d));
                 ses.changed();
                 juce::MessageManager::callAsync ([this] { browser.reset(); });
             },
@@ -2197,6 +2478,13 @@ private:
             auto h = a.removeFromTop (26);
             if (head.size() >= 2) { head[0]->setBounds (h.removeFromLeft (70)); h.removeFromLeft (6); head[1]->setBounds (h); }
             a.removeFromTop (6);
+            if (gph.getParentComponent() == nullptr)                  // un plugin al lloc: el nom (obre la finestra), gran
+            {
+                if (! knobs.empty()) knobs[0]->setBounds (a.removeFromTop (40));
+                a.removeFromTop (4);
+                if (knobs.size() > 1) knobs[1]->setBounds (a.removeFromTop (40));
+                return;
+            }
             auto g = knobGrid (knobs, a, cols);
             g.removeFromRight (12);
             const int s = std::min (g.getWidth(), g.getHeight());
@@ -2217,18 +2505,27 @@ private:
                 gEqHead[1]->setBounds (h.removeFromRight (48));
             }
             a.removeFromTop (6);
-            const int nb = (int) gEq.size() / 4;
-            auto knobs = a.removeFromBottom (std::min (a.getHeight() / 2, 24 + 3 * 50));
+            // a baix: els botons de les bandes i els controls de la triada; la resta, el gràfic
+            auto ctl = a.removeFromBottom (std::min (a.getHeight() / 2, 66));
+            auto chips = a.removeFromBottom (22);
             eqGraph.setBounds (a.withTrimmedBottom (4));
-            if (nb > 0)
+            for (auto* c : gEqChips) { c->setBounds (chips.removeFromLeft (26).withTrimmedRight (3)); }
+            ctl.removeFromTop (4);
+            if (gEq.size() == 1) gEq[0]->setBounds (ctl);                       // (sense bandes: el text)
+            else if (! gEq.empty())
             {
-                const int w = knobs.getWidth() / nb;
-                for (int b = 0; b < nb; ++b)
+                // ON, DIN, AUTO i × d'amplada fixa; FORMA i PENDENT, desplegables (3 parts); FREQ, GUANY, Q, RANG i
+                // LLINDAR, potenciòmetres (2 parts)
+                auto btnW = [] (juce::Component* c) { return dynamic_cast<MToggle*> (c) != nullptr ? 44 : dynamic_cast<juce::TextButton*> (c) != nullptr ? 26 : 0; };
+                int units = 0, fixed = 0;
+                for (auto* c : gEq) { fixed += btnW (c); units += btnW (c) > 0 ? 0 : dynamic_cast<MChoice*> (c) != nullptr ? 3 : 2; }
+                const int u = std::max (0, ctl.getWidth() - fixed) / std::max (1, units);
+                for (auto* c : gEq)
                 {
-                    auto col = knobs.withX (knobs.getX() + b * w).withWidth (w).reduced (2, 0);
-                    gEq[(size_t) b * 4]->setBounds (col.removeFromTop (24));
-                    const int kh = col.getHeight() / 3;
-                    for (int k = 1; k < 4; ++k) gEq[(size_t) b * 4 + (size_t) k]->setBounds (col.removeFromTop (kh));
+                    const int bw = btnW (c);
+                    const int w = bw > 0 ? bw : dynamic_cast<MChoice*> (c) != nullptr ? 3 * u : 2 * u;
+                    auto cell = ctl.removeFromLeft (w).reduced (2, 0);
+                    c->setBounds (bw > 0 ? cell.withSizeKeepingCentre (cell.getWidth(), 24) : cell);
                 }
             }
         }
@@ -2310,7 +2607,13 @@ private:
     juce::Slider fader;
     DynGraph gateGraph, dynGraph;
     EqGraph eqGraph;
-    std::vector<m32::EqBand> eqBands;
+    struct EqDesign { mixer::pq::Sos s[mixer::pq::kMaxSos]; int n = 0; bool on = true; };
+    std::vector<EqDesign> eqDesign;                          // (les bandes, en biquads, per al gràfic; amb el guany d'ara)
+    std::vector<EqDesign> eqLo, eqHi;                        // (les dinàmiques: al guany de la banda i al guany + rang)
+    std::vector<float> eqLive;                               // (la variació d'ara de cada banda dinàmica, del motor)
+    double eqRate = 48000.0;
+    int eqSel = -1;                                          // la banda triada (els controls de sota)
+    std::vector<juce::Component*> gEqChips;
     m32::Biquad lcCurve, hcCurve;
     mixer::DynSlotCfg gateCfg, dynCfg;
     std::vector<std::unique_ptr<juce::Component>> comps;
@@ -2325,6 +2628,7 @@ private:
     std::string built, comboSig;
     float hold = 0, holdR = 0, inLevel = 0, dynGr = 0, gateGr = 0;
     bool updating = false;
+    static constexpr int kPlugPick = 9000, kPlugNow = 9001;      // (al desplegable del GATE / COMP: triar un plugin, el que hi ha)
     std::unique_ptr<PluginBrowserWindow> browser;              // (l'últim: es tanca abans que la resta)
 };
 
@@ -2533,6 +2837,7 @@ inline fxkit::ui::Binding fxBinding (Session& ses, int strip, const std::string&
     };
     auto base = [index] { return "ins/" + std::to_string (index()) + "/"; };
     fxkit::ui::Binding b;
+    b.showModel = [] (const fxkit::Info& i) { return mixer::shown::fx (i); };
     b.state = [&ses, strip, index] () -> const wing::JValue*
     {
         const int k = index();
@@ -2585,12 +2890,16 @@ public:
         // quants plugins (VST3 / AU) i efectes nostres hi ha encesos als inserts
         int plugs = 0, fx = 0;
         for (int id : ses.model.stripIds())
+        {
+            for (const char* sl : { "gate", "dyn" })                    // (un plugin al lloc GATE / COMP)
+                if (ses.model.getText (id, std::string (sl) + "/mdl") == mixer::kPluginModel && ses.model.getFlag (id, std::string (sl) + "/on")) ++plugs;
             for (int k = 0; k < ses.model.insertCount (id); ++k)
             {
                 const std::string p = "ins/" + std::to_string (k);
                 if (! ses.model.getFlag (id, p + "/on")) continue;
                 if (ses.model.getText (id, p + "/type") == "fx") ++fx; else ++plugs;
             }
+        }
         if (mix == mixMs && cardIn == inMs && cardOut == outMs && plugs == nPlugs && fx == nFx && buf == bufMs) return;
         bufMs = buf;
         mixMs = mix; inMs = cardIn; outMs = cardOut; nPlugs = plugs; nFx = fx;
@@ -2827,7 +3136,7 @@ public:
     bool moreThanOneInstanceAllowed() override
     {
         const auto p = getCommandLineParameters();
-        return p.contains ("--shot") || p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info") || p.contains ("--check-open") || p.contains ("--render");
+        return p.contains ("--shot") || p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info") || p.contains ("--check-open") || p.contains ("--render") || p.contains ("--params");
     }
 
     void initialise (const juce::String& cmd) override
@@ -2855,6 +3164,14 @@ public:
             setApplicationReturnValue (renderPlugin (args[rd + 1].unquoted(), args[rd + 2].unquoted(), args[rd + 3].unquoted(), sets) ? 0 : 1);
             quit(); return;
         }
+        // --render-batch "plugin" entrada.wav feines.txt: moltes sortides amb el plugin obert una sola vegada (renderBatch)
+        if (const int rb = args.indexOf ("--render-batch"); rb >= 0)
+        {
+            setApplicationReturnValue (renderBatch (args[rb + 1].unquoted(), args[rb + 2].unquoted(), args[rb + 3].unquoted()) ? 0 : 1);
+            quit(); return;
+        }
+        // --params "plugin": la llista dels paràmetres (per a --render)
+        if (const int pp = args.indexOf ("--params"); pp >= 0) { setApplicationReturnValue (listParams (args[pp + 1].unquoted()) ? 0 : 1); quit(); return; }
         if (const int co = args.indexOf ("--check-open"); co >= 0)
         {
             setApplicationReturnValue (checkOpen (args[co + 1].unquoted(), args[co + 2].getIntValue()) ? 0 : 1);
@@ -3071,7 +3388,13 @@ private:
         const int bus = m.addStrip (Kind::Bus, true), mtx = m.addStrip (Kind::Matrix, true);
         m.addSend (ids[1], bus, -6.0f); m.addSend (ids[2], bus, -3.0f); m.addSend (ids[0], mtx);
         m.setText (ids[1], "name", "Kick"); m.setText (ids[2], "name", "Caixa");
-        m.setFlag (ids[1], "dyn/on", true); m.setFlag (ids[1], "gate/on", true); m.setNum (ids[1], "eq/bands/1/g", 5);
+        m.setFlag (ids[1], "dyn/on", true); m.setFlag (ids[1], "gate/on", true);
+        // (la primera, la triada: una campana dinàmica, amb el llindar a mà)
+        m.addEqBand (ids[1], mixer::pq::Bell, 400, -2, 2, 12); m.addEqBand (ids[1], mixer::pq::LowCut, 60, 0, 1, 24);
+        m.addEqBand (ids[1], mixer::pq::Bell, 3500, 5, 1.2, 12); m.addEqBand (ids[1], mixer::pq::HighShelf, 9000, 3, 0.8, 12);
+        m.setNum (ids[1], "eq/bands/0/range", -6); m.setFlag (ids[1], "eq/bands/0/auto", false); m.setNum (ids[1], "eq/bands/0/thr", -24);
+        m.setNum (ids[1], "eq/bands/2/range", 4);
+        m.setFlag (ids[1], "eq/bands/0/dyn", true); m.setFlag (ids[1], "eq/bands/2/dyn", true);
         m.setFlag (ids[1], "lc/on", true);
         m.setDynModel (ids[2], "dyn", "LA2A-C"); m.setFlag (ids[2], "dyn/on", true);
         m.setNum (ids[3], "fdr", -12); m.setNum (ids[4], "pan", -60); m.setFlag (ids[5], "mute", true);
@@ -3116,6 +3439,12 @@ private:
             m.setDynModel (ids[3], "dyn", "WAVE"); m.setFlag (ids[3], "dyn/on", true); m.setNum (ids[3], "dyn/att", 60);
             m.setDynModel (ids[3], "gate", "SPLTD-C"); m.setFlag (ids[3], "gate/on", true); m.setNum (ids[3], "gate/sust", -40);
             s.publishNow(); s.selected = ids[3]; s.changed(); snap ("mixer_canal_wave");
+        }
+        {   // un plugin al GATE (abans de l'EQ) i un altre a la DINÀMICA (aquí no s'obren: no hi ha descripció)
+            m.setDynPlugin (ids[4], "gate", { { "uid", "shot-g" }, { "type", "plugin" }, { "name", "Pro-Q 3" }, { "maker", "FabFilter" }, { "format", "VST3" } });
+            m.setDynPlugin (ids[4], "dyn", { { "uid", "shot-d" }, { "type", "plugin" }, { "name", "UADx LA-2A Gray Compressor" }, { "maker", "Universal Audio" }, { "format", "VST3" } });
+            m.setFlag (ids[4], "gate/on", true); m.setFlag (ids[4], "dyn/on", true);
+            s.publishNow(); s.selected = ids[4]; s.changed(); snap ("mixer_canal_plugin_llocs");
         }
         v.setPage (2); snap ("mixer_es");
         {
@@ -3166,12 +3495,9 @@ private:
     }
 
     // Prova dels plugins: els AU d'Apple (sempre hi són al Mac). Escriu el resultat i torna si tot és correcte.
-    bool renderPlugin (const juce::String& name, const juce::String& inPath, const juce::String& outPath, const juce::StringArray& sets)
+    // Un plugin de la llista de l'app, obert per mesurar-lo (--render, --render-batch, --params)
+    std::unique_ptr<juce::AudioPluginInstance> openForMeasure (const juce::String& name, double fs)
     {
-        const auto cwd = juce::File::getCurrentWorkingDirectory();
-        juce::AudioFormatManager fm; fm.registerBasicFormats();
-        std::unique_ptr<juce::AudioFormatReader> rd (fm.createReaderFor (cwd.getChildFile (inPath)));
-        if (rd == nullptr) { std::printf ("No es pot llegir %s\n", inPath.toRawUTF8()); return false; }
         juce::PropertiesFile::Options po;
         po.applicationName = "Console Lab Mixer"; po.folderName = "Console Lab Mixer"; po.filenameSuffix = "settings";
         po.osxLibrarySubFolder = "Application Support";
@@ -3179,40 +3505,113 @@ private:
         juce::PropertiesFile tmp (juce::File::createTempFile ("settings"), juce::PropertiesFile::Options());
         PluginRack rack (tmp);
         if (auto xml = app.getXmlValue ("knownPlugins")) rack.known.recreateFromXml (*xml);
-        const double fs = rd->sampleRate;
         rack.setRate (fs);
         juce::PluginDescription d;                                           // (getTypes() torna una còpia: es copia)
         for (const auto& t : rack.known.getTypes()) if (t.name == name) { d = t; break; }
-        if (d.name.isEmpty()) { std::printf ("No hi ha \"%s\" a la llista de plugins de l'app\n", name.toRawUTF8()); return false; }
+        if (d.name.isEmpty()) { std::printf ("No hi ha \"%s\" a la llista de plugins de l'app\n", name.toRawUTF8()); return nullptr; }
         juce::String err, note;
         juce::PluginDescription used;
         auto inst = rack.createChecked (d, used, err, note);
-        if (inst == nullptr) { std::printf ("No s'obre: %s\n", err.toRawUTF8()); return false; }
-        if (note.isNotEmpty()) std::printf ("(%s)\n", note.toRawUTF8());
+        if (inst == nullptr) std::printf ("No s'obre: %s\n", err.toRawUTF8());
+        else if (note.isNotEmpty()) std::printf ("(%s)\n", note.toRawUTF8());
+        tmp.getFile().deleteFile();
+        return inst;
+    }
+    // "Nom=valor": el valor és el text del plugin ("50", "8.00 ms") o normalitzat ("n:0.5")
+    static bool applySets (juce::AudioPluginInstance& inst, const juce::StringArray& sets, bool verbose)
+    {
         for (const auto& kv : sets)
         {
             const juce::String key = kv.upToFirstOccurrenceOf ("=", false, false).trim(), val = kv.fromFirstOccurrenceOf ("=", false, false).trim();
             juce::AudioProcessorParameter* par = nullptr;
-            for (auto* p : inst->getParameters()) if (p->getName (100).trim() == key) { par = p; break; }
+            for (auto* p : inst.getParameters()) if (p->getName (100).trim() == key) { par = p; break; }
             if (par == nullptr) { std::printf ("No hi ha el paràmetre \"%s\"\n", key.toRawUTF8()); return false; }
             const float v = val.startsWith ("n:") ? val.substring (2).getFloatValue() : par->getValueForText (val);
             par->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, v));
-            std::printf ("  %s = %s\n", key.toRawUTF8(), par->getCurrentValueAsText().toRawUTF8());
+            if (verbose) std::printf ("  %s = %s\n", key.toRawUTF8(), par->getCurrentValueAsText().toRawUTF8());
         }
-        PluginInsert p (std::move (inst), fs);
-        const int n = (int) rd->lengthInSamples;
-        juce::AudioBuffer<float> buf (2, n);
-        rd->read (&buf, 0, n, 0, true, true);
-        if (rd->numChannels == 1) buf.copyFrom (1, 0, buf, 0, 0, n);
-        for (int off = 0; off < n; off += mixer::Engine::kChunk)
-            p.process (buf.getWritePointer (0, off), buf.getWritePointer (1, off), std::min (mixer::Engine::kChunk, n - off));
-        const juce::File out = cwd.getChildFile (outPath);
+        return true;
+    }
+    static bool writeWav (const juce::File& out, const juce::AudioBuffer<float>& buf, double fs)
+    {
         out.deleteFile();
         juce::WavAudioFormat wav;
         std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (new juce::FileOutputStream (out), fs, 2, 32, {}, 0));
-        if (w == nullptr) return false;
-        w->writeFromAudioSampleBuffer (buf, 0, n);
-        std::printf ("%s: %d mostres a %.0f Hz, latència %d mostres -> %s\n", used.name.toRawUTF8(), n, fs, p.latency(), out.getFullPathName().toRawUTF8());
+        return w != nullptr && w->writeFromAudioSampleBuffer (buf, 0, buf.getNumSamples());
+    }
+    static void renderThrough (PluginInsert& p, juce::AudioBuffer<float>& buf)
+    {
+        const int n = buf.getNumSamples();
+        for (int off = 0; off < n; off += mixer::Engine::kChunk)
+            p.process (buf.getWritePointer (0, off), buf.getWritePointer (1, off), std::min (mixer::Engine::kChunk, n - off));
+    }
+    bool readInput (const juce::String& inPath, juce::AudioBuffer<float>& buf, double& fs)
+    {
+        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> rd (fm.createReaderFor (juce::File::getCurrentWorkingDirectory().getChildFile (inPath)));
+        if (rd == nullptr) { std::printf ("No es pot llegir %s\n", inPath.toRawUTF8()); return false; }
+        fs = rd->sampleRate;
+        const int n = (int) rd->lengthInSamples;
+        buf.setSize (2, n);
+        rd->read (&buf, 0, n, 0, true, true);
+        if (rd->numChannels == 1) buf.copyFrom (1, 0, buf, 0, 0, n);
+        return true;
+    }
+
+    bool renderPlugin (const juce::String& name, const juce::String& inPath, const juce::String& outPath, const juce::StringArray& sets)
+    {
+        juce::AudioBuffer<float> buf; double fs = 0;
+        if (! readInput (inPath, buf, fs)) return false;
+        auto inst = openForMeasure (name, fs);
+        if (inst == nullptr || ! applySets (*inst, sets, true)) return false;
+        const juce::String used = inst->getName();
+        PluginInsert p (std::move (inst), fs);
+        renderThrough (p, buf);
+        const juce::File out = juce::File::getCurrentWorkingDirectory().getChildFile (outPath);
+        if (! writeWav (out, buf, fs)) return false;
+        std::printf ("%s: %d mostres a %.0f Hz, latència %d mostres -> %s\n", used.toRawUTF8(), buf.getNumSamples(), fs, p.latency(), out.getFullPathName().toRawUTF8());
+        return true;
+    }
+    // Moltes sortides d'una vegada: cada línia de feines.txt és "sortida.wav<TAB>Nom=valor<TAB>..." (la sortida, al costat
+    // de feines.txt). Abans de cada una, els paràmetres tornen als d'en obrir-lo i el plugin es buida (reset).
+    bool renderBatch (const juce::String& name, const juce::String& inPath, const juce::String& jobsPath)
+    {
+        juce::AudioBuffer<float> in; double fs = 0;
+        if (! readInput (inPath, in, fs)) return false;
+        auto inst = openForMeasure (name, fs);
+        if (inst == nullptr) return false;
+        std::vector<float> defaults;
+        for (auto* p : inst->getParameters()) defaults.push_back (p->getValue());
+        auto* raw = inst.get();
+        PluginInsert p (std::move (inst), fs);
+        const juce::File jobs = juce::File::getCurrentWorkingDirectory().getChildFile (jobsPath);
+        int done = 0;
+        for (const auto& line : juce::StringArray::fromLines (jobs.loadFileAsString()))
+        {
+            auto parts = juce::StringArray::fromTokens (line, "\t", "");
+            parts.removeEmptyStrings();
+            if (parts.isEmpty()) continue;
+            const juce::String out = parts[0];
+            parts.remove (0);
+            for (int i = 0; i < (int) defaults.size(); ++i) raw->getParameters()[i]->setValueNotifyingHost (defaults[(size_t) i]);
+            if (! applySets (*raw, parts, false)) return false;
+            raw->reset();
+            juce::AudioBuffer<float> buf (in);
+            renderThrough (p, buf);
+            if (! writeWav (jobs.getSiblingFile (out), buf, fs)) return false;
+            ++done;
+        }
+        std::printf ("%s: %d sortides a %.0f Hz (latència %d mostres)\n", raw->getName().toRawUTF8(), done, fs, p.latency());
+        return true;
+    }
+    // Els paràmetres d'un plugin: número, nom, valor (text i normalitzat), passos
+    bool listParams (const juce::String& name)
+    {
+        auto inst = openForMeasure (name, 48000.0);
+        if (inst == nullptr) return false;
+        int i = 0;
+        for (auto* p : inst->getParameters())
+            std::printf ("%3d  %-40s %-16s n:%.4f  passos %d\n", i++, p->getName (100).toRawUTF8(), p->getCurrentValueAsText().toRawUTF8(), p->getValue(), p->getNumSteps());
         return true;
     }
 
@@ -3419,6 +3818,35 @@ private:
                        U ("treure un plugin i desfer-ho: torna amb el seu estat (Delay Time ") + juce::String (got, 3) + ")");
             }
             else check (false, "AUDelay per desfer");
+        }
+        // un plugin al lloc GATE (abans de l'EQ): sona, la latència es compensa i l'estat es desa; copiar-lo en fa un altre
+        {
+            const int ch = ids[1];
+            m.clearOut (2);
+            m.setDynPlugin (ch, "gate", PluginRack::fieldsFor (limiter));
+            m.setFlag (ch, "gate/on", true);
+            s.publishNow(); s.engine.process (ip, 2, op, 3, N);        // (la latència del pla es publica quan sona)
+            const std::string gu = m.getText (ch, "gate/plugin/uid");
+            PluginInsert* g = s.rack->find (gu);
+            check (g != nullptr && s.engine.stripLatency (ch) == g->latency() && s.engine.latency() >= g->latency(),
+                   U ("AUPeakLimiter al GATE del canal 1: obert, amb la latència compensada (") + juce::String (g != nullptr ? g->latency() : -1) + U (" mostres)"));
+            if (g != nullptr && g->inst->getParameters().size() > 0)
+            {
+                g->inst->getParameters()[0]->setValueNotifyingHost (0.3f);
+                const float want = g->inst->getParameters()[0]->getValue();
+                s.rack->captureStates (m, ch);
+                const int ch4 = m.addStrip (Kind::Channel, false);
+                m.pasteSection (ch4, "gate", m.copySection (ch, "gate"));
+                s.publishNow();
+                PluginInsert* g4 = s.rack->find (m.getText (ch4, "gate/plugin/uid"));
+                const float got = g4 != nullptr ? g4->inst->getParameters()[0]->getValue() : -1.0f;
+                check (! m.getText (ch, "gate/plugin/state").empty() && g4 != nullptr && g4 != g && std::abs (got - want) < 1e-3f,
+                       U ("l'estat del plugin del GATE es desa; enganxar el GATE en obre un altre amb els mateixos paràmetres (") + juce::String (got, 3) + ")");
+            }
+            else check (false, "AUPeakLimiter amb paràmetres");
+            m.setDynModel (ch, "gate", "GATE");
+            s.publishNow(); s.engine.process (ip, 2, op, 3, N); s.engine.collect();
+            check (s.rack->find (gu) == nullptr, U ("un altre model al GATE tanca el plugin"));
         }
         std::printf (fails == 0 ? "TOT CORRECTE\n" : "HI HA ERRORS (%d)\n", fails);
         return fails == 0;

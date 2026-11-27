@@ -10,6 +10,8 @@ Sense JUCE: es prova amb `mixer_tests` (des de `tests/`). Fa servir el nucli cop
 | `MixerEngine.h` | El so: el pla (ordre i nivells del graf, retards), el processat de cada tira i el pas del pla al fil d'àudio |
 | `TaskPool.h` | Reparteix les tires d'un nivell entre fils (els nuclis), sense memòria nova ni bloquejos al fil d'àudio |
 | `FxInsert.h` | Els efectes de Console Lab com a inserts: `FxInsert` (una `fxkit::Unit` com a `InsertProcessor`) i `FxRack` (per uid) |
+| `ProEq.h` | L'EQ de les tires: una emulació de la FabFilter Pro-Q 3 (Zero Latency). `pq::Band` -> biquads (`design`), `magDb`, `tick`; les bandes dinàmiques (`Dynamics`); l'EQ sencera d'una tira (`Eq`) |
+| `Shown.h` | Quins models surten als menús de l'app (GATE, DINÀMICA, + EFECTE) i el nom sense "WING " |
 
 ## Les tires
 
@@ -26,13 +28,91 @@ ha); les tires noves van després de l'última de la seva mena, i les esborrades
 El color de cada tira (`color`: RRGGBB; `colour`, `setColour`) el tria l'usuari. Un número (les escenes d'abans) o
 "" vol dir cap. No toca el so (no és a `sig`).
 
-Cada tira: entrades (físiques i envios) → guany i fase → LO CUT / HI CUT → **GATE** → **EQ** (fins a 8 bandes, les de la
-M32: LCUT, LSHV, PEQ, VEQ, HSHV, HCUT) → **COMP** → inserts → *pre* → mute, fader, pan → *post* (sempre L/R).
+Cada tira: entrades (físiques i envios) → guany i fase → LO CUT / HI CUT → **GATE** → **EQ** (la Pro-Q 3: fins a 24
+bandes, també dinàmiques; vegeu "EQ") → **COMP** → inserts → *pre* → mute, fader, pan → *post* (sempre L/R).
 
 Els llocs GATE i COMP fan servir el processador propi de la WING (`wing::Engine::NativeChain`): qualsevol dels 32 models
 de `wingdyn/` o un circuit de Console Lab (LA-2A i 1176), amb les mateixes claus que a la WING. El Wave Designer
 (WAVE) i el Transient Designer (circuit) (SPLTD-C) els fa sonar `fxkit::dyn` (`DynSlotCfg::kit`; al motor, `gateK` i
 `dynK` en lloc del `NativeChain`): vegeu `fxkit/dyn/README.md`.
+
+**Un plugin al lloc GATE o COMP:** `"mdl": "PLUGIN"` i `"plugin": { ... }`, amb els camps d'un insert de plugin
+(`Model::setDynPlugin`; un altre model, `setDynModel`, el treu). `state()` el demana a l'`InsertResolver` amb
+`kGateSlot` / `kDynSlot` com a posició, i va a `DynSlotCfg::proc`. El motor el fa sonar al lloc (el GATE, abans de
+l'EQ), amb el mateix fos que els inserts quan s'encén o s'apaga (`faded`), i en compta la latència i la feina (com un
+insert). `Model::pluginPaths (id)` diu on són tots els plugins d'una tira (`"gate/plugin"`, `"dyn/plugin"`, `"ins/k"`):
+l'app hi copia l'estat (`PluginRack::captureStates`). Copiar-lo (`pasteSection`, `pasteStrip`) li dona un `uid` nou
+(`Model::freshUid`): és un altre plugin amb el mateix estat. El plugin no és a la signatura (`sig`): el seu estat no
+reconfigura la tira. Proves: "Un plugin al lloc GATE / COMP" i, amb un AU d'Apple, `--plugin-selftest`.
+
+## EQ (la FabFilter Pro-Q 3)
+
+`ProEq.h`, sense JUCE. A l'escena: `"eq": { "on", "bands": [ { "on", "shape", "f", "g", "q", "slope", "dyn", "range",
+"auto", "thr" } ] }`; `shape`: BELL, LSHV, LCUT, HSHV, HCUT, NOTCH, BP, TILT, FTILT; `slope` en dB/oct (0: Brickwall,
+només els talls); `range` (dB, ±30; 0: estàtica), `dyn` (la dinàmica encesa; per defecte, no: `isDynamic` vol `dyn` i un rang), `auto`
+(el llindar Auto) i `thr` (dBFS):
+vegeu "Bandes dinàmiques". Fins a 24 bandes (`addEqBand`, `removeEqBand`, `eqBandCount`). Les escenes d'abans (l'EQ de
+la M32: `"type"`) es converteixen en obrir-les i en enganxar una secció (`migrateEq`), amb el mateix so (la prova ho
+compara: 0,001 dB); `migrateEq` també posa les claus de la dinàmica que hi faltin (`dynKeys`: apagada, rang 0, Auto).
+
+**Com és la Pro-Q 3** (mesurada amb `--render-batch`: un impuls per unes 1.500 configuracions, a 48 i 96 kHz; les
+referències per a la prova, `tests/proq3_refs.h`, les fa `tools/proq3/referencies.py`):
+- **La Q** és √2 vegades la "de manual" (RBJ): Q 1 = Butterworth.
+- **Bell:** la campana RBJ analògica (Q/√2). El tall és l'inversa exacta del realç.
+- **Low / High Cut:** Butterworth d'ordre pendent/6. La Q multiplica la Q de la secció més ressonant (a fc: Q/√2).
+  **Brickwall:** un el·líptic d'ordre 12 (0,0255 dB d'arrissat, 90 dB), la vora a fc; no depèn de la Q.
+- **Low / High Shelf:** Butterworth de prestatgeria d'ordre pendent/6 (|H(w)|² = |H1(w^n)|², la meitat del guany a
+  f). La Q també multiplica la secció més ressonant, però amb una corba pròpia (`shelfQ`: Q 1 = 0,707, Q 3 = 1,18,
+  Q 20 = 2,89), que no depèn del guany.
+- **Tilt Shelf:** una High Shelf de 2G, de -G a +G.
+- **Notch / Band Pass:** un Butterworth d'ordre pendent/12 (amunt; 6 i 12 dB/oct: 1) passat a elimina-banda /
+  passa-banda (p = Q/√2 · (s + 1/s)).
+- **Flat Tilt:** una corba fixa (en Hz, no depèn de f), d'uns G/5 dB per octava, amb 0 dB a f: sis prestatgeries de
+  primer ordre ajustades a la Pro-Q (0,08 dB de ±3 a ±24 dB).
+- **El pas a digital** (el que fa que s'assembli a dalt de tot): cada secció de segon ordre és un biquad amb la
+  magnitud (|H|²) de l'analògica a cinc punts: DC, f0, (1 - 1/qc)·f0, (1 - 0,05/qc)·f0 (qc: la Q, entre 1,25 i 10) i
+  Nyquist, on hi posa el valor analògic de clamp(1,2·f0, 0,9·Ny, Ny) (les prestatgeries: el de Nyquist). És un sistema
+  lineal de 5×5 en la base φ0 = cos²(w/2), φ1 = sin²(w/2), φ2 = 4·φ0·φ1, i es factoritza a fase mínima. A la campana,
+  és exacte (0,000 dB). Els talls i el Notch tenen els zeros exactes ((1 - z⁻¹)², o al cercle a f) i ajusten la resta
+  a tres punts; les de primer ordre, a tres (DC, f0, 0,9·Ny); el Brickwall, la bilineal amb el pre-warp a fc. Si una
+  secció no surt (o la bilineal s'acosta més a l'analògica), la bilineal.
+
+**L'error que queda** (prova "EQ: la FabFilter Pro-Q 3", 431 bandes): campana 0,002 dB; la resta, fins a fs/10, menys
+de 0,6 dB; més amunt, fins a ~5 dB en els casos extrems (a 48 kHz, talls i Notch de Q 0,2 a 10 kHz). Les campanes amb
+pendent de la Pro-Q (el paràmetre hi és, però la interfície no l'ensenya) i els modes Natural / Linear Phase no hi són.
+
+### Bandes dinàmiques (`pq::Dynamics`)
+
+Com la Pro-Q 3: "Dynamic Range", "Dynamics Enabled", "Threshold" (o Auto). Només les formes amb guany (`hasGain`: Bell,
+Low / High Shelf, Tilt Shelf, Flat Tilt; als talls, el Notch i el Band Pass el rang no hi fa res, com a la Pro-Q). El
+guany de la banda va de `g` a `g + range` segons el nivell. Mesurat amb `--render-batch` (unes 400 configuracions; les
+referències de la prova, `tests/proq3_dyn_refs.h`, les fa `tools/proq3/dinamica.py`):
+- **El detector:** cada banda escolta l'entrada de l'EQ (no la sortida: no depèn del guany de la banda), els dos
+  canals lligats (el més alt). Un filtre d'estat variable de 2n ordre (bilineal amb pre-warp a f, com el de la Pro-Q)
+  amb Q_d = 1,0607·q (= 1,5 · la Q de RBJ): passa-banda de guany 1 (Bell, Tilt, Flat Tilt amb q 1), passa-baix (Low
+  Shelf) o passa-alt (High Shelf); el pendent no hi compta. El nivell és el pic, amb un hold de mig període de la
+  freqüència més baixa que passa (la vora de -3 dB; com a mínim 2,5 ms) i després baixa de pressa.
+- **La corba:** per sobre del llindar, la sortida de la banda es queda al llindar (1:1: guany = llindar - nivell) fins
+  al rang; a l'entrada, una rodilla quadràtica d'amplada W = 3 + 7·rang²/150 + B. B (0 - 15 dB) són 3 dB per cada octava
+  que abasta la banda per sobre de 2,95: a la campana, entre els punts a -9,9 dB del passa-banda del detector (per
+  dalt, fins a 29,4 kHz); Low Shelf 3·log2(f/159), High Shelf 3·log2(3730/f) (no depenen de la Q); Tilt, 0. Rang
+  positiu: el mateix, girat. Amb la Pro-Q, 0,02 dB (campana) i 0,1 dB (prestatgeries).
+- **El llindar Auto:** max(P, -40 dBFS) - |rang|; P són els pics detectats (pugen de cop i baixen 1,8 dB/s). El rang
+  sencer, als pics més forts d'ara. Amb la Pro-Q, 0,15 dB rms.
+- **Els temps**, sobre el guany (en dB): l'atac depèn de f i de la Q (taula a 100 Hz - 10 kHz i Q 0,1 - 4, de 0,3 a
+  11 ms: més lent amb Q baixa i a baix); l'alliberament en dues etapes: una lenta (es carrega en 47,5 ms, torna en
+  242,5 ms) i la sortida, que hi va en 55 ms. Després d'una reducció llarga, en S; després d'una de curta (que no ha
+  carregat la lenta), més de pressa. Igual a totes les freqüències. Amb la Pro-Q, 0,07 dB rms.
+- No hi ha el sidechain extern de la Pro-Q.
+
+**`pq::Eq`** (al motor i a les proves): totes les seccions en cascada (double, transposada II) i la dinàmica de les
+bandes dinàmiques. `configure` (al fil d'àudio, quan canvia `sig`; sense memòria nova) fa els biquads de totes les
+bandes enceses; moure una banda no esborra l'estat de les seccions (sense clics), ni el de la dinàmica si continua sent
+dinàmica amb la mateixa forma. `process` va a trossos de 16 mostres quan hi ha bandes dinàmiques: el detector de cada
+una, i si el guany s'ha mogut més de 0,01 dB, els biquads de la banda es refan (`design`). Cost: 24 campanes dinàmiques
+en estèreo, un 3 % d'un nucli; 24 prestatgeries de 48 dB/oct, un 9 % (la mateixa EQ estàtica, un 0,2 %).
+
+**Al motor:** `StripDsp::eq` (`pq::Eq`); `Meters::eqDyn` porta la variació d'ara (dB) de cada banda, per al gràfic.
 
 ## Envios (graf lliure)
 
@@ -128,7 +208,8 @@ ratolí premut). Un plugin tret guarda el seu últim estat (`PluginRack::closedS
 ## Copiar i enganxar seccions
 
 `copySection` / `pasteSection` (`"gate"`, `"eq"`, `"dyn"`): tota la secció (model, ON, valors). `pasteSection` no
-enganxa el que no és vàlid (un model de dinàmica que no existeix, una EQ sense bandes) i omple els valors que hi faltin.
+enganxa el que no és vàlid (un model de dinàmica que no existeix, una EQ sense la llista de bandes) i omple els valors
+que hi faltin. Un GATE / COMP amb plugin s'enganxa amb un `uid` nou; una EQ d'abans es converteix (`migrateEq`).
 L'app la passa pel porta-retalls del Mac en JSON (`consolelab.mixer.section`).
 
 Una tira sencera: `copyStrip` (el JSON de la tira) i `pasteStrip (id, tira, mòduls, newUid)`. Els mòduls es sumen
