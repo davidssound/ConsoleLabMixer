@@ -2572,19 +2572,37 @@ public:
     {
         const double fs = ses.engine.sampleRate();
         const double mix = fs > 0 ? 1000.0 * ses.engine.latency() / fs : 0.0;
-        double cardIn = -1.0, cardOut = -1.0;
+        double cardIn = -1.0, cardOut = -1.0, buf = 0.0;
+        juce::String dev;
         if (auto* d = ses.dm.getCurrentAudioDevice())
             if (const double r = d->getCurrentSampleRate(); r > 0)
             {
                 cardIn = 1000.0 * d->getInputLatencyInSamples() / r;
                 cardOut = 1000.0 * d->getOutputLatencyInSamples() / r;
+                buf = 1000.0 * d->getCurrentBufferSizeSamples() / r;
+                dev = d->getName();
             }
-        if (mix == mixMs && cardIn == inMs && cardOut == outMs) return;
-        mixMs = mix; inMs = cardIn; outMs = cardOut;
-        setTooltip (cardIn < 0.0 ? U ("Sense targeta. Mesclador (plugins i compensació): ") + latui::text (mixMs)
-                                 : U ("De l'entrada a la sortida: ") + latui::text (total()) + U ("\nTargeta: entrada ") + latui::text (inMs)
-                                       + U (" + sortida ") + latui::text (outMs) + U (" (amb el buffer)\nMesclador (plugins, 1176 i compensació): ")
-                                       + latui::text (mixMs));
+        // quants plugins (VST3 / AU) i efectes nostres hi ha encesos als inserts
+        int plugs = 0, fx = 0;
+        for (int id : ses.model.stripIds())
+            for (int k = 0; k < ses.model.insertCount (id); ++k)
+            {
+                const std::string p = "ins/" + std::to_string (k);
+                if (! ses.model.getFlag (id, p + "/on")) continue;
+                if (ses.model.getText (id, p + "/type") == "fx") ++fx; else ++plugs;
+            }
+        if (mix == mixMs && cardIn == inMs && cardOut == outMs && plugs == nPlugs && fx == nFx && buf == bufMs) return;
+        bufMs = buf;
+        mixMs = mix; inMs = cardIn; outMs = cardOut; nPlugs = plugs; nFx = fx;
+        const juce::String inserts = juce::String (plugs) + (plugs == 1 ? U (" plugin") : U (" plugins")) + U (" (VST3 / AU) i ")
+                                     + juce::String (fx) + (fx == 1 ? U (" efecte nostre") : U (" efectes nostres")) + U (" encesos als inserts");
+        setTooltip (cardIn < 0.0 ? U ("Sense targeta. Mesclador (plugins i compensació): ") + latui::text (mixMs) + "\n" + inserts
+                                 : U ("De l'entrada a la sortida: ") + latui::text (total()) + U ("\nTargeta (") + dev + U ("): entrada ") + latui::text (inMs)
+                                       + U (" + sortida ") + latui::text (outMs) + U (" (cadascuna: el buffer, ") + latui::text (bufMs)
+                                       + U (", i la del dispositiu, tal com la diu el driver: entrada ") + latui::text (std::max (0.0, inMs - bufMs))
+                                       + U (", sortida ") + latui::text (std::max (0.0, outMs - bufMs))
+                                       + U (")\nMesclador (plugins, efectes amb latència i compensació, fins a les sortides i el monitor): ")
+                                       + latui::text (mixMs) + "\n" + inserts);
         repaint();
     }
     void paint (juce::Graphics& g) override
@@ -2602,9 +2620,14 @@ public:
         g.setFont (font (13.0f, true));
         g.drawText (latui::text (main), top, juce::Justification::centredRight);
         // a sota, de què surt: la targeta (entrada + sortida, amb el buffer) i el mesclador
-        g.setColour (latui::colour (mixMs));
+        // (els plugins i efectes encesos i la latència que hi afegeixen; "sense plugins" si no n'hi ha cap)
+        const int n = nPlugs + nFx;
+        g.setColour (latui::colour (n == 0 ? -1.0 : mixMs));
         g.setFont (font (10.0f, mixMs > latui::kRedMs));
-        g.drawText (U ("plugins ") + latui::text (mixMs), a, juce::Justification::centredRight);
+        const juce::String what = n > 0 ? juce::String (n) + (n == 1 ? U (" plugin · ") : U (" plugins · ")) + latui::text (mixMs)
+                                : mixMs >= 0.05 ? U ("mesclador ") + latui::text (mixMs)          // (el 1176 (circuit) d'un lloc de dinàmica)
+                                : U ("sense plugins");
+        g.drawText (what, a, juce::Justification::centredRight);
         const double card = inMs < 0.0 ? -1.0 : inMs + outMs;
         g.setColour (latui::colour (card));
         g.setFont (font (10.0f, card > latui::kRedMs));
@@ -2614,7 +2637,8 @@ public:
 private:
     double total() const { return inMs + outMs + mixMs; }
     Session& ses;
-    double mixMs = -1.0, inMs = -2.0, outMs = -2.0;
+    double mixMs = -1.0, inMs = -2.0, outMs = -2.0, bufMs = -1.0;
+    int nPlugs = -1, nFx = -1;
 };
 
 class MonitorBar : public juce::Component

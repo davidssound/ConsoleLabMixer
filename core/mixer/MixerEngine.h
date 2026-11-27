@@ -242,6 +242,7 @@ public:
             PlanOut po;
             po.phys = o.phys; po.src = -1; po.side = std::clamp (o.side, 0, 1);
             p->outs.push_back (po);
+            p->latency = std::max (p->latency, monT);   // (el monitor també surt per la targeta: compta a la latència)
         }
 
         // El que ja no hi és surt del registre (el pla vell en guarda una còpia fins que es retira)

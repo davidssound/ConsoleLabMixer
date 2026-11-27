@@ -589,6 +589,14 @@ int main()
         CHECK (pl2 == 110 && pm2 == 110 && near (v2, 2.0, 1e-4) && e.latency() == 100,
                "solos del canal 1 (100 mostres de latència) i 2: arriben junts (pic a %d, %.3f) i el main no canvia de latència", pm2, v2);
         (void) v;
+        // Si només surt el monitor (el main no va a cap sortida), la latència és la del monitor
+        m.clearSolo();
+        m.clearOut (0); m.clearOut (1);
+        e.publish (m.state (res)); c.run (e);
+        const int onlyMon = e.latency();
+        m.clearOut (2);
+        e.publish (m.state (res)); c.run (e);
+        CHECK (onlyMon == 100 && e.latency() == 0, "només el monitor a la targeta: la latència és la seva (%d mostres; sense cap sortida, %d)", onlyMon, e.latency());
     }
 
     std::printf ("--- fxkit: cada efecte com un plugin ---\n");

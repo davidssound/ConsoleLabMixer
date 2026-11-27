@@ -62,7 +62,9 @@ igual als dos costats (0 dB); una d'estèreo, L a L i R a R. Després: MONO, el 
 
 Cada tira en té una (el 1176 (circuit): 31 mostres; els plugins: la que diuen). El motor calcula quan arriba el senyal
 a cada tira i retarda cada envio (i les entrades físiques d'una tira que també rep envios) perquè tot arribi alineat.
-Les sortides físiques s'alineen al senyal que arriba més tard (`Engine::latency()`). La de cada tira a l'últim pla:
+Les sortides físiques s'alineen al senyal que arriba més tard. `Engine::latency()` és la més gran de les sortides: les
+de les tires i, si el monitor surt per alguna sortida, la del monitor (si només surt el monitor, com amb uns cascos,
+és la seva). La de cada tira a l'últim pla:
 `Engine::stripLatency (id)` (la interfície la mostra a la caixa INSERTS).
 
 **Sense talls quan la latència canvia.** Abans, un retard que passava de 0 a L començava buit (L mostres de silenci a

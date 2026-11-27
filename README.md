@@ -130,8 +130,14 @@ els circuits del LA-2A i el 1176).
   a obrir en engegar. Configuració → Targeta de so.
 - **LATÈNCIA** a la barra de dalt: el total de l'entrada a la sortida i, a sota, de què surt: **targeta** (entrada i
   sortida, cadascuna amb el buffer, la latència que diu el dispositiu i el marge de seguretat; amb una targeta
-  d'entrada i una altra de sortida, JUCE hi afegeix un buffer per sincronitzar-les) i **plugins** (el mesclador:
-  plugins, 1176 i compensació). En vermell si passa de 10 ms. Deixant-hi el ratolí a sobre, el detall.
+  d'entrada i una altra de sortida, JUCE hi afegeix un buffer per sincronitzar-les) i **plugins**: quants plugins i
+  efectes nostres hi ha encesos als inserts i la latència que hi afegeix el mesclador (plugins, efectes amb latència,
+  1176 i compensació, fins a les sortides i el monitor), p. ex. "3 plugins · 1,2 ms". Si no n'hi ha cap, "sense
+  plugins" (o "mesclador ..." si la latència ve d'un 1176 (circuit) d'un lloc de dinàmica). En vermell si passa de
+  10 ms. Deixant-hi el ratolí a sobre, el detall: el nom de la targeta i, de l'entrada i de la sortida, quant és el
+  buffer i quant el dispositiu (el que diu el driver). Un dispositiu virtual que corregeix els altaveus o els cascos
+  (SoundID Reference, p. ex.) hi suma la latència del seu filtre, i encara la de la targeta real per on surt, que no es
+  veu des d'aquí.
   `"Console Lab Mixer" --latency-info` diu la de la targeta de la configuració.
 - **CPU** a la barra de dalt: ÀUDIO (de mitjana), BUFFER (el bloc més lent: al 100 % hi ha un tall), INTERF. (la
   interfície) i els talls.
@@ -192,6 +198,7 @@ fxkit/               els efectes com a plugins (so, pantalla, finestra), compart
 ui/                  aspecte de la WING (WingLook.h), gràfics d'EQ i de dinàmica (Graphs.*), CPU (CpuMeter.h)
 tests/mixer_tests.cpp
 tools/               actualitza_nucli.sh i nucli.txt
+resources/           la icona de l'app (icona.png; la dibuixa icona.py: python3 resources/icona.py)
 ```
 
 ## Pendent

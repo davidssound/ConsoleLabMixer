@@ -54,6 +54,7 @@ fxkit/                 els efectes com a plugins, compartit amb M32Emu: FxUnit.h
 ui/                    WingLook.h (colors, caixes, mesuradors, fader de la WING), Graphs.h/.cpp (Knob, EqGraph,
                        DynGraph), M32LookAndFeel.h, CpuMeter.h (ÀUDIO, BUFFER, INTERF.)
 tests/mixer_tests.cpp  les proves del nucli
+resources/             icona.png (la icona de l'app, ICON_BIG del CMakeLists) i icona.py (la dibuixa, amb PIL)
 ```
 
 ## Proves que han de passar sempre
