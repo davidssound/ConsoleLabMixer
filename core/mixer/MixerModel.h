@@ -22,9 +22,11 @@
 //     "outs": [ { "phys": 0, "strip": 9, "tap": "post", "side": "L" } ],  sortides físiques (0 = la 1; strip -2: el monitor)
 //     "mon": { "src": 1, "lvl": 0, "dim": false, "dimDb": -20, "mono": false, "excl": false,
 //              "chTap": "pre", "busTap": "post" },          el monitor: la font sense solo, i PFL / AFL dels solos
-//     "allOrder": [ 3, 9, 1, ... ] }                         l'ordre de CANALS -> TOTS (lliure: canals i busos barrejats)
+//     "allOrder": [ 3, 9, 1, ... ],                          l'ordre de CANALS -> TOTS (lliure: canals i busos barrejats)
+//     "rec": { "src": [ { "strip": 9, "tap": "post" } ] } }  el que es grava (recSources; sense: el primer main)
 //
-// "color": el color que tria l'usuari (RRGGBB); un número (les escenes d'abans) o "": cap.
+// "color": el color que tria l'usuari (RRGGBB); un número (les escenes d'abans) o "": cap. "colorStrong": FORT (el
+// tenyit es veu més; per defecte, no).
 //
 // Els SOLO no són de l'escena (no es desen ni compten com a canvi): el model els guarda a part (soloed()).
 //
@@ -317,6 +319,40 @@ public:
         changed();
     }
 
+    // ---- Gravar: les fonts (tira i presa; "rec": { "src": [ { "strip": 1, "tap": "post" } ] }). Una escena sense:
+    // el primer main, post-fader. No toca el so (el motor les rep a part: Engine::setRecord). -------------------
+    struct RecSource { int strip = 0; int tap = TapPost; };
+    std::vector<RecSource> recSources() const
+    {
+        std::vector<RecSource> v;
+        const JValue* src = node (&root, "rec/src");
+        if (src == nullptr || src->type != JValue::Array)
+        {
+            for (int id : stripIds()) if (kind (id) == Kind::Main) { v.push_back ({ id, TapPost }); break; }
+            return v;
+        }
+        for (const auto& e : src->items)
+        {
+            const int id = (int) num (&e, "strip", -1);
+            if (strip (id) != nullptr) v.push_back ({ id, tapOf (text (&e, "tap")) });
+        }
+        return v;
+    }
+    void setRecSources (const std::vector<RecSource>& v)
+    {
+        JValue* r = root.child ("rec");
+        if (r == nullptr || r->type != JValue::Object) { r = root.make ("rec"); r->type = JValue::Object; r->members.clear(); }
+        JValue& a = arr (*r, "src");
+        a.items.clear();
+        for (const auto& x : v)
+        {
+            JValue e; e.type = JValue::Object;
+            e.make ("strip")->setNumber (x.strip); e.make ("tap")->setString (tapKey (x.tap));
+            a.items.push_back (e);
+        }
+        changed();
+    }
+
     // ---- L'ordre de CANALS -> TOTS: lliure (canals, busos, mains i matrius barrejats) ----------------------
     // És a part de l'ordre del model (que va sempre per grups) i només és per mostrar-les. Si no n'hi ha cap, és el del
     // model. Les tires que no hi són (noves) van després de l'última de la seva mena.
@@ -367,6 +403,8 @@ public:
         return v != nullptr && v->type == JValue::String && v->str().size() == 6 ? v->str() : std::string();
     }
     void setColour (int id, const std::string& rrggbb) { setText (id, "color", rrggbb); }
+    bool colourStrong (int id) const { return getFlag (id, "colorStrong"); }
+    void setColourStrong (int id, bool on) { setFlag (id, "colorStrong", on); }
 
     // ---- Busos: com hi arriben els envios (PRE, POST o SUBGRUP) -----------------------------------------
     // TapPre, TapPost o -1 = subgrup
@@ -537,7 +575,7 @@ public:
                 ++done;
             }
         if (mods & ModFader) copyKeys ({ "fdr", "pan", "mute" });
-        if (mods & ModName)  copyKeys ({ "name", "color" });
+        if (mods & ModName)  copyKeys ({ "name", "color", "colorStrong" });
         if (done > 0) changed();
         return done;
     }
@@ -742,7 +780,7 @@ public:
             // el que canvia el processat: tot menys els envios, el nom, el color, el fader, el pan, el mute i els inserts
             // (els plugins i els efectes es configuren sols; el motor llegeix la llista de c.ins a cada pla)
             JValue sig = x;
-            for (const char* k : { "sends", "name", "color", "fdr", "pan", "mute", "ins" })
+            for (const char* k : { "sends", "name", "color", "colorStrong", "fdr", "pan", "mute", "ins" })
                 sig.members.erase (std::remove_if (sig.members.begin(), sig.members.end(), [k] (const auto& m) { return m.first == k; }), sig.members.end());
             for (const char* sl : { "gate", "dyn" })                // (el plugin d'un lloc també es configura sol)
                 if (JValue* g = sig.child (sl))

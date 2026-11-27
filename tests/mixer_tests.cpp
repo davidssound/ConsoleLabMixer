@@ -186,6 +186,16 @@ int main()
             Model o4;
             o4.load ("{\"type\":\"consolelab.mixer\",\"strips\":[{\"id\":1,\"kind\":\"ch\",\"color\":2}],\"outs\":[]}");
             CHECK (o4.colour (1).empty(), "les escenes d'abans (color amb un número): sense color");
+            // FORT: es desa, s'enganxa amb el nom i no reconfigura la tira
+            const std::string sigBefore = o.state().strips[(size_t) o.indexOf (v[1])].sig;
+            const bool was = o.colourStrong (v[1]);
+            o.setColourStrong (v[1], true);
+            Model o5;
+            o5.load (o.save());
+            o5.pasteStrip (v[3], o5.copyStrip (v[1]), Model::ModName, [] { return std::string ("u"); });
+            CHECK (! was && o5.colourStrong (v[1]) && o5.colourStrong (v[3]) && o5.colour (v[3]) == "E0412B"
+                       && o.state().strips[(size_t) o.indexOf (v[1])].sig == sigBefore,
+                   "FORT (colorStrong): per defecte no; es desa, s'enganxa amb el nom i el color, i no reconfigura la tira");
         }
         // desfer: una foto de l'escena i tornar-hi (els solos es queden)
         {
@@ -367,6 +377,79 @@ int main()
                 CHECK (std::abs (t - att) < 0.05 * att + 0.05, "%s ATTACK %.0f ms: recupera dos terços (de %.0f dB a %.1f dB) en %.2f ms",
                        mdl, att, closed, closed * std::exp (-1.0), t);
             }
+    }
+
+    std::printf ("--- Gravar: unes preses de tires, alineades entre elles ---\n");
+    {
+        Model m; m.newScene (2);
+        const auto ids = mainFirst (m);
+        const auto def = m.recSources();
+        m.setRecSources ({ { ids[1], TapInput }, { ids[2], TapPre }, { ids[0], TapPost } });
+        Model r; r.load (m.save());
+        r.removeStrip (ids[2]);
+        const auto v = r.recSources();
+        CHECK (def.size() == 1 && def[0].strip == ids[0] && def[0].tap == TapPost && v.size() == 2 && v[0].strip == ids[1] && v[0].tap == TapInput && v[1].strip == ids[0],
+               "les fonts són de l'escena (per defecte, el main post-fader); es desen; una tira esborrada ja no hi és");
+    }
+    {
+        Model m; m.newScene (2);
+        const auto ids = mainFirst (m);
+        const int mainId = ids[0], ch1 = ids[1], ch2 = ids[2];
+        auto& ins = *Model::node (m.strip (ch1), "ins");
+        wing::JValue slot; slot.type = wing::JValue::Object; slot.make ("type")->setString ("test");
+        ins.items.push_back (slot);
+        auto fake = std::make_shared<FakeInsert> (100, 1.0f);       // (el canal 1 arriba 100 mostres tard)
+        InsertResolver res = [&] (int id, int k, const wing::JValue&) -> std::shared_ptr<InsertProcessor> { return id == ch1 && k == 0 ? fake : nullptr; };
+        struct Sink : Engine::RecordSink
+        {
+            std::vector<float> L[4], R[4];
+            int monoBlocks[4] {};
+            void record (int k, const float* l, const float* r, int n) override
+            {
+                L[k].insert (L[k].end(), l, l + n);
+                if (r != nullptr) R[k].insert (R[k].end(), r, r + n); else ++monoBlocks[k];
+            }
+        } sink;
+        Engine e; e.prepare (48000);
+        e.setRecord ({ { mainId, TapPost }, { ch1, TapPre }, { ch2, TapInput }, { 999, TapPost } });   // (999: no hi és)
+        e.publish (m.state (res));
+        Card c (256, 2, 2);
+        c.run (e);                                                 // (una tira nova entra amb una rampa curta)
+        e.setRecordSink (&sink);
+        c.in[0][10] = 1.0f; c.in[1][10] = 1.0f;
+        for (int b = 0; b < 3; ++b) { c.run (e); c.in[0][10] = c.in[1][10] = 0.0f; }
+        e.setRecordSink (nullptr);
+        c.run (e);
+        auto peakAt = [] (const std::vector<float>& x) { int k = 0; for (int i = 0; i < (int) x.size(); ++i) if (std::abs (x[(size_t) i]) > std::abs (x[(size_t) k])) k = i; return k; };
+        const int pm = peakAt (sink.L[0]), p1 = peakAt (sink.L[1]), p2 = peakAt (sink.L[2]);
+        CHECK (sink.L[0].size() == 768 && sink.R[0].size() == 768 && sink.monoBlocks[2] == 3 && sink.R[2].empty() && sink.L[3].empty() && e.recordMono (2) && ! e.recordMono (0),
+               "el sink rep les fonts (768 mostres en 3 blocs; l'entrada d'un canal mono, en mono; una tira que no hi és, res); setRecordSink (nullptr) para");
+        CHECK (pm == p1 && p1 == p2 && pm >= 110 && std::abs (sink.L[2][(size_t) p2] - 1.0f) < 1e-6,
+               "alineades: l'impuls surt a la mateixa mostra al main, al PRE del canal 1 (+100 de latència) i a l'entrada del canal 2 (%d, %d, %d)", pm, p1, p2);
+        // engegar i parar mentre sona (un altre fil): quan setRecordSink torna, el sink vell ja no rep res
+        {
+            struct Owned : Engine::RecordSink
+            {
+                std::atomic<bool> alive { true };
+                std::atomic<int> late { 0 }, got { 0 };
+                void record (int, const float*, const float*, int) override { if (! alive.load()) ++late; ++got; }
+            };
+            std::atomic<bool> run { true };
+            std::thread audio ([&] { Card cc (256, 2, 2); while (run.load()) cc.run (e); });
+            int late = 0, got = 0;
+            for (int k = 0; k < 300; ++k)
+            {
+                auto o = std::make_unique<Owned>();
+                e.setRecordSink (o.get());
+                std::this_thread::sleep_for (std::chrono::microseconds (200));
+                e.setRecordSink (nullptr);
+                o->alive = false;                              // (des d'ara, rebre res seria un error)
+                std::this_thread::sleep_for (std::chrono::microseconds (50));
+                late += o->late.load(); got += o->got.load();
+            }
+            run = false; audio.join();
+            CHECK (late == 0 && got > 0, "300 vegades engegar i parar mentre sona: el sink vell no rep res després de setRecordSink (%d trossos rebuts)", got);
+        }
     }
 
     std::printf ("--- Latència: envios i sortides alineats ---\n");

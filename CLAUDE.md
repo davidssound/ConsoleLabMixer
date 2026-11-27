@@ -38,6 +38,8 @@ src/MixerMain.cpp      l'app: Session (model, motor, TaskPool, targeta, PluginRa
 src/PluginRack.h       plugins VST3 / AU: PluginInsert (mixer::InsertProcessor), estat a l'escena, latència, finestres;
                        createChecked (Waves: el primer s'obre malament; es torna a obrir i es comprova el nom), --check-open
 src/PluginScan.h       Configuració → Cerca plugins...: al fil de missatges, un fitxer cada vegada (Waves no es deixa obrir des d'un altre fil), diu per on va; --scan-test
+src/MultiCard.h/.cpp   diverses targetes a la vegada: un agregat privat de CoreAudio (Mac); Configuració -> Targetes de so
+                       (CardsPanel, a MixerMain.cpp), Session::setCards; --multicard-test
 src/PluginBrowser.h    "+ PLUGIN": finestra per triar plugin (cerca, fabricants, plugins, ★ Recents; latència: latui, PluginRack::latencyMs / measureLatency, "pluginLatency" a la configuració)
 core/mixer/            MixerModel.h (escena JSON .clmix: canals, envios sense bucles, sortides, inserts, ordre),
                        MixerEngine.h (pla: ordre i nivells del graf, latències; processat de cada canal; pas sense
@@ -66,6 +68,8 @@ resources/             icona.png (la icona de l'app, ICON_BIG del CMakeLists) i 
 |---|---|
 | `mixer_tests` (des de `tests/`) | Model, so, dinàmica, latència, paral·lel = sèrie bit a bit, canvis mentre sona. "TOT CORRECTE" |
 | `"Console Lab Mixer" --plugin-selftest` | Plugins: AUPeakLimiter i AUDelay d'Apple (so, latència compensada, estat, treure'n un). "TOT CORRECTE" |
+| `"Console Lab Mixer" --record-test` | Gravar: 1 s del main i de l'entrada d'un canal a WAV, sense targeta. "TOT CORRECTE" |
+| `"Console Lab Mixer" --multicard-test` | Diverses targetes: l'agregat amb dues targetes del Mac, obert i sonant. "TOT CORRECTE" (cal tenir-ne dues) |
 
 Captures per revisar el disseny: `"Console Lab Mixer" --shot carpeta` (es poden fer amb el mesclador obert).
 Fils: després de tocar MixerEngine o TaskPool, passa també `mixer_tests` amb `-fsanitize=thread` (ha de sortir net).
@@ -100,7 +104,9 @@ Auto mesurats; ⌘ + arrossegar al gràfic), un plugin VST3 / AU als llocs GATE 
 només amb els que tenim fets (Shown.h; sense "WING" al nom), PSA-1 (circuit) a + EFECTE (fxkit/circuits: el model de Python del David,
 fidel), RACKAMP com l'AP SansAmp Rack (el circuit de la PSA-1 ajustat; res del GTR), els circuits de dinàmica (LA-2A,
 1176, Transient Designer) també com a efectes d'insert, Wave Designer amb so (calibrat amb el Smack Attack) i Transient Designer (circuit) als
-llocs GATE / COMP (fxkit/dyn), --render (fer passar un WAV per un plugin, per mesurar).
+llocs GATE / COMP (fxkit/dyn), --render (fer passar un WAV per un plugin, per mesurar), colors matisats i FORT
+(colorStrong), diverses targetes a la vegada (agregat de CoreAudio: MultiCard), gravar (● GRAVA, ⌘R, Arxiu ->
+Gravació...: fonts de l'escena "rec", alineades; Engine::setRecord / RecordSink, Session::Recorder; --record-test).
 
 Pendent: DCA, enllaç de faders, escenes amb noms, que M32Emu adopti fxkit (`fxkit/PER_A_M32EMU.md`), efectes de la M32
 als inserts (com a unitats de fxkit), proves amb UAD i Waves des de diversos fils (el David fa servir UADx).

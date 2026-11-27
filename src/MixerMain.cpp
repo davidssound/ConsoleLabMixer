@@ -18,6 +18,7 @@
 #include "PluginRack.h"
 #include "PluginScan.h"
 #include "PluginBrowser.h"
+#include "MultiCard.h"
 #if JUCE_MAC
  #include <pthread.h>
  #include <sys/qos.h>
@@ -130,6 +131,14 @@ public:
 
         if (! shot)
         {
+            // diverses targetes: l'agregat es torna a fer abans d'obrir la targeta (la configuració el diu pel nom)
+            cards = splitCards (settings->getValue ("multiCards"));
+            clockCard = settings->getValue ("multiClock").toStdString();
+            if (cards.size() >= 2)
+            {
+                std::string err;
+                if (! multicard::create (cards, clockCard, err)) std::printf ("Diverses targetes: %s\n", err.c_str());
+            }
             auto xml = settings->getXmlValue ("audioDevice");
             dm.initialise (mixer::Engine::kMaxPhys, mixer::Engine::kMaxPhys, xml.get(), true);
             dm.addAudioCallback (this);
@@ -139,9 +148,156 @@ public:
     ~Session() override
     {
         stopTimer();
+        stopRecording();
         if (! shot) dm.removeAudioCallback (this);
         saveState();
         rack->closeEditors();
+        if (! shot && multicard::exists()) { dm.closeAudioDevice(); multicard::destroy(); }
+    }
+
+    // ---- Gravar (Arxiu -> Grava, ⌘R; el botó de la barra de dalt) ---------------------------------------------
+    // Les fonts són de l'escena (Model::recSources). Cada una, un WAV (estèreo; mono si la presa és mono) a una carpeta
+    // nova per presa, dins de la carpeta de gravar. El motor hi passa l'àudio al fil d'àudio (RecordSink) i un
+    // ThreadedWriter per fitxer l'escriu al disc des d'un altre fil (amb 4 s de coixí).
+    class Recorder : public mixer::Engine::RecordSink
+    {
+    public:
+        Recorder() { thread.startThread(); }
+        ~Recorder() override { close(); thread.stopThread (4000); }
+        // (fil de missatges; el motor encara no hi escriu)
+        void open (std::vector<std::unique_ptr<juce::AudioFormatWriter>> ws, double rate)
+        {
+            close();
+            for (auto& w : ws)
+                writers.push_back (w != nullptr ? std::make_unique<juce::AudioFormatWriter::ThreadedWriter> (w.release(), thread, (int) (rate * 4.0)) : nullptr);
+            drops = 0;
+        }
+        // (fil de missatges; el motor ja no hi escriu: setRecordSink (nullptr) abans) Els fitxers es tanquen
+        void close() { writers.clear(); }
+        void record (int k, const float* L, const float* R, int n) override
+        {
+            if (k < 0 || k >= (int) writers.size() || writers[(size_t) k] == nullptr) return;
+            const float* ch[2] = { L, R != nullptr ? R : L };
+            if (! writers[(size_t) k]->write (ch, n)) drops.fetch_add (1, std::memory_order_relaxed);   // (el disc no arriba)
+        }
+        std::atomic<int> drops { 0 };
+    private:
+        juce::TimeSliceThread thread { "Console Lab Mixer: grava" };
+        std::vector<std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter>> writers;
+    };
+    Recorder recorder;
+    bool recording = false;
+    juce::File recTake;                              // la carpeta de la presa d'ara (o de l'última)
+    juce::Time recStarted;
+    juce::File recDir;                               // (les proves: una carpeta a part, sense tocar la configuració)
+    juce::File recFolder() const
+    {
+        if (recDir.getFullPathName().isNotEmpty()) return recDir;
+        const juce::File f (settings->getValue ("recFolder"));
+        return f.getFullPathName().isNotEmpty() ? f : juce::File::getSpecialLocation (juce::File::userMusicDirectory).getChildFile ("Console Lab Mixer");
+    }
+    int recBits() const { return settings->getIntValue ("recBits", 24) == 32 ? 32 : 24; }
+    static juce::String tapLabel (int tap) { return tap == mixer::TapInput ? U ("entrada") : tap == mixer::TapPre ? U ("pre") : U ("post"); }
+    // Comença (torna l'error, o "")
+    juce::String startRecording()
+    {
+        if (recording) return {};
+        const auto src = model.recSources();
+        if (src.empty()) return U ("No hi ha res per gravar: tria les fonts a Arxiu → Gravació...");
+        std::vector<mixer::Engine::RecSrc> es;
+        for (const auto& x : src) es.push_back ({ x.strip, x.tap });
+        engine.setRecord (es);
+        publishNow();                                                       // (ara el motor sap quines són mono)
+        auto fail = [this] (const juce::String& e) { engine.setRecord ({}); publishNow(); return e; };
+        const juce::File dir = recFolder().getChildFile (juce::File::createLegalFileName (sceneName() + " " + juce::Time::getCurrentTime().formatted ("%Y-%m-%d %H.%M.%S")));
+        if (! dir.createDirectory()) return fail (U ("No es pot crear la carpeta ") + dir.getFullPathName());
+        std::vector<std::unique_ptr<juce::AudioFormatWriter>> ws;
+        juce::WavAudioFormat wav;
+        for (size_t k = 0; k < src.size(); ++k)
+        {
+            const unsigned ch = engine.recordMono ((int) k) ? 1u : 2u;
+            juce::String name = juce::String ((int) k + 1).paddedLeft ('0', 2) + " " + S (model.name (src[k].strip));
+            if (src[k].tap != mixer::TapPost) name << " (" << tapLabel (src[k].tap) << ")";
+            const juce::File f = dir.getChildFile (juce::File::createLegalFileName (name) + ".wav");
+            auto* os = new juce::FileOutputStream (f);
+            if (os->failedToOpen()) { delete os; return fail (U ("No es pot escriure ") + f.getFullPathName()); }
+            std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (os, rate, ch, recBits(), {}, 0));
+            if (w == nullptr) { delete os; return fail (U ("No es pot fer el WAV ") + f.getFullPathName()); }
+            ws.push_back (std::move (w));
+        }
+        recorder.open (std::move (ws), rate);
+        engine.setRecordSink (&recorder);
+        recording = true; recTake = dir; recStarted = juce::Time::getCurrentTime();
+        changed();
+        return {};
+    }
+    void stopRecording()
+    {
+        if (! recording) return;
+        engine.setRecordSink (nullptr);
+        recorder.close();                                                   // (el que quedava a la cua s'escriu i es tanca)
+        engine.setRecord ({});
+        publishNow();
+        recording = false;
+        changed();
+    }
+
+    // ---- Diverses targetes a la vegada (MultiCard.h) --------------------------------------------------------
+    std::vector<std::string> cards;                  // les que sonen juntes (UID, en ordre); menys de dues: una sola
+    std::string clockCard;                           // la del rellotge
+    static std::vector<std::string> splitCards (const juce::String& s)
+    {
+        std::vector<std::string> v;
+        for (const auto& t : juce::StringArray::fromLines (s)) if (t.trim().isNotEmpty()) v.push_back (t.trim().toStdString());
+        return v;
+    }
+    // Obre a dm l'agregat (ja fet). Torna l'error ("": bé)
+    static juce::String openAggregate (juce::AudioDeviceManager& d)
+    {
+        if (d.getCurrentAudioDeviceType() != "CoreAudio") d.setCurrentAudioDeviceType ("CoreAudio", true);
+        for (auto* t : d.getAvailableDeviceTypes()) if (t->getTypeName() == "CoreAudio") t->scanForDevices();
+        auto setup = d.getAudioDeviceSetup();
+        setup.inputDeviceName = setup.outputDeviceName = multicard::kName;
+        setup.useDefaultInputChannels = setup.useDefaultOutputChannels = true;
+        return d.setAudioDeviceSetup (setup, true);
+    }
+    // Fa sonar juntes aquestes targetes (dues o més), o torna a una sola (la del rellotge). Torna l'error ("": bé)
+    juce::String setCards (const std::vector<std::string>& uids, const std::string& clock)
+    {
+        juce::String err;
+        if (uids.size() >= 2)
+        {
+            dm.closeAudioDevice();
+            std::string e;
+            if (! multicard::create (uids, clock, e)) { err = S (e); dm.restartLastAudioDevice(); return err; }
+            err = openAggregate (dm);
+            if (err.isNotEmpty()) return err;
+            cards = uids; clockCard = clock;
+        }
+        else
+        {
+            // una sola: la del rellotge (o la primera de les que hi havia)
+            std::string one = ! clock.empty() ? clock : ! cards.empty() ? cards.front() : std::string();
+            juce::String name;
+            for (const auto& d : multicard::list()) if (d.uid == one) name = S (d.name);
+            dm.closeAudioDevice();
+            multicard::destroy();
+            for (auto* t : dm.getAvailableDeviceTypes()) if (t->getTypeName() == "CoreAudio") t->scanForDevices();
+            auto setup = dm.getAudioDeviceSetup();
+            if (name.isNotEmpty()) setup.inputDeviceName = setup.outputDeviceName = name;
+            else setup.inputDeviceName = setup.outputDeviceName = {};          // (la del sistema)
+            setup.useDefaultInputChannels = setup.useDefaultOutputChannels = true;
+            err = dm.setAudioDeviceSetup (setup, true);
+            if (err.isNotEmpty()) { setup.inputDeviceName = {}; err = dm.setAudioDeviceSetup (setup, true); }   // (sortida sola)
+            cards.clear();
+        }
+        juce::StringArray list;
+        for (const auto& c : cards) list.add (S (c));
+        settings->setValue ("multiCards", list.joinIntoString ("\n"));
+        settings->setValue ("multiClock", S (clockCard));
+        saveState();
+        changed();
+        return err;
     }
 
     mixer::Model model;
@@ -324,6 +480,7 @@ private:
     {
         if (needPrepare.exchange (false))
         {
+            if (recording && std::abs (newRate.load() - rate) > 0.5) stopRecording();    // (una altra freqüència: la presa s'acaba)
             rate = newRate.load();
             engine.prepare (rate);
             rack->setRate (rate);
@@ -806,6 +963,7 @@ public:
 };
 
 // ---- El color d'una tira (el que tria l'usuari: la tira queda tenyida, translúcida) -------------------------
+// Els vius, i cada un matisat (més suau: menys saturat i una mica més fosc). FORT (colorStrong): el tenyit es veu més.
 struct StripColour { const char* name; juce::uint32 argb; };
 const std::vector<StripColour>& stripColours()
 {
@@ -815,6 +973,10 @@ const std::vector<StripColour>& stripColours()
         { "Lila", 0xff8f6bd8 }, { "Rosa", 0xffe060b0 }, { "Marró", 0xffa0704a }, { "Gris", 0xffb0b4ba } };
     return c;
 }
+juce::Colour softColour (juce::Colour c) { return c.withMultipliedSaturation (0.5f).withMultipliedBrightness (0.88f); }
+// Quant es veu el tenyit: el cos de la tira i la franja del nom (FORT: més)
+struct Tint { float body, head; };
+Tint stripTint (const mixer::Model& m, int id) { return m.colourStrong (id) ? Tint { 0.36f, 0.58f } : Tint { 0.16f, 0.28f }; }
 // El color triat (transparent: cap)
 juce::Colour stripColour (const mixer::Model& m, int id)
 {
@@ -828,18 +990,31 @@ void colourMenu (Session& ses, int id, juce::Component* target)
     m.addSectionHeader (U ("Color de ") + S (ses.model.name (id)));
     const auto& cs = stripColours();
     const std::string now = ses.model.colour (id);
-    for (size_t k = 0; k < cs.size(); ++k)
+    auto hex = [] (juce::Colour c) { return c.toDisplayString (false).toStdString(); };
+    for (int soft = 0; soft < 2; ++soft)
     {
-        const juce::Colour c (cs[k].argb);
-        m.addColouredItem ((int) k + 1, U (cs[k].name), c, true, now == c.toDisplayString (false).toStdString());
+        juce::PopupMenu sub;
+        for (size_t k = 0; k < cs.size(); ++k)
+        {
+            const juce::Colour c = soft ? softColour (juce::Colour (cs[k].argb)) : juce::Colour (cs[k].argb);
+            m.addColouredItem (soft * 20 + (int) k + 1, U (cs[k].name) + (soft ? U (" matisat") : juce::String()), c, true, now == hex (c));
+        }
+        if (soft == 0) m.addSeparator();
     }
     m.addSeparator();
+    m.addItem (50, U ("FORT (el color es veu més)"), ! now.empty(), ses.model.colourStrong (id));
     m.addItem (100, U ("Sense color"), ! now.empty());
-    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target), [&ses, id] (int r)
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target), [&ses, id, hex] (int r)
     {
         if (r <= 0 || ses.model.strip (id) == nullptr) return;
         const auto& cs2 = stripColours();
-        ses.model.setColour (id, r == 100 ? std::string() : juce::Colour (cs2[(size_t) r - 1].argb).toDisplayString (false).toStdString());
+        if (r == 50) ses.model.setColourStrong (id, ! ses.model.colourStrong (id));
+        else if (r == 100) ses.model.setColour (id, std::string());
+        else
+        {
+            const juce::Colour c (cs2[(size_t) (r - 1) % 20].argb);
+            ses.model.setColour (id, hex (r > 20 ? softColour (c) : c));
+        }
         ses.changed();
     });
 }
@@ -1207,9 +1382,10 @@ private:
             // el color triat: tota la tira tenyida, translúcida (una mica més a dalt, al nom)
             if (const auto uc = stripColour (ses.model, id); ! uc.isTransparent())
             {
-                g.setColour (uc.withAlpha (0.16f));
+                const Tint t = stripTint (ses.model, id);
+                g.setColour (uc.withAlpha (t.body));
                 g.fillRoundedRectangle (getLocalBounds().toFloat(), 5.0f);
-                g.setColour (uc.withAlpha (0.28f));
+                g.setColour (uc.withAlpha (t.head));
                 g.fillRoundedRectangle (getLocalBounds().toFloat().removeFromTop ((float) header.getBottom() + 2.0f), 5.0f);
             }
             if (sel) { g.setColour (col.withAlpha (0.7f)); g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (0.5f), 5.0f, 1.5f); }
@@ -1519,6 +1695,11 @@ public:
         colourBtn.setTooltip (U ("El color de la tira (queda tenyida, translúcida, aquí i a CANALS)"));
         colourBtn.onClick = [this] { if (cur() >= 0) colourMenu (ses, cur(), &colourBtn); };
         addAndMakeVisible (colourBtn);
+        strongBtn.setButtonText ("FORT");
+        strongBtn.setTooltip (U ("El color de la tira es veu més (aquí i a CANALS)"));
+        strongBtn.setClickingTogglesState (true);
+        strongBtn.onClick = [this] { if (cur() >= 0) { ses.model.setColourStrong (cur(), strongBtn.getToggleState()); ses.changed(); } };
+        addAndMakeVisible (strongBtn);
 
         fader.setSliderStyle (juce::Slider::LinearVertical);
         fader.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
@@ -1616,9 +1797,10 @@ public:
         // el color triat: la caixa del canal i la franja del nom, tenyides (translúcides)
         if (const auto uc = stripColour (ses.model, cur()); ! uc.isTransparent())
         {
-            g.setColour (uc.withAlpha (0.16f));
+            const Tint t = stripTint (ses.model, cur());
+            g.setColour (uc.withAlpha (t.body));
             g.fillRoundedRectangle (boxFader.toFloat(), 6.0f);
-            g.setColour (uc.withAlpha (0.22f));
+            g.setColour (uc.withAlpha (t.head * 0.8f));
             g.fillRoundedRectangle (title.getBounds().getUnion (nameEd.getBounds()).expanded (8, 1).toFloat(), 4.0f);
         }
         if (insNote.isNotEmpty()) { g.setColour (dimText); g.setFont (font (11.0f)); g.drawFittedText (insNote, insNoteArea, juce::Justification::topLeft, 3); }
@@ -1644,6 +1826,8 @@ public:
         nameEd.setBounds (top.removeFromLeft (260).reduced (0, 3));
         top.removeFromLeft (6);
         colourBtn.setBounds (top.removeFromLeft (76).reduced (0, 2));
+        top.removeFromLeft (4);
+        strongBtn.setBounds (top.removeFromLeft (52).reduced (0, 2));
         delBtn.setBounds (top.removeFromRight (150).reduced (0, 2));
         top.removeFromRight (14);
         pasteStripBtn.setBounds (top.removeFromRight (96).reduced (0, 2));
@@ -1686,7 +1870,10 @@ public:
             title.setText (S (ses.model.name (cur())), juce::dontSendNotification);
             title.setColour (juce::Label::textColourId, kindColour (ses.model.kind (cur())));
             const auto uc = stripColour (ses.model, cur());
-            colourBtn.setColour (juce::TextButton::buttonColourId, uc.isTransparent() ? m32ui::panel : uc.withAlpha (0.55f));
+            colourBtn.setColour (juce::TextButton::buttonColourId, uc.isTransparent() ? m32ui::panel : uc.withAlpha (ses.model.colourStrong (cur()) ? 0.9f : 0.55f));
+            strongBtn.setColour (juce::TextButton::buttonOnColourId, uc.isTransparent() ? wingAccent : uc);
+            strongBtn.setToggleState (ses.model.colourStrong (cur()), juce::dontSendNotification);
+            strongBtn.setEnabled (! uc.isTransparent());
             stereoBtn.setToggleState (ses.model.stereo (cur()), juce::dontSendNotification);
             curves();
         }
@@ -2149,7 +2336,7 @@ private:
         for (auto* c : std::initializer_list<juce::Component*> { &gateGraph, &dynGraph, &eqGraph, &fader, &stereoBtn, &rtaBtn, &rtaPosBtn }) removeChildComponent (c);
         insNote.clear();
         const int id = cur();
-        for (auto* c : std::initializer_list<juce::Component*> { &title, &nameEd, &delBtn, &moveBtn[0], &moveBtn[1], &copyStripBtn, &pasteStripBtn, &colourBtn }) c->setVisible (id >= 0);
+        for (auto* c : std::initializer_list<juce::Component*> { &title, &nameEd, &delBtn, &moveBtn[0], &moveBtn[1], &copyStripBtn, &pasteStripBtn, &colourBtn, &strongBtn }) c->setVisible (id >= 0);
         for (int k = 0; k < 3; ++k) { copyBtn[k]->setVisible (id >= 0); pasteBtn[k]->setVisible (id >= 0); }
         if (id >= 0)
         {
@@ -2603,7 +2790,7 @@ private:
     std::unique_ptr<IconButton> copyBtn[3], pasteBtn[3];
     juce::Label title;
     juce::TextEditor nameEd;
-    juce::TextButton stereoBtn, delBtn, copyStripBtn, pasteStripBtn, colourBtn;
+    juce::TextButton stereoBtn, delBtn, copyStripBtn, pasteStripBtn, colourBtn, strongBtn;
     juce::Slider fader;
     DynGraph gateGraph, dynGraph;
     EqGraph eqGraph;
@@ -3016,6 +3203,212 @@ private:
 };
 
 // ============================================================================================================
+// Gravar: el diàleg (Arxiu -> Gravació...: les fonts, la carpeta, el format) i el botó de la barra de dalt
+// ============================================================================================================
+class RecordPanel : public juce::Component, private juce::Timer
+{
+public:
+    explicit RecordPanel (Session& s) : ses (s)
+    {
+        for (auto* l : { &srcTitle, &folderTitle, &fmtTitle })
+        {
+            l->setFont (font (12.0f, true));
+            l->setColour (juce::Label::textColourId, text);
+            addAndMakeVisible (*l);
+        }
+        srcTitle.setText (U ("Fonts (cada una, un fitxer WAV; totes alineades entre elles)"), juce::dontSendNotification);
+        folderTitle.setText (U ("Carpeta"), juce::dontSendNotification);
+        fmtTitle.setText (U ("Format"), juce::dontSendNotification);
+        view.setViewedComponent (&list, false);
+        view.setScrollBarsShown (true, false);
+        addAndMakeVisible (view);
+        folder.setFont (font (11.0f));
+        folder.setColour (juce::Label::textColourId, dimText);
+        addAndMakeVisible (folder);
+        pick.setButtonText (U ("TRIA..."));
+        pick.onClick = [this]
+        {
+            chooser = std::make_unique<juce::FileChooser> (U ("La carpeta on es grava"), ses.recFolder());
+            chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                                  [this] (const juce::FileChooser& fc)
+                                  {
+                                      if (fc.getResult().isDirectory()) { ses.settings->setValue ("recFolder", fc.getResult().getFullPathName()); refresh(); }
+                                  });
+        };
+        addAndMakeVisible (pick);
+        open.setButtonText (U ("OBRE-LA"));
+        open.setTooltip (U ("Mostra la carpeta de l'última presa (o la de gravar) al Finder"));
+        open.onClick = [this] { (ses.recTake.isDirectory() ? ses.recTake : ses.recFolder()).revealToUser(); };
+        addAndMakeVisible (open);
+        fmt.addItem (U ("WAV 24 bits"), 24);
+        fmt.addItem (U ("WAV 32 bits (coma flotant)"), 32);
+        fmt.onChange = [this] { ses.settings->setValue ("recBits", fmt.getSelectedId()); };
+        addAndMakeVisible (fmt);
+        go.onClick = [this]
+        {
+            if (ses.recording) ses.stopRecording();
+            else if (const auto e = ses.startRecording(); e.isNotEmpty()) juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("Gravar"), e);
+            refresh();
+        };
+        addAndMakeVisible (go);
+        status.setFont (font (11.0f));
+        status.setColour (juce::Label::textColourId, text);
+        addAndMakeVisible (status);
+        build();
+        refresh();
+        startTimerHz (4);
+    }
+    void paint (juce::Graphics& g) override { g.fillAll (m32ui::panel); }
+    void resized() override
+    {
+        auto a = getLocalBounds().reduced (12, 10);
+        auto bottom = a.removeFromBottom (36);
+        go.setBounds (bottom.removeFromLeft (150).reduced (0, 2));
+        bottom.removeFromLeft (10);
+        status.setBounds (bottom);
+        a.removeFromBottom (8);
+        auto f = a.removeFromBottom (26);
+        fmtTitle.setBounds (f.removeFromLeft (70));
+        fmt.setBounds (f.removeFromLeft (240).reduced (0, 1));
+        a.removeFromBottom (6);
+        auto d = a.removeFromBottom (26);
+        folderTitle.setBounds (d.removeFromLeft (70));
+        open.setBounds (d.removeFromRight (80).reduced (0, 1));
+        d.removeFromRight (4);
+        pick.setBounds (d.removeFromRight (70).reduced (0, 1));
+        d.removeFromRight (6);
+        folder.setBounds (d);
+        a.removeFromBottom (8);
+        srcTitle.setBounds (a.removeFromTop (20));
+        a.removeFromTop (4);
+        view.setBounds (a);
+        list.setSize (a.getWidth() - 10, (int) rows.size() * 26);
+        for (size_t k = 0; k < rows.size(); ++k)
+        {
+            auto r = juce::Rectangle<int> (0, (int) k * 26, list.getWidth(), 24);
+            rows[k].on->setBounds (r.removeFromLeft (r.getWidth() - 130));
+            rows[k].tap->setBounds (r.reduced (0, 1));
+        }
+    }
+
+private:
+    struct Row { int id = 0; std::unique_ptr<juce::ToggleButton> on; std::unique_ptr<juce::ComboBox> tap; };
+    void build()
+    {
+        rows.clear();
+        const auto src = ses.model.recSources();
+        for (int id : ses.model.allOrder())
+        {
+            Row r;
+            r.id = id;
+            r.on = std::make_unique<juce::ToggleButton> (S (ses.model.name (id)) + "   " + kindName (ses.model.kind (id)) + (ses.model.stereo (id) ? " ST" : ""));
+            r.tap = std::make_unique<juce::ComboBox>();
+            r.tap->addItem (U ("POST (fader)"), mixer::TapPost + 1);
+            r.tap->addItem (U ("PRE (fader)"), mixer::TapPre + 1);
+            r.tap->addItem (U ("ENTRADA"), mixer::TapInput + 1);
+            int tap = ses.model.kind (id) == Kind::Channel ? mixer::TapInput : mixer::TapPost;
+            bool on = false;
+            for (const auto& x : src) if (x.strip == id) { on = true; tap = x.tap; }
+            r.on->setToggleState (on, juce::dontSendNotification);
+            r.tap->setSelectedId (tap + 1, juce::dontSendNotification);
+            r.on->onClick = [this] { save(); };
+            r.tap->onChange = [this] { save(); };
+            list.addAndMakeVisible (*r.on);
+            list.addAndMakeVisible (*r.tap);
+            rows.push_back (std::move (r));
+        }
+        fmt.setSelectedId (ses.recBits(), juce::dontSendNotification);
+    }
+    void save()
+    {
+        std::vector<mixer::Model::RecSource> v;
+        for (const auto& r : rows) if (r.on->getToggleState()) v.push_back ({ r.id, r.tap->getSelectedId() - 1 });
+        ses.model.setRecSources (v);
+        ses.changed();
+        refresh();
+    }
+    void timerCallback() override { refresh(); }
+    void refresh()
+    {
+        const bool rec = ses.recording;
+        folder.setText (ses.recFolder().getFullPathName(), juce::dontSendNotification);
+        go.setButtonText (rec ? U ("■ PARA") : U ("● GRAVA"));
+        go.setColour (juce::TextButton::buttonColourId, rec ? juce::Colour (0xffd23a32) : m32ui::panel.brighter (0.15f));
+        for (auto& r : rows) { r.on->setEnabled (! rec); r.tap->setEnabled (! rec && r.on->getToggleState()); }
+        fmt.setEnabled (! rec); pick.setEnabled (! rec);
+        int n = 0;
+        for (const auto& r : rows) n += r.on->getToggleState() ? 1 : 0;
+        juce::String t;
+        if (rec)
+        {
+            const int sec = (int) (juce::Time::getCurrentTime() - ses.recStarted).inSeconds();
+            t << U ("Gravant ") << juce::String (sec / 3600) << ":" << juce::String ((sec / 60) % 60).paddedLeft ('0', 2) << ":" << juce::String (sec % 60).paddedLeft ('0', 2)
+              << U ("  ·  ") << ses.recTake.getFileName();
+            if (ses.recorder.drops.load() > 0) t << U ("  ·  COMPTE: el disc no arriba (") << ses.recorder.drops.load() << U (" blocs perduts)");
+        }
+        else t << n << (n == 1 ? U (" font") : U (" fonts")) << U (". Cada presa va a una carpeta nova (l'escena i l'hora).");
+        status.setText (t, juce::dontSendNotification);
+    }
+
+    Session& ses;
+    juce::Label srcTitle, folderTitle, fmtTitle, folder, status;
+    juce::Viewport view;
+    juce::Component list;
+    std::vector<Row> rows;
+    juce::TextButton pick, open, go;
+    juce::ComboBox fmt;
+    std::unique_ptr<juce::FileChooser> chooser;
+};
+void openRecordDialog (Session& s)
+{
+    auto* p = new RecordPanel (s);
+    p->setSize (560, 520);
+    juce::DialogWindow::LaunchOptions o;
+    o.content.setOwned (p);
+    o.dialogTitle = U ("Gravació");
+    o.dialogBackgroundColour = m32ui::panel;
+    o.escapeKeyTriggersCloseButton = true;
+    o.useNativeTitleBar = true;
+    o.resizable = true;
+    o.launchAsync();
+}
+// El botó de la barra de dalt: clic, grava o para; clic dret, el diàleg. Gravant: vermell, amb el temps.
+class RecButton : public juce::TextButton
+{
+public:
+    explicit RecButton (Session& s) : ses (s)
+    {
+        onClick = [this]
+        {
+            if (ses.recording) ses.stopRecording();
+            else if (const auto e = ses.startRecording(); e.isNotEmpty()) juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("Gravar"), e);
+            tick();
+        };
+        tick();
+    }
+    void mouseDown (const juce::MouseEvent& e) override { if (e.mods.isPopupMenu()) { openRecordDialog (ses); return; } juce::TextButton::mouseDown (e); }
+    void tick()
+    {
+        const bool rec = ses.recording;
+        juce::String t = U ("● GRAVA");
+        if (rec)
+        {
+            const int sec = (int) (juce::Time::getCurrentTime() - ses.recStarted).inSeconds();
+            t = U ("■ ") + juce::String (sec / 3600) + ":" + juce::String ((sec / 60) % 60).paddedLeft ('0', 2) + ":" + juce::String (sec % 60).paddedLeft ('0', 2);
+        }
+        if (t != getButtonText()) setButtonText (t);
+        setColour (juce::TextButton::buttonColourId, rec ? juce::Colour (0xffd23a32) : m32ui::panel.brighter (0.1f));
+        setColour (juce::TextButton::textColourOffId, rec ? juce::Colours::white : juce::Colour (0xffe8655c));
+        juce::String tip = rec ? U ("Gravant a ") + ses.recTake.getFullPathName() + U (". Clic: para.") : U ("Clic: grava. Clic dret: les fonts, la carpeta i el format.");
+        for (const auto& x : ses.model.recSources()) tip << "\n" << S (ses.model.name (x.strip)) << " (" << Session::tapLabel (x.tap) << ")";
+        if (rec && ses.recorder.drops.load() > 0) tip << U ("\nCOMPTE: el disc no arriba (") << ses.recorder.drops.load() << U (" blocs perduts)");
+        setTooltip (tip);
+    }
+private:
+    Session& ses;
+};
+
+// ============================================================================================================
 // La finestra: barra (nom, escena, CPU), pestanyes, botons per crear tires, i la pàgina
 // ============================================================================================================
 class MixerView : public juce::Component, private juce::Timer
@@ -3050,6 +3443,7 @@ public:
         addAndMakeVisible (cpu);
         addAndMakeVisible (mon);
         addAndMakeVisible (lat);
+        addAndMakeVisible (recBtn);
         tips.setLookAndFeel (&laf);
         ses.onChanged = [this] { pendingSync = true; };
         // la finestra d'un efecte nostre (una per efecte; si ja és oberta, al davant)
@@ -3084,7 +3478,7 @@ public:
         g.setColour (dimText); g.setFont (font (11.0f));
         g.drawText (ses.sceneName() + (ses.unsaved ? U ("  (canvis sense desar)") : juce::String()) + U ("   ·   ") + juce::String ((int) ses.model.stripIds().size()) + " canals"
                     + U ("   ·   ") + juce::String (ses.sampleRate() / 1000.0, 1) + " kHz",
-                    92, 4, std::max (100, lat.getX() - 100), 26, juce::Justification::centredLeft);
+                    92, 4, std::max (100, recBtn.getX() - 100), 26, juce::Justification::centredLeft);
     }
     void resized() override
     {
@@ -3093,6 +3487,7 @@ public:
         cpu.setBounds (top.removeFromRight (290).reduced (6, 3));
         mon.setBounds (top.removeFromRight (360).reduced (6, 3));
         lat.setBounds (top.removeFromRight (200).reduced (6, 3));
+        recBtn.setBounds (top.removeFromRight (100).reduced (6, 4));
         auto tabRow = r.removeFromTop (34).reduced (10, 3);
         for (int k = 0; k < 3; ++k) { tabs[k].setBounds (tabRow.removeFromLeft (106)); tabRow.removeFromLeft (4); }
         for (auto it = addButtons.rbegin(); it != addButtons.rend(); ++it) { (*it)->setBounds (tabRow.removeFromRight (96)); tabRow.removeFromRight (4); }
@@ -3102,10 +3497,11 @@ public:
 private:
     void timerCallback() override
     {
-        if (pendingSync) { pendingSync = false; pages[(size_t) page]->sync(); mon.refresh(); repaint (0, 0, lat.getX(), 34); }
+        if (pendingSync) { pendingSync = false; pages[(size_t) page]->sync(); mon.refresh(); repaint (0, 0, recBtn.getX(), 34); }
         pages[(size_t) page]->tick();
         mon.tick();
         lat.tick();
+        recBtn.tick();
     }
 
     Session& ses;
@@ -3113,6 +3509,7 @@ private:
     CpuMeter cpu;
     MonitorBar mon;
     LatencyBar lat { ses };
+    RecButton recBtn { ses };
     juce::TooltipWindow tips { nullptr, 600 };                // (sense, cap setTooltip de l'app no sortia)
     std::map<std::string, std::unique_ptr<fxkit::ui::FxWindow>> fxWindows;
     juce::TextButton tabs[3];
@@ -3123,6 +3520,176 @@ private:
 };
 
 } // namespace
+
+// ============================================================================================================
+// Configuració -> Targeta de so: a dalt, diverses targetes a la vegada (MultiCard.h); a sota, la de JUCE
+// ============================================================================================================
+class CardsPanel : public juce::Component, private juce::ChangeListener
+{
+public:
+    explicit CardsPanel (Session& s)
+        : ses (s), selector (s.dm, 0, mixer::Engine::kMaxPhys, 0, mixer::Engine::kMaxPhys, false, false, false, false)
+    {
+        title.setText (U ("Diverses targetes a la vegada"), juce::dontSendNotification);
+        title.setFont (font (14.0f, true));
+        title.setColour (juce::Label::textColourId, text);
+        addAndMakeVisible (title);
+        help.setText (U ("Marca les targetes que han de sonar juntes. Les entrades i les sortides van seguides, en aquest ordre. "
+                         "Una fa de rellotge; les altres hi corregeixen la deriva (millor si van sincronitzades per word clock o ADAT)."),
+                      juce::dontSendNotification);
+        help.setFont (font (11.0f));
+        help.setColour (juce::Label::textColourId, dimText);
+        help.setJustificationType (juce::Justification::topLeft);
+        addAndMakeVisible (help);
+        clockLabel.setText (U ("Rellotge"), juce::dontSendNotification);
+        clockLabel.setFont (font (11.0f));
+        clockLabel.setColour (juce::Label::textColourId, dimText);
+        addAndMakeVisible (clockLabel);
+        addAndMakeVisible (clockBox);
+        clockBox.onChange = [this] { updateInfo(); };
+        joinBtn.setButtonText (U ("FES-LES SONAR JUNTES"));
+        joinBtn.onClick = [this] { join(); };
+        addAndMakeVisible (joinBtn);
+        singleBtn.setButtonText (U ("UNA SOLA TARGETA"));
+        singleBtn.onClick = [this] { report (ses.setCards ({}, ses.clockCard)); rebuild(); };
+        addAndMakeVisible (singleBtn);
+        rescanBtn.setButtonText (U ("TORNA A MIRAR"));
+        rescanBtn.setTooltip (U ("Torna a mirar quines targetes hi ha (si n'has connectat una)"));
+        rescanBtn.onClick = [this] { rebuild(); };
+        addAndMakeVisible (rescanBtn);
+        info.setFont (font (11.0f));
+        info.setColour (juce::Label::textColourId, text);
+        info.setJustificationType (juce::Justification::topLeft);
+        addAndMakeVisible (info);
+        addAndMakeVisible (selector);
+        ses.dm.addChangeListener (this);
+        rebuild();
+    }
+    ~CardsPanel() override { ses.dm.removeChangeListener (this); }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (m32ui::panel);
+        g.setColour (grid);
+        g.drawHorizontalLine (selector.getY() - 6, 10.0f, (float) getWidth() - 10.0f);
+    }
+    void resized() override
+    {
+        auto a = getLocalBounds().reduced (12, 10);
+        title.setBounds (a.removeFromTop (20));
+        help.setBounds (a.removeFromTop (30));
+        a.removeFromTop (4);
+        for (auto& t : toggles) t->setBounds (a.removeFromTop (22));
+        a.removeFromTop (6);
+        auto row = a.removeFromTop (26);
+        clockLabel.setBounds (row.removeFromLeft (60));
+        clockBox.setBounds (row.removeFromLeft (230).reduced (0, 1));
+        row.removeFromLeft (8);
+        rescanBtn.setBounds (row.removeFromRight (110).reduced (0, 1));
+        a.removeFromTop (6);
+        row = a.removeFromTop (28);
+        joinBtn.setBounds (row.removeFromLeft (190).reduced (0, 1));
+        row.removeFromLeft (8);
+        singleBtn.setBounds (row.removeFromLeft (150).reduced (0, 1));
+        a.removeFromTop (4);
+        info.setBounds (a.removeFromTop (64));
+        a.removeFromTop (12);
+        selector.setBounds (a);
+    }
+    int idealHeight() const { return 10 + 20 + 30 + 4 + 22 * (int) toggles.size() + 6 + 26 + 6 + 28 + 4 + 64 + 12 + 440 + 10; }
+
+private:
+    void changeListenerCallback (juce::ChangeBroadcaster*) override { updateInfo(); }
+    std::vector<std::string> checked() const
+    {
+        std::vector<std::string> v;
+        for (size_t k = 0; k < toggles.size(); ++k) if (toggles[k]->getToggleState()) v.push_back (devs[k].uid);
+        return v;
+    }
+    void rebuild()
+    {
+        for (auto& t : toggles) removeChildComponent (t.get());
+        toggles.clear();
+        devs = multicard::list();
+        for (const auto& d : devs)
+        {
+            juce::String line = S (d.name) + "   ";
+            if (d.ins > 0) line << "IN " << d.ins << "  ";
+            if (d.outs > 0) line << "OUT " << d.outs << "  ";
+            if (d.rate > 0) line << juce::String (d.rate / 1000.0, d.rate == std::round (d.rate / 1000.0) * 1000.0 ? 0 : 1) << " kHz";
+            auto t = std::make_unique<juce::ToggleButton> (line);
+            t->setToggleState (std::find (ses.cards.begin(), ses.cards.end(), d.uid) != ses.cards.end(), juce::dontSendNotification);
+            t->onClick = [this] { fillClock(); updateInfo(); };
+            addAndMakeVisible (*t);
+            toggles.push_back (std::move (t));
+        }
+        fillClock();
+        updateInfo();
+        if (auto* w = findParentComponentOfClass<juce::DialogWindow>()) w->setSize (w->getWidth(), idealHeight() + w->getHeight() - getHeight());
+        else setSize (getWidth() > 0 ? getWidth() : 620, idealHeight());
+        resized();
+    }
+    void fillClock()
+    {
+        const juce::String was = clockBox.getText();
+        clockBox.clear (juce::dontSendNotification);
+        const auto ch = checked();
+        int sel = 0;
+        for (size_t k = 0; k < devs.size(); ++k)
+            if (std::find (ch.begin(), ch.end(), devs[k].uid) != ch.end())
+            {
+                clockBox.addItem (S (devs[k].name), (int) k + 1);
+                if (devs[k].uid == ses.clockCard || S (devs[k].name) == was) sel = (int) k + 1;
+            }
+        if (sel == 0 && clockBox.getNumItems() > 0) sel = clockBox.getItemId (0);
+        clockBox.setSelectedId (sel, juce::dontSendNotification);
+    }
+    std::string clockUid() const { const int id = clockBox.getSelectedId(); return id > 0 ? devs[(size_t) id - 1].uid : std::string(); }
+    void updateInfo()
+    {
+        const auto ch = checked();
+        joinBtn.setEnabled (ch.size() >= 2);
+        const bool active = ses.cards.size() >= 2 && multicard::exists();
+        singleBtn.setEnabled (active);
+        juce::String t;
+        // com quedarien: IN / OUT de cada una, seguides
+        int in = 0, out = 0;
+        std::set<long> rates;
+        for (const auto& d : devs)
+        {
+            if (std::find (ch.begin(), ch.end(), d.uid) == ch.end()) continue;
+            juce::String l = S (d.name) + ": ";
+            if (d.ins > 0) l << "IN " << in + 1 << (d.ins > 1 ? "-" + juce::String (in + d.ins) : juce::String()) << "  ";
+            if (d.outs > 0) l << "OUT " << out + 1 << (d.outs > 1 ? "-" + juce::String (out + d.outs) : juce::String());
+            in += d.ins; out += d.outs;
+            rates.insert (std::lround (d.rate));
+            t << l << "\n";
+        }
+        if (ch.size() >= 2 && rates.size() > 1) t << U ("Compte: no van a la mateixa freqüència; es posaran a la del rellotge (si poden).\n");
+        if (ch.size() < 2) t << U ("(marca'n dues o més)\n");
+        t << (active ? U ("Ara sonen juntes (") + juce::String ((int) ses.cards.size()) + U (" targetes).") : U ("Ara: una sola targeta."));
+        info.setText (t, juce::dontSendNotification);
+    }
+    void join()
+    {
+        const auto ch = checked();
+        report (ses.setCards (ch, clockUid()));
+        rebuild();
+    }
+    void report (const juce::String& err)
+    {
+        if (err.isNotEmpty())
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("Targetes de so"), err);
+    }
+
+    Session& ses;
+    juce::Label title, help, clockLabel, info;
+    juce::ComboBox clockBox;
+    juce::TextButton joinBtn, singleBtn, rescanBtn;
+    std::vector<multicard::Device> devs;
+    std::vector<std::unique_ptr<juce::ToggleButton>> toggles;
+    juce::AudioDeviceSelectorComponent selector;
+};
 
 // ============================================================================================================
 // L'aplicació: finestra i menús
@@ -3136,7 +3703,7 @@ public:
     bool moreThanOneInstanceAllowed() override
     {
         const auto p = getCommandLineParameters();
-        return p.contains ("--shot") || p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info") || p.contains ("--check-open") || p.contains ("--render") || p.contains ("--params");
+        return p.contains ("--shot") || p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info") || p.contains ("--multicard-test") || p.contains ("--record-test") || p.contains ("--check-open") || p.contains ("--render") || p.contains ("--params");
     }
 
     void initialise (const juce::String& cmd) override
@@ -3152,6 +3719,11 @@ public:
         if (const int st = args.indexOf ("--scan-test"); st >= 0) { scanTest (args[st + 1].unquoted()); return; }
         // --latency-info: obre la targeta de la configuració i diu la latència que dona (entrada, sortida, buffer)
         if (args.contains ("--latency-info")) { latencyInfo(); quit(); return; }
+        // --multicard-test: fa un agregat amb dues targetes del Mac, l'obre (sense tocar la configuració), mira que hi
+        // hagi tots els canals i que soni, i el treu (MultiCard.h)
+        if (args.contains ("--multicard-test")) { setApplicationReturnValue (multiCardTest() ? 0 : 1); quit(); return; }
+        // --record-test: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, sense targeta, i llegeix els WAV
+        if (args.contains ("--record-test")) { setApplicationReturnValue (recordTest() ? 0 : 1); quit(); return; }
         // --check-open [text] [quants]: obre els plugins de la llista de l'app (els que contenen el text) un per un, i diu
         // si s'obre el que diu el nom (Waves: vegeu PluginRack::createChecked). Els deixa oberts, com els inserts.
         // --render "plugin" entrada.wav sortida.wav ["Nom=valor" ...]: fa passar un fitxer per un plugin de la llista de l'app
@@ -3207,11 +3779,11 @@ public:
     void systemRequestedQuit() override { quit(); }
 
     // ---- Les ordres amb drecera de teclat ----------------------------------------------------------------
-    enum Cmd { cmdNew = 0x2001, cmdOpen, cmdSave, cmdSaveAs, cmdCopyStrip, cmdPasteStrip, cmdUndo, cmdRedo };
+    enum Cmd { cmdNew = 0x2001, cmdOpen, cmdSave, cmdSaveAs, cmdCopyStrip, cmdPasteStrip, cmdUndo, cmdRedo, cmdRecord };
     void getAllCommands (juce::Array<juce::CommandID>& c) override
     {
         juce::JUCEApplication::getAllCommands (c);                        // (Surt: ⌘Q)
-        c.addArray ({ cmdNew, cmdOpen, cmdSave, cmdSaveAs, cmdCopyStrip, cmdPasteStrip, cmdUndo, cmdRedo });
+        c.addArray ({ cmdNew, cmdOpen, cmdSave, cmdSaveAs, cmdCopyStrip, cmdPasteStrip, cmdUndo, cmdRedo, cmdRecord });
     }
     void getCommandInfo (juce::CommandID id, juce::ApplicationCommandInfo& info) override
     {
@@ -3222,6 +3794,10 @@ public:
             case cmdOpen:   info.setInfo (U ("Obre..."), {}, "Arxiu", 0); info.addDefaultKeypress ('o', cmd); break;
             case cmdSave:   info.setInfo ("Desa", {}, "Arxiu", 0); info.addDefaultKeypress ('s', cmd); break;
             case cmdSaveAs: info.setInfo ("Desa com a...", {}, "Arxiu", 0); info.addDefaultKeypress ('s', cmd | shift); break;
+            case cmdRecord:
+                info.setInfo (ses != nullptr && ses->recording ? U ("Para de gravar") : U ("Grava"), {}, "Arxiu", 0);
+                info.addDefaultKeypress ('r', cmd);
+                break;
             case cmdUndo:
                 info.setInfo (U ("Desfés"), {}, "Edita", 0);
                 info.setActive (ses != nullptr && ses->canUndo());
@@ -3253,6 +3829,11 @@ public:
             case cmdOpen:       menuItemSelected (2, 0); return true;
             case cmdSave:       menuItemSelected (3, 0); return true;
             case cmdSaveAs:     menuItemSelected (4, 0); return true;
+            case cmdRecord:
+                if (ses->recording) ses->stopRecording();
+                else if (const auto e = ses->startRecording(); e.isNotEmpty()) juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("Gravar"), e);
+                commands.commandStatusChanged();
+                return true;
             case cmdUndo:       ses->undo(); return true;
             case cmdRedo:       ses->redo(); return true;
             case cmdCopyStrip:  copyStripToClipboard (*ses, ses->selected); return true;
@@ -3272,6 +3853,9 @@ public:
             m.addSeparator();
             m.addCommandItem (&commands, cmdSave);                   // (sense fitxer: com "Desa com a...")
             m.addCommandItem (&commands, cmdSaveAs);
+            m.addSeparator();
+            m.addCommandItem (&commands, cmdRecord);
+            m.addItem (5, U ("Gravació..."));
         }
         else if (idx == 1)
         {
@@ -3295,7 +3879,7 @@ public:
         }
         else if (idx == 3)
         {
-            m.addItem (20, U ("Targeta de so..."));
+            m.addItem (20, U ("Targetes de so..."));
             m.addItem (22, U ("Cerca plugins..."));
             m.addItem (21, U ("Llista de plugins..."));
             juce::PopupMenu th;
@@ -3321,6 +3905,7 @@ public:
                 break;
             case 3: if (s.currentFile.existsAsFile()) s.saveTo (s.currentFile); else saveAs(); break;   // (escena nova o fitxer esborrat)
             case 4: saveAs(); break;
+            case 5: openRecordDialog (s); break;
             case 10: s.selected = s.model.addStrip (Kind::Channel, false); revealNew(); s.changed(); break;
             case 11: s.selected = s.model.addStrip (Kind::Channel, true); revealNew(); s.changed(); break;
             case 12: s.selected = s.model.addStrip (Kind::Bus, true); revealNew(); s.changed(); break;
@@ -3332,11 +3917,11 @@ public:
             case 31: case 32: case 33: case 35: case 37: case 39: s.setThreadSetting (id - 31); break;
             case 20:
             {
-                auto* sel = new juce::AudioDeviceSelectorComponent (s.dm, 0, mixer::Engine::kMaxPhys, 0, mixer::Engine::kMaxPhys, false, false, false, false);
-                sel->setSize (520, 460);
+                auto* sel = new CardsPanel (s);
+                sel->setSize (620, sel->idealHeight());
                 juce::DialogWindow::LaunchOptions o;
                 o.content.setOwned (sel);
-                o.dialogTitle = "Targeta de so";
+                o.dialogTitle = "Targetes de so";
                 o.dialogBackgroundColour = m32ui::panel;
                 o.escapeKeyTriggersCloseButton = true;
                 o.useNativeTitleBar = true;
@@ -3415,6 +4000,8 @@ private:
         };
         s.selected = ids[1];
         m.setColour (ids[1], "E0412B"); m.setColour (ids[2], "3F6FE0"); m.setColour (bus, "3FBF6A");
+        m.setColourStrong (ids[1], true);                                  // (el Kick, FORT; el canal 3, vermell matisat)
+        m.setColour (ids[3], softColour (juce::Colour (0xffe0412b)).toDisplayString (false).toStdString());
         v.setPage (0); v.setBank (0); snap ("mixer_canals");
         m.moveInAll (bus, 2); m.moveInAll (mtx, 4); s.publishNow();       // TOTS: busos i matrius entre els canals
         v.setOrdering (true); snap ("mixer_canals_tots_lliure"); v.setOrdering (false);
@@ -3447,6 +4034,25 @@ private:
             s.publishNow(); s.selected = ids[4]; s.changed(); snap ("mixer_canal_plugin_llocs");
         }
         v.setPage (2); snap ("mixer_es");
+        {
+            // Configuració -> Targetes de so (la part de diverses targetes; la targeta de la captura no s'obre)
+            CardsPanel cp (s);
+            cp.setSize (620, cp.idealHeight());
+            juce::File f = dir.getChildFile ("mixer_targetes.png");
+            f.deleteFile();
+            juce::FileOutputStream out (f);
+            juce::PNGImageFormat().writeImageToStream (cp.createComponentSnapshot (cp.getLocalBounds(), true, 1.0f), out);
+        }
+        {
+            // Arxiu -> Gravació... (el main i dos canals)
+            m.setRecSources ({ { ids[0], mixer::TapPost }, { ids[1], mixer::TapInput }, { ids[2], mixer::TapInput } });
+            RecordPanel rp (s);
+            rp.setSize (560, 520);
+            juce::File f = dir.getChildFile ("mixer_gravacio.png");
+            f.deleteFile();
+            juce::FileOutputStream out (f);
+            juce::PNGImageFormat().writeImageToStream (rp.createComponentSnapshot (rp.getLocalBounds(), true, 1.0f), out);
+        }
         {
             // Enganxar una tira: el diàleg (quins mòduls i a on)
             s.selected = ids[1];
@@ -3649,6 +4255,100 @@ private:
         open.clear();
         tmp.getFile().deleteFile();
         return wrong == 0;
+    }
+
+    bool recordTest()
+    {
+        int fails = 0;
+        auto check = [&] (bool ok, const juce::String& what) { std::printf ("%s  %s\n", ok ? "ok   " : "FALLA", what.toRawUTF8()); if (! ok) ++fails; };
+        const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clmixer_record_test");
+        dir.deleteRecursively();
+        {
+            Session s (true);
+            s.recDir = dir;
+            s.model.newScene (2);
+            std::vector<int> ids;
+            for (int id : s.model.stripIds()) if (s.model.kind (id) == Kind::Main) ids.push_back (id);
+            for (int id : s.model.stripIds()) if (s.model.kind (id) != Kind::Main) ids.push_back (id);
+            const int mainId = ids[0], ch1 = ids[1];
+            s.model.setRecSources ({ { mainId, mixer::TapPost }, { ch1, mixer::TapInput } });
+            const juce::String err = s.startRecording();
+            check (err.isEmpty() && s.recording, U ("comença a gravar") + (err.isEmpty() ? juce::String() : ": " + err));
+            std::vector<float> in0 (256), in1 (256, 0.0f), o0 (256), o1 (256);
+            const float* ins[2] = { in0.data(), in1.data() };
+            float* outs[2] = { o0.data(), o1.data() };
+            for (int b = 0; b < 48000 / 256; ++b)
+            {
+                for (int i = 0; i < 256; ++i) in0[(size_t) i] = 0.5f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 1000.0 * (b * 256 + i) / 48000.0);
+                s.engine.process (ins, 2, outs, 2, 256);
+            }
+            s.stopRecording();
+            check (! s.recording, "para");
+        }
+        juce::Array<juce::File> files = dir.findChildFiles (juce::File::findFiles, true, "*.wav");
+        files.sort();
+        check (files.size() == 2, "dos fitxers: " + [&] { juce::StringArray n; for (auto& f : files) n.add (f.getFileName()); return n.joinIntoString (", "); }());
+        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        for (const auto& f : files)
+        {
+            std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (f));
+            if (r == nullptr) { check (false, "es llegeix " + f.getFileName()); continue; }
+            juce::AudioBuffer<float> b ((int) r->numChannels, (int) r->lengthInSamples);
+            r->read (&b, 0, (int) r->lengthInSamples, 0, true, true);
+            const bool input = f.getFileName().contains ("entrada");
+            const float pk = b.getMagnitude (0, b.getNumSamples() / 2, b.getNumSamples() / 2);
+            check (r->sampleRate == 48000.0 && r->bitsPerSample == 24 && (int) r->numChannels == (input ? 1 : 2) && r->lengthInSamples >= 47000 && pk > 0.05f
+                       && (! input || std::abs (pk - 0.5f) < 0.01f),
+                   f.getFileName() + ": " + juce::String ((int) r->numChannels) + " canal(s), " + juce::String (r->lengthInSamples) + " mostres a "
+                       + juce::String (r->sampleRate, 0) + " Hz, " + juce::String (r->bitsPerSample) + " bits, pic " + juce::String (pk, 3));
+        }
+        dir.deleteRecursively();
+        std::printf ("%s\n", fails == 0 ? "TOT CORRECTE" : "HI HA ERRORS");
+        return fails == 0;
+    }
+
+    bool multiCardTest()
+    {
+        int fails = 0;
+        auto check = [&] (bool ok, const juce::String& what) { std::printf ("%s  %s\n", ok ? "ok   " : "FALLA", what.toRawUTF8()); if (! ok) ++fails; };
+        const auto devs = multicard::list();
+        for (const auto& d : devs) std::printf ("       %s: IN %d, OUT %d, %.0f Hz\n", d.name.c_str(), d.ins, d.outs, d.rate);
+        // dues targetes: les dues primeres que tenen sortides o entrades (la primera, el rellotge)
+        if (devs.size() < 2) { std::printf ("Calen dues targetes per provar-ho\n"); return false; }
+        const auto& a = devs[0];
+        const auto& b = devs[1];
+        std::string err;
+        const bool made = multicard::create ({ a.uid, b.uid }, a.uid, err);
+        check (made && multicard::exists(), "l'agregat amb " + S (a.name) + " i " + S (b.name) + (made ? juce::String() : ": " + S (err)));
+        if (! made) return false;
+        juce::AudioDeviceManager dm;
+        dm.initialise (mixer::Engine::kMaxPhys, mixer::Engine::kMaxPhys, nullptr, false);
+        const juce::String e = Session::openAggregate (dm);
+        auto* dev = dm.getCurrentAudioDevice();
+        const int ins = dev ? dev->getActiveInputChannels().countNumberOfSetBits() : -1, outs = dev ? dev->getActiveOutputChannels().countNumberOfSetBits() : -1;
+        check (e.isEmpty() && dev != nullptr && dev->getName() == multicard::kName && ins == a.ins + b.ins && outs == a.outs + b.outs,
+               "JUCE l'obre: " + (dev ? dev->getName() : juce::String ("cap")) + ", IN " + juce::String (ins) + " (" + juce::String (a.ins + b.ins)
+                   + "), OUT " + juce::String (outs) + " (" + juce::String (a.outs + b.outs) + ")" + (e.isEmpty() ? juce::String() : ": " + e));
+        struct Count : juce::AudioIODeviceCallback
+        {
+            std::atomic<int> blocks { 0 };
+            void audioDeviceIOCallbackWithContext (const float* const*, int, float* const* out, int nOut, int n, const juce::AudioIODeviceCallbackContext&) override
+            {
+                for (int c = 0; c < nOut; ++c) if (out[c] != nullptr) std::fill (out[c], out[c] + n, 0.0f);
+                ++blocks;
+            }
+            void audioDeviceAboutToStart (juce::AudioIODevice*) override {}
+            void audioDeviceStopped() override {}
+        } count;
+        dm.addAudioCallback (&count);
+        juce::Thread::sleep (600);
+        dm.removeAudioCallback (&count);
+        check (count.blocks.load() > 10, "sona: " + juce::String (count.blocks.load()) + " blocs en 0,6 s");
+        dm.closeAudioDevice();
+        multicard::destroy();
+        check (! multicard::exists(), "treure l'agregat");
+        std::printf ("%s\n", fails == 0 ? "TOT CORRECTE" : "HI HA ERRORS");
+        return fails == 0;
     }
 
     void latencyInfo()

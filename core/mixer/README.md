@@ -26,7 +26,8 @@ ha); les tires noves van després de l'última de la seva mena, i les esborrades
 `clearAllOrder` el treu (PER GRUPS).
 
 El color de cada tira (`color`: RRGGBB; `colour`, `setColour`) el tria l'usuari. Un número (les escenes d'abans) o
-"" vol dir cap. No toca el so (no és a `sig`).
+"" vol dir cap. `colorStrong` (`colourStrong`, `setColourStrong`): FORT, el tenyit es veu més. No toquen el so (no
+són a `sig`).
 
 Cada tira: entrades (físiques i envios) → guany i fase → LO CUT / HI CUT → **GATE** → **EQ** (la Pro-Q 3: fins a 24
 bandes, també dinàmiques; vegeu "EQ") → **COMP** → inserts → *pre* → mute, fader, pan → *post* (sempre L/R).
@@ -138,6 +139,17 @@ igual als dos costats (0 dB); una d'estèreo, L a L i R a R. Després: MONO, el 
   latència del main.
 - Sense clics: una font nova entra amb una rampa des de zero; la que surt es queda un pla més amb guany 0 (rampa a zero).
 
+## Gravar
+
+Les fonts són de l'escena: `"rec": { "src": [ { "strip", "tap" } ] }` (`Model::recSources`, `setRecSources`; sense:
+el primer main, `post`; les tires esborrades no hi surten). El motor no les llegeix de l'escena: l'app les hi passa en
+començar (`Engine::setRecord`, i un pla nou) i les treu en parar. Al pla, cada font (`PlanRec`) té el retard que la
+deixa alineada amb la que arriba més tard (com les sortides: `tapT`), i un buffer L/R d'un tros. A cada tros, el fil
+d'àudio les passa a un `Engine::RecordSink` (`record (k, L, R, n)`; `R` nullptr si la presa és mono: una tira mono
+abans del fader). `setRecordSink` (fil de missatges) canvia el sink i espera que el fil d'àudio hagi acabat el tros
+(`sinkBusy`): quan torna, el sink vell ja no rep res (la prova ho fa 300 vegades mentre sona; net amb TSan). L'app hi
+posa `Session::Recorder`: un `AudioFormatWriter::ThreadedWriter` (WAV) per font, que escriu al disc des d'un altre fil.
+
 ## Latència
 
 Cada tira en té una (el 1176 (circuit): 31 mostres; els plugins: la que diuen). El motor calcula quan arriba el senyal
@@ -219,7 +231,7 @@ n'ha enganxat.
 - `ModInserts`: substitueix els inserts, cada un amb un `uid` nou (`newUid`), perquè és un altre plugin o efecte amb el
   mateix estat. L'app hi ha copiat abans l'estat dels plugins (`PluginRack::captureStates (model, id)`).
 - `ModSends`: substitueix els envios; només els que `canSend` (sense bucles).
-- `ModFader`: fdr, pan, mute. `ModName`: name, color.
+- `ModFader`: fdr, pan, mute. `ModName`: name, color, colorStrong.
 
 L'app la passa pel porta-retalls en JSON (`consolelab.mixer.strip`, amb un `token` per saber si és de la mateixa
 escena), i el diàleg `PasteStripDialog` tria els mòduls i les tires.

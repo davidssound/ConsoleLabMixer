@@ -32,6 +32,7 @@
 #include <cmath>
 #include <map>
 #include <memory>
+#include <thread>
 #include <vector>
 #include "MixerState.h"
 #include "TaskPool.h"
@@ -254,6 +255,31 @@ public:
             p->latency = std::max (p->latency, monT);   // (el monitor també surt per la targeta: compta a la latència)
         }
 
+        // Gravar: cada font, alineada a la que arriba més tard (les pistes queden a lloc entre elles)
+        {
+            int recT = 0;
+            for (const auto& r : recSrc)
+                if (auto it = index.find (r.strip); it != index.end() && placed[(size_t) it->second]) recT = std::max (recT, tapT (it->second, r.tap));
+            std::map<std::pair<int, int>, bool> keepRec;
+            recMono.clear();
+            for (int k = 0; k < (int) recSrc.size(); ++k)
+            {
+                const auto& r = recSrc[(size_t) k];
+                auto it = index.find (r.strip);
+                if (it == index.end() || ! placed[(size_t) it->second]) { recMono.push_back (false); continue; }   // (ja no hi és: res)
+                const int i = it->second;
+                auto pr = std::make_unique<PlanRec>();
+                pr->k = k; pr->src = i; pr->tap = r.tap;
+                pr->mono = ! st.strips[(size_t) i].stereo && r.tap != TapPost;
+                pr->delay = recT - tapT (i, r.tap);
+                keepRec[{ r.strip, r.tap }] = true;
+                pr->dl = needDelay (reg.rec[{ r.strip, r.tap }].dl, pr->delay, 2);
+                recMono.push_back (pr->mono);
+                p->rec.push_back (std::move (pr));
+            }
+            for (auto it = reg.rec.begin(); it != reg.rec.end();) it = keepRec.count (it->first) ? std::next (it) : reg.rec.erase (it);
+        }
+
         // El que ja no hi és surt del registre (el pla vell en guarda una còpia fins que es retira)
         for (auto it = reg.strips.begin(); it != reg.strips.end();)
             it = index.count (it->first) ? std::next (it) : reg.strips.erase (it);
@@ -302,6 +328,27 @@ public:
     const Meters& monitorMeters() const { return monMeter; }  // el monitor: postL / postR (fil de missatges: takePeak)
     Meters& monitorMeters() { return monMeter; }
 
+    // ---- Gravar: unes preses de tires (alineades entre elles, com les sortides) cap a un RecordSink ------------
+    // El sink rep cada tros al fil d'àudio: no pot reservar memòria ni bloquejar (l'app hi posa ThreadedWriter).
+    struct RecordSink
+    {
+        virtual ~RecordSink() = default;
+        virtual void record (int k, const float* L, const float* R, int n) = 0;      // k: la font; R nullptr: mono
+    };
+    struct RecSrc { int strip = 0; int tap = TapPost; };
+    // (fil de missatges) Les fonts: valen des del pla següent (cal publish). Una presa mono (d'una tira mono, abans del
+    // fader) arriba en mono.
+    void setRecord (std::vector<RecSrc> src) { recSrc = std::move (src); }
+    const std::vector<RecSrc>& recordSources() const { return recSrc; }
+    // (fil de missatges) On van (nullptr: enlloc). Quan torna, el fil d'àudio ja no fa servir el sink d'abans.
+    void setRecordSink (RecordSink* s)
+    {
+        sink.store (s, std::memory_order_seq_cst);
+        while (sinkBusy.load (std::memory_order_seq_cst)) std::this_thread::yield();
+    }
+    // (fil de missatges) Si la font k de l'últim pla és mono
+    bool recordMono (int k) const { return k >= 0 && k < (int) recMono.size() && recMono[(size_t) k]; }
+
     // Fil d'àudio. in[k] / out[k]: canals de la targeta (nullptr = no n'hi ha)
     void process (const float* const* in, int numIn, float* const* out, int numOut, int n)
     {
@@ -339,6 +386,21 @@ public:
                 float* dst = out[o.phys] + off;
                 if (o.dl != nullptr) o.dl->run (0, s, dst, c.len, o.delay, p->fade);
                 else std::copy (s, s + c.len, dst);
+            }
+            // gravar
+            if (! p->rec.empty())
+            {
+                sinkBusy.store (true, std::memory_order_seq_cst);
+                RecordSink* rs = sink.load (std::memory_order_seq_cst);
+                for (size_t k = 0; k < p->rec.size(); ++k)
+                {
+                    auto& r = *p->rec[k];
+                    const auto& sd = *p->strips[(size_t) r.src].dsp;
+                    r.dl->run (0, sd.tap (r.tap, 0), r.L.data(), c.len, r.delay, p->fade);
+                    if (! r.mono) r.dl->run (1, sd.tap (r.tap, 1), r.R.data(), c.len, r.delay, p->fade);
+                    if (rs != nullptr) rs->record (r.k, r.L.data(), r.mono ? nullptr : r.R.data(), c.len);
+                }
+                sinkBusy.store (false, std::memory_order_seq_cst);
             }
         }
     }
@@ -657,6 +719,7 @@ private:
         std::vector<PlanEdge> in;
     };
     struct PlanOut { int phys = 0, src = 0, tap = TapPost, side = 0, delay = 0; std::shared_ptr<Delay> dl; };   // src -1: el monitor
+    struct PlanRec { int k = 0, src = 0, tap = TapPost, delay = 0; bool mono = false; std::shared_ptr<Delay> dl; std::array<float, kChunk> L {}, R {}; };
     struct PlanMon
     {
         std::vector<PlanEdge> in;                      // les fonts (els solos, o la font sense solo)
@@ -672,6 +735,7 @@ private:
         std::vector<std::vector<int>> levels;
         std::vector<PlanOut> outs;
         PlanMon mon;
+        std::vector<std::unique_ptr<PlanRec>> rec;     // les fonts que es graven (k: la posició a setRecord)
     };
     // El monitor (només el fil d'àudio)
     struct MonDsp
@@ -793,9 +857,14 @@ private:
         std::map<std::pair<int, int>, RegEdge> edges;
         std::map<int, RegOut> outs;
         std::map<std::pair<int, int>, RegEdge> mon;    // (id, presa) -> la font del monitor
-        void clear() { strips.clear(); edges.clear(); outs.clear(); mon.clear(); }
+        std::map<std::pair<int, int>, RegOut> rec;     // (id, presa) -> el retard d'una font que es grava
+        void clear() { strips.clear(); edges.clear(); outs.clear(); mon.clear(); rec.clear(); }
     };
     Registry reg;
+    std::vector<RecSrc> recSrc;                        // (fil de missatges) el que es grava
+    std::vector<bool> recMono;                         // (fil de missatges) de l'últim pla: quines fonts són mono
+    std::atomic<RecordSink*> sink { nullptr };
+    std::atomic<bool> sinkBusy { false };              // (el fil d'àudio hi escriu ara)
     MonDsp mon;                                        // (fil d'àudio)
     int work = 0;                                      // (fil de missatges)
     Meters monMeter;

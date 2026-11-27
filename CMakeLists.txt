@@ -32,7 +32,7 @@ juce_add_gui_app (ConsoleLabMixer
     ICON_BIG       "${CMAKE_CURRENT_SOURCE_DIR}/resources/icona.png"      # (la fa resources/icona.py)
     MICROPHONE_PERMISSION_ENABLED TRUE
     MICROPHONE_PERMISSION_TEXT "Console Lab Mixer fa servir les entrades de la targeta de so com a entrades del mesclador.")
-target_sources (ConsoleLabMixer PRIVATE src/MixerMain.cpp ui/Graphs.cpp)
+target_sources (ConsoleLabMixer PRIVATE src/MixerMain.cpp src/MultiCard.cpp ui/Graphs.cpp)
 target_include_directories (ConsoleLabMixer PRIVATE core src ui)
 target_compile_definitions (ConsoleLabMixer PRIVATE
     JUCE_WEB_BROWSER=0

@@ -162,9 +162,10 @@ els circuits del LA-2A i el 1176).
     canal nou va després de l'últim canal. **PER GRUPS** (al costat d'ORDENA) hi torna a posar l'ordre per grups.
   - A **CANALS**, **BUSOS** i **MAINS · MATRIUS**, cada tira es mou dins del seu grup. Aquest ordre (canals, busos,
     mains, matrius) és el de TOTS mentre no n'hi hagis fet un de lliure.
-- **Colors:** clic dret al nom d'una tira a CANALS, o **COLOR** a la pàgina CANAL. Hi ha 12 colors i "Sense color". La
-  tira queda tenyida, translúcida (a CANALS, tota la tira; a CANAL, la franja del nom i la caixa del fader). Es desa
-  amb l'escena, i "NOM I COLOR" l'enganxa a una altra tira.
+- **Colors:** clic dret al nom d'una tira a CANALS, o **COLOR** a la pàgina CANAL. Hi ha 12 colors, cada un també
+  **matisat** (més suau: vermell i vermell matisat...), i "Sense color". La tira queda tenyida, translúcida (a CANALS,
+  tota la tira; a CANAL, la franja del nom i la caixa del fader). **FORT** (al costat de COLOR, o al menú del color)
+  fa que el mateix color es vegi més. Es desa amb l'escena, i "NOM I COLOR" l'enganxa a una altra tira (també FORT).
 - A la pàgina CANAL, **◀ ▶** van al canal anterior o al següent, en l'ordre de TOTS.
 - **Desfer i refer:** Edita → Desfés (⌘Z) i Refés (⇧⌘Z). Desfà qualsevol canvi de l'escena (valors, tires, envios,
   inserts, ordre, colors...), fins a 200 passos. Moure un fader o girar un potenciòmetre seguit és un sol pas. No
@@ -173,7 +174,22 @@ els circuits del LA-2A i el 1176).
   història.
 - **Escenes** `.clmix` (JSON): Arxiu → Escena nova (⌘N), Obre (⌘O), Desa (⌘S), Desa com a (⇧⌘S) (si l'escena encara
   no té fitxer, Desa pregunta on, com Desa com a). L'escena actual es desa sola i es torna
-  a obrir en engegar. Configuració → Targeta de so.
+  a obrir en engegar.
+- **Diverses targetes de so a la vegada:** Configuració → Targetes de so... A dalt, marca les que han de sonar juntes
+  i tria quina fa de **rellotge**; **FES-LES SONAR JUNTES**. L'app en fa un dispositiu agregat de CoreAudio (privat:
+  només el veu ella; com els d'Audio MIDI Setup), on les altres corregeixen la deriva respecte al rellotge (millor si
+  van sincronitzades per word clock o ADAT). Les entrades i les sortides van seguides, en l'ordre de la llista (el
+  diàleg diu quines són de cada targeta: "BlackHole: IN 1-64", "Micròfon: IN 65"...). Es recorda: en engegar, es torna
+  a fer. **UNA SOLA TARGETA** hi torna (la del rellotge). A sota, el selector de sempre (buffer, freqüència, canals).
+  Només al Mac.
+- **Gravar:** el botó **● GRAVA** de la barra de dalt (o Arxiu → Grava, ⌘R) comença i para; gravant, és vermell i diu
+  el temps. **Arxiu → Gravació...** (o clic dret al botó): les **fonts** (qualsevol tira: el main, les matrius, els
+  busos, els canals; cadascuna POST fader, PRE fader o ENTRADA, és a dir, multipista), la **carpeta** i el **format**
+  (WAV 24 bits o 32 bits en coma flotant). Cada font és un fitxer (estèreo; mono si la presa és mono: l'entrada o el
+  PRE d'un canal mono), i totes queden alineades entre elles (amb la latència compensada, com les sortides). Cada presa
+  va a una carpeta nova amb el nom de l'escena i l'hora (per defecte, a Música/Console Lab Mixer). Les fonts són de
+  l'escena; per defecte, el main. L'àudio passa al disc des d'un altre fil, amb 4 s de coixí: si el disc no arriba, ho
+  diu (blocs perduts). Si la targeta canvia de freqüència, la presa s'acaba.
 - **LATÈNCIA** a la barra de dalt: el total de l'entrada a la sortida i, a sota, de què surt: **targeta** (entrada i
   sortida, cadascuna amb el buffer, la latència que diu el dispositiu i el marge de seguretat; amb una targeta
   d'entrada i una altra de sortida, JUCE hi afegeix un buffer per sincronitzar-les) i **plugins**: quants plugins i
@@ -207,7 +223,12 @@ L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre 
   càlcul en paral·lel (igual bit a bit que en sèrie) i els canvis mentre sona. Ha de dir TOT CORRECTE.
 - `"Console Lab Mixer" --plugin-selftest`: obre plugins AU d'Apple com a inserts (so, latència, estat, enganxar-los a un
   altre canal amb els mateixos paràmetres).
-- `"Console Lab Mixer" --shot carpeta`: captures de les pàgines (no obre la targeta ni desa res).
+- `"Console Lab Mixer" --shot carpeta`: captures de les pàgines i dels diàlegs de targetes i de gravació (no obre la
+  targeta ni desa res).
+- `"Console Lab Mixer" --record-test`: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, pel mateix camí
+  que el botó GRAVA, i llegeix els WAV (canals, mostres, format, nivell).
+- `"Console Lab Mixer" --multicard-test`: fa un agregat amb les dues primeres targetes del Mac, l'obre (sense tocar la
+  configuració), mira que hi hagi tots els canals i que soni, i el treu.
 - `"Console Lab Mixer" --scan-test [VST3|AU]`: la cerca de plugins sencera, amb una llista nova en una carpeta temporal
   (no toca la de l'app); escriu el registre i surt.
 - `"Console Lab Mixer" --check-open [text] [quants]`: obre els plugins de la llista de l'app que contenen el text (els
@@ -242,6 +263,7 @@ src/MixerMain.cpp    l'app: sessió (escena, motor, fils, targeta), pàgines CAN
 src/PluginRack.h     els plugins VST3 / AU dels inserts (obrir, estat, latència, finestres)
 src/PluginScan.h     la cerca de plugins (al fil principal, dient per on va)
 src/PluginBrowser.h  "+ PLUGIN": la finestra per triar-ne un (cerca, fabricants, plugins, recents)
+src/MultiCard.*      diverses targetes a la vegada: l'agregat de CoreAudio (Mac)
 core/mixer/          el nucli del mesclador (vegeu core/mixer/README.md): MixerModel (escena), MixerEngine (motor),
                      TaskPool (fils), FxInsert (els efectes nostres als inserts), MixerState, ProEq (l'EQ: la Pro-Q 3),
                      Shown (els models dels menús)
