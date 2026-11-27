@@ -6,12 +6,14 @@ Sense JUCE: es prova amb `mixer_tests` (des de `tests/`). Fa servir el nucli cop
 | Fitxer | Què fa |
 |---|---|
 | `MixerState.h` | L'estat que fa servir el motor: `StripCfg` (una tira), `SendCfg`, `OutCfg`, `MixState`; `InsertProcessor` (la interfície dels plugins, que allotja l'app) |
-| `MixerModel.h` | L'escena en JSON (`.clmix`) i els canvis: crear i esborrar tires, valors per camí (`"gate/thr"`, `"eq/bands/2/g"`, `"sends/0/lvl"`), envios sense bucles (`canSend`), sortides físiques, `state()` |
+| `MixerModel.h` | El xou en JSON (`.clmix`) i els canvis: crear i esborrar tires, valors per camí (`"gate/thr"`, `"eq/bands/2/g"`, `"sends/0/lvl"`), envios sense bucles (`canSend`), sortides físiques, `state()` |
 | `MixerEngine.h` | El so: el pla (ordre i nivells del graf, retards), el processat de cada tira i el pas del pla al fil d'àudio |
 | `TaskPool.h` | Reparteix les tires d'un nivell entre fils (els nuclis), sense memòria nova ni bloquejos al fil d'àudio |
 | `FxInsert.h` | Els efectes de Console Lab com a inserts: `FxInsert` (una `fxkit::Unit` com a `InsertProcessor`) i `FxRack` (per uid) |
 | `ProEq.h` | L'EQ de les tires: una emulació de la FabFilter Pro-Q 3 (Zero Latency). `pq::Band` -> biquads (`design`), `magDb`, `tick`; les bandes dinàmiques (`Dynamics`); l'EQ sencera d'una tira (`Eq`) |
 | `Shown.h` | Quins models surten als menús de l'app (GATE, DINÀMICA, + EFECTE) i el nom sense "WING " |
+| `Scenes.h` | Les escenes del xou: escenes (cançons) amb parts (sub-escenes), cadascuna una foto amb el seu abast i, si vol, una hora de timecode; cridar-les (`Model::recall`), GO / anterior, Program Change, MSC, `cueAt` |
+| `Timecode.h` | El timecode: hores i fotogrames (24, 25, 29,97 DF, 30), el lector d'LTC (fil d'àudio), l'MTC, el GO del MSC i un generador d'LTC (proves) |
 
 ## Les tires
 
@@ -212,8 +214,8 @@ tira, apagat).
 
 ## Desfer
 
-`snapshot()` torna l'escena sencera en JSON compacte i `restore (text)` hi torna (com `load`, però es queden els
-solos de les tires que encara hi són). La història és de l'app (`Session`: `undo`, `redo`, `watchHistory`): cada pas
+`snapshot()` torna el xou sencer en JSON compacte, menys les escenes, i `restore (text)` hi torna (com `load`, però es
+queden els solos de les tires que encara hi són i les escenes d'ara). La història és de l'app (`Session`: `undo`, `redo`, `watchHistory`): cada pas
 és una foto, i els canvis seguits en fan un de sol (es tanca quan fa 0,4 s que no canvia res i no hi ha cap botó del
 ratolí premut). Un plugin tret guarda el seu últim estat (`PluginRack::closedStates`) perquè desfer el torni igual.
 
@@ -225,16 +227,19 @@ que hi faltin. Un GATE / COMP amb plugin s'enganxa amb un `uid` nou; una EQ d'ab
 L'app la passa pel porta-retalls del Mac en JSON (`consolelab.mixer.section`).
 
 Una tira sencera: `copyStrip` (el JSON de la tira) i `pasteStrip (id, tira, mòduls, newUid)`. Els mòduls es sumen
-(`ModInput`, `ModGate`, `ModEq`, `ModDyn`, `ModInserts`, `ModSends`, `ModFader`, `ModName`; `ModAll`). Torna quants
-n'ha enganxat.
+(`ModInput`, `ModGate`, `ModEq`, `ModDyn`, `ModInserts`, `ModSends`, `ModFader`, `ModPan`, `ModMute`, `ModName`;
+`ModAll`; `kModOrder`: l'ordre de la interfície). Torna quants n'ha enganxat. Al JSON (l'abast i el SAFE de les
+escenes), uns mòduls són una llista de noms (`modsJson` / `modsOf`: `[ "input", "gate", "eq", "dyn", "ins", "sends",
+"fader", "pan", "mute", "name" ]`; `true`: tots; un número: els d'abans, 255 = tots, amb el FADER que era fader, pan i
+mute).
 - `ModInput`: trim, inv, lc, hc. L'entrada física i `stereo` no.
 - `ModInserts`: substitueix els inserts, cada un amb un `uid` nou (`newUid`), perquè és un altre plugin o efecte amb el
   mateix estat. L'app hi ha copiat abans l'estat dels plugins (`PluginRack::captureStates (model, id)`).
 - `ModSends`: substitueix els envios; només els que `canSend` (sense bucles).
-- `ModFader`: fdr, pan, mute. `ModName`: name, color, colorStrong.
+- `ModFader`: fdr. `ModPan`: pan. `ModMute`: mute. `ModName`: name, color, colorStrong.
 
-L'app la passa pel porta-retalls en JSON (`consolelab.mixer.strip`, amb un `token` per saber si és de la mateixa
-escena), i el diàleg `PasteStripDialog` tria els mòduls i les tires.
+L'app la passa pel porta-retalls en JSON (`consolelab.mixer.strip`, amb un `token` per saber si és del mateix
+xou), i el diàleg `PasteStripDialog` tria els mòduls i les tires.
 
 ## Efectes nostres (inserts)
 
@@ -250,10 +255,65 @@ NaN, cap mut) i canvis mentre sona.
 ## Plugins (inserts)
 
 L'app (`src/PluginRack.h`) obre els plugins VST3 / AU i els dona al motor com a `InsertProcessor`
-(`InsertResolver`, des de `Model::state`). A l'escena, cada insert porta `uid`, `name`, `maker`, `format`, `desc` (la
-`PluginDescription` de JUCE en XML) i `state` (base64). L'estat es copia a l'escena abans de desar (`Model::setQuiet`:
+(`InsertResolver`, des de `Model::state`). Al xou, cada insert porta `uid`, `name`, `maker`, `format`, `desc` (la
+`PluginDescription` de JUCE en XML) i `state` (base64). L'estat es copia al xou abans de desar (`Model::setQuiet`:
 no compta com a canvi, i no fa reconfigurar la tira). Si el plugin canvia de latència, es fa un pla nou. Prova:
 `"Console Lab Mixer" --plugin-selftest` (els AU d'Apple: so, latència compensada, estat, treure'n un).
+
+## Escenes
+
+`Scenes.h` (sense JUCE). Les escenes són a `Model::show()`, a part de l'arrel: al fitxer, a `"scenes"` (`load` les en
+treu i `save` les hi torna a posar), però no a `snapshot()`, perquè el desfer no les guardi (cada part porta tota la
+taula, amb l'estat dels plugins). Canviar-les compta com a canvi (`touchShow`: es desaran) però no fa cap pas de desfer.
+
+```
+"scenes": { "list": [ { "name": "Cançó 1", "pc": 0,                 0: el Program Change és la posició
+                        "subs": [ { "name": "Intro", "tc": "01:00:00:00",
+                                    "scope": { "mods": [ "mute" ], "strips": [ { "id": 9, "mods": [ "mute", "ins" ] } ],
+                                               "outs": true, "mon": false, "rec": false },
+                                    "snap": { ...la taula (Model::picture), com al fitxer... } } ] } ],
+            "chase": "song" | "show" }
+```
+
+- **L'abast** (`Model::Scope`): `mods`, els mòduls de totes les tires (també les que es facin després), i `strips`, les
+  que en tenen uns altres (`of (id)`). Al JSON només hi van les tires diferents de `mods`. Els abasts d'abans (`"all"`,
+  `"strips": [ 3, 5 ]`, `"mods": 255`) es llegeixen.
+- **Cridar** (`scenes::recall` -> `Model::recall (foto, abast)`): de cada tira de la foto que hi és ara, els mòduls de
+  l'abast que no són SAFE (`of (id) & ~safeOf (id)`; els de `pasteStrip`; `ModInput` sense l'entrada física ni `stereo`). Els llocs
+  GATE / COMP i els inserts es copien amb el mateix `uid` (és el mateix plugin); torna on són els plugins cridats, i
+  l'app hi posa l'estat de la foto (`PluginRack::applyStates`: només si és diferent; dels que s'havien tret, oblida
+  l'estat guardat per al desfer). Els envios: primer es buiden tots els de les tires cridades i després es posen els
+  que `canSend` (un de vell d'una altra tira no en fa caure cap de bo). E/S (`outs`), MONITOR (`mon`) i GRAVACIÓ
+  (`rec`), si són a l'abast i no són SAFE. No es creen ni s'esborren tires.
+- **RECALL SAFE**: a la tira, `"safe": true` (sencera) o uns mòduls (`[ "eq", "mute" ]`; `safeMods`, `setSafeMods`;
+  `safe` / `setSafe`: sencera o res; no és a `sig`: no la reconfigura); a l'arrel, `"safe": { "mods": [...] }` (els
+  mòduls de totes les tires: `globalSafeMods`, `setGlobalSafeMods`) i `"outs"`, `"mon"`, `"rec"` (`globalSafe`,
+  `setGlobalSafe`). `safeOf (id)`: els de la tira i els de totes. Una foto no els canvia mai.
+- **Timecode**: `cueAt (model, escena, hora, totXou)` torna la part amb l'hora més alta que no passa de l'hora (per
+  `Time::key()`: no depèn de la freqüència); `"chase": "song"` només mira l'escena d'ara. L'app (`Session::pollCues`)
+  la crida quan canvia (no cada fotograma): així una part cridada a mà mana fins que el timecode arriba a una altra.
+- **Ordre**: `sortByTc (model, posicions)` ordena per l'hora les parts de cada escena i, amb `"chase": "show"`, les
+  escenes (per la primera hora). Ordre estable; les que no tenen hora van enganxades a la d'abans (les del principi, al
+  principi). Les posicions que se li donen (l'actual, la triada, la del timecode) segueixen el seu element. L'app hi
+  passa en acabar d'escriure una hora, amb ▲ ▼, en canviar on mira el timecode i en obrir un xou (`Session::sortCues`).
+- `next` / `prev` (GO i ANTERIOR, passant de cançó), `songForProgram` (el Program Change: primer el número posat,
+  després la posició), `cue ("3.2")` (el MSC).
+
+**Timecode.h**: `LtcReader` (fil d'àudio, sense memòria nova): el signe amb histèresi relativa al pic (es llegeix des
+de -40 dBFS i amb la fase girada), el temps entre canvis (llarg: 0; dos de curts: 1), la sincronia (`0xBFFC` amb els
+bits en l'ordre que arriben), les xifres BCD; la freqüència surt de les mostres de cada fotograma i del bit de
+drop-frame. Publica en un atòmic (`pack`: l'hora, la freqüència i un comptador) el fotograma +1 (en acabar de llegir-lo
+ja som al següent). `MtcReader`: els 8 quarts de fotograma en ordre (+2 fotogrames, com diu l'MTC) i el fotograma
+sencer. `mscGo`: F0 7F dev 02 fmt 01 [cue] F7. `toFrames` / `fromFrames`: amb el drop-frame (17.982 fotogrames cada 10
+minuts). `ltcBits`: els 80 bits d'un fotograma (BCD, drop-frame, bits d'usuari, sincronia) amb el bit de correcció de
+polaritat (el 27; a 25 fps, el 59), que fa parells els uns: tots els fotogrames comencen amb el mateix signe.
+`LtcWriter` (el generador del plugin `plugins/ltcgen/`; fil d'àudio, sense memòria nova): el so és una funció de la
+posició en fotogrames (amb decimals), així que es pot saltar on sigui sense trencar la bifase; `speed` (29,97 DF, i
+23,976 / 29,97 ND amb el "pull" de 1000/1001). Cada mostra és la mitjana del senyal ideal en els últims 31,25 µs (o
+una mostra): pujada de 25 µs (10-90 %) i sense aliàsing. Proves: l'LTC generat (`ltcSignal`, quadrat pur) a 24, 25,
+29,97 DF i 30, amb brossa, a -40 dBFS i girat; `LtcWriter` a les sis velocitats (44,1, 48 i 96 kHz), amb salts
+endavant i enrere, la polaritat i el flanc; l'MTC; el MSC; tot el dia de fotogrames a les quatre freqüències; i a
+l'app, `--scene-test`.
 
 ## Pendent
 

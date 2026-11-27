@@ -51,6 +51,39 @@ target_link_libraries (ConsoleLabMixer
         juce::juce_recommended_lto_flags
         juce::juce_recommended_warning_flags)
 
+# ---- El plugin generador d'LTC (VST3, AU i app autònoma): plugins/ltcgen/ --------------
+# En compilar-lo es copia a ~/Library/Audio/Plug-Ins (VST3 i Components). L'app autònoma: ConsoleLabMixer_artefacts/.../Standalone
+option (CLMIXER_BUILD_PLUGINS "Compila el plugin generador d'LTC" ON)
+if (CLMIXER_BUILD_PLUGINS)
+    juce_add_plugin (CLMLtcGen
+        PRODUCT_NAME              "CLM Generador LTC"
+        COMPANY_NAME              "DavidsSound"
+        BUNDLE_ID                 com.davidssound.clmltcgen
+        PLUGIN_MANUFACTURER_CODE  Dvsd
+        PLUGIN_CODE               Ltcg
+        FORMATS                   VST3 AU Standalone
+        IS_SYNTH                  FALSE
+        NEEDS_MIDI_INPUT          FALSE
+        NEEDS_MIDI_OUTPUT         FALSE
+        IS_MIDI_EFFECT            FALSE
+        VST3_CATEGORIES           Fx Tools Generator
+        AU_MAIN_TYPE              kAudioUnitType_Effect
+        MICROPHONE_PERMISSION_ENABLED TRUE
+        MICROPHONE_PERMISSION_TEXT "El Generador LTC obre la targeta de so (no fa servir el que hi entra)."
+        COPY_PLUGIN_AFTER_BUILD   TRUE)
+    target_sources (CLMLtcGen PRIVATE plugins/ltcgen/LtcGen.cpp)
+    target_include_directories (CLMLtcGen PRIVATE core ui)
+    target_compile_definitions (CLMLtcGen PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
+    target_link_libraries (CLMLtcGen
+        PRIVATE
+            juce::juce_audio_utils
+            juce::juce_audio_processors
+        PUBLIC
+            juce::juce_recommended_config_flags
+            juce::juce_recommended_lto_flags
+            juce::juce_recommended_warning_flags)
+endif()
+
 # ---- Proves del nucli (sense JUCE): des de tests/ ------------------------------
 option (CLMIXER_BUILD_TESTS "Compila les proves del nucli" ON)
 if (CLMIXER_BUILD_TESTS)
@@ -67,6 +100,6 @@ endif()
 # guanyen. En Release no canvia res. Per depurar pas a pas: -DCLMIXER_FAST_DEBUG=OFF. (No a MSVC: /O2 i /RTC1.)
 option (CLMIXER_FAST_DEBUG "Compila el nostre codi optimitzat també en Debug" ON)
 if (CLMIXER_FAST_DEBUG AND NOT MSVC)
-    file (GLOB CLMIXER_OUR_SOURCES CONFIGURE_DEPENDS src/*.cpp ui/*.cpp tests/*.cpp)
+    file (GLOB CLMIXER_OUR_SOURCES CONFIGURE_DEPENDS src/*.cpp ui/*.cpp tests/*.cpp plugins/*/*.cpp)
     set_source_files_properties (${CLMIXER_OUR_SOURCES} PROPERTIES COMPILE_OPTIONS "-O3")
 endif()

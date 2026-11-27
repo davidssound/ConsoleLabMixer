@@ -12,6 +12,7 @@
 #include "mixer/MixerEngine.h"
 #include "mixer/FxInsert.h"
 #include "mixer/Shown.h"
+#include "mixer/Scenes.h"
 #include "../fxkit/ui/FxEditor.h"                // la finestra dels efectes (compartida amb M32Emu)
 #include "CpuMeter.h"
 #include "WingLook.h"
@@ -58,6 +59,34 @@ juce::String kindName (Kind k)
     return {};
 }
 const juce::Colour soloCol { 0xffe8c547 };            // el groc del SOLO
+const juce::Colour safeCol { 0xffd9822b };            // el taronja del RECALL SAFE
+
+// Els mòduls d'una tira (en l'ordre de Model::kModOrder): el nom curt (les graelles), el llarg i què són
+juce::String modShort (int k)
+{
+    static const char* n[] = { "ENTRADA", "GATE", "EQ", "DIN", "INS", "ENVIOS", "FADER", "PAN", "MUTE", "NOM" };
+    return k >= 0 && k < mixer::Model::kModules ? juce::String (n[k]) : juce::String();
+}
+juce::String modLong (int k)
+{
+    static const char* n[] = { "ENTRADA", "GATE", "EQ", "DINÀMICA", "INSERTS", "ENVIOS", "FADER", "PAN", "MUTE", "NOM I COLOR" };
+    return k >= 0 && k < mixer::Model::kModules ? U (n[k]) : juce::String();
+}
+juce::String modTip (int k)
+{
+    static const char* n[] = { "Trim, fase i filtres LC / HC (l'entrada física i mono / estèreo, no)", "El GATE sencer (també un plugin)", "L'EQ sencera",
+                               "La DINÀMICA sencera (també un plugin)", "Els plugins i els efectes de la tira, amb els seus paràmetres",
+                               "Els envios (i el mode, als busos)", "El fader", "El pan", "El mute", "El nom i el color" };
+    return k >= 0 && k < mixer::Model::kModules ? U (n[k]) : juce::String();
+}
+// "EQ, MUTE" (tots: "tot"; cap: "res")
+juce::String modList (unsigned m)
+{
+    if ((m & mixer::Model::ModAll) == mixer::Model::ModAll) return U ("tot");
+    juce::StringArray a;
+    for (int k = 0; k < mixer::Model::kModules; ++k) if (m & mixer::Model::kModOrder[k]) a.add (modLong (k));
+    return a.isEmpty() ? U ("res") : a.joinIntoString (", ");
+}
 
 // On surt el monitor ("OUT 3-4"; buit: enlloc)
 juce::String monitorOuts (const mixer::Model& m)
@@ -90,16 +119,17 @@ void makeRealtime (double periodMs)
 // ============================================================================================================
 // Sessió: l'escena (model), el motor, els fils, la targeta i els plugins
 // ============================================================================================================
-class Session : private juce::Timer, public juce::AudioIODeviceCallback
+class Session : private juce::Timer, public juce::AudioIODeviceCallback, private juce::MidiInputCallback
 {
 public:
-    // shot: per a les captures (--shot): sense targeta i sense desar res
-    explicit Session (bool shotMode = false) : shot (shotMode)
+    // shot: per a les captures (--shot): sense targeta i sense desar res. own: una configuració a part (les proves que
+    // en canvien coses: no toquen la de l'app)
+    explicit Session (bool shotMode = false, const juce::File& own = {}) : shot (shotMode)
     {
         juce::PropertiesFile::Options opt;
         opt.applicationName = "Console Lab Mixer"; opt.filenameSuffix = ".settings"; opt.folderName = "Console Lab Mixer";
         opt.osxLibrarySubFolder = "Application Support";
-        settings = std::make_unique<juce::PropertiesFile> (opt);
+        settings = own != juce::File() ? std::make_unique<juce::PropertiesFile> (own, opt) : std::make_unique<juce::PropertiesFile> (opt);
         rack = std::make_unique<PluginRack> (*settings);
 
         // Fils per a les tires: els nuclis menys dos (un per a l'àudio, un per a la resta), fins a 8. Quants hi
@@ -142,12 +172,15 @@ public:
             auto xml = settings->getXmlValue ("audioDevice");
             dm.initialise (mixer::Engine::kMaxPhys, mixer::Engine::kMaxPhys, xml.get(), true);
             dm.addAudioCallback (this);
+            ltcIn = settings->getIntValue ("ltcIn", -1);
+            openMidi();
         }
         startTimerHz (30);
     }
     ~Session() override
     {
         stopTimer();
+        midiIns.clear();                                                   // (el fil del MIDI ja no ens crida)
         stopRecording();
         if (! shot) dm.removeAudioCallback (this);
         saveState();
@@ -242,6 +275,125 @@ public:
         changed();
     }
 
+
+    // ---- Escenes (Scenes.h): cridar-les, GO, el MIDI i el timecode ---------------------------------------------
+    // cueSong, cueSub: l'última cridada (-1: cap). Pel MIDI, el Program Change (amb el banc, CC 0) crida una escena (la
+    // seva primera part) i el GO del MIDI Show Control, una part ("3.2") o la següent. El timecode (LTC per una entrada
+    // de la targeta, MTC pel MIDI) fa saltar les parts que tenen hora: quan canvia la que toca (scenes::cueAt), mentre
+    // arriba timecode i SEGUEIX EL TIMECODE és encès.
+    int cueSong = -1, cueSub = -1;
+    void recallCue (int k, int j, bool manual = true)
+    {
+        if (! mixer::scenes::valid (model, k, j)) return;
+        closeStep();                                                        // (el que s'havia fet abans és un altre pas)
+        rack->applyStates (model, mixer::scenes::recall (model, k, j));
+        cueSong = k; cueSub = j;
+        // a mà, mentre corre el timecode: mana la triada fins que el timecode arribi a una altra part
+        if (manual && tcRunning()) tcTarget = mixer::scenes::cueAt (model, cueSong, tcNow, mixer::scenes::wholeShow (model));
+        if (model.strip (selected) == nullptr) selected = -1;
+        changed();
+    }
+    // Desa la taula d'ara a la part (k, j), amb l'estat dels plugins
+    void storeCue (int k, int j) { rack->captureStates (model); mixer::scenes::store (model, k, j); changed(); }
+    // Una escena nova (al final) o una part nova (després de la j), amb la taula d'ara; passa a ser l'actual
+    int addSong()
+    {
+        rack->captureStates (model);
+        const int n = mixer::scenes::count (model);
+        const int k = mixer::scenes::addSong (model, (U ("Escena ") + juce::String (n + 1)).toStdString(), "Part 1");
+        cueSong = k; cueSub = 0; changed();
+        return k;
+    }
+    int addPart (int k, int after)
+    {
+        if (mixer::scenes::song (model, k) == nullptr) return -1;
+        rack->captureStates (model);
+        const int j = mixer::scenes::addSub (model, k, (U ("Part ") + juce::String (mixer::scenes::subCount (model, k) + 1)).toStdString(), after + 1);
+        cueSong = k; cueSub = j; changed();
+        return j;
+    }
+    // Ordena les parts (i, si el timecode mira tot el xou, les escenes) per l'hora de timecode: l'actual (i also) les
+    // segueix
+    bool sortCues (std::pair<int, int>* also = nullptr)
+    {
+        std::pair<int, int> cur { cueSong, cueSub };
+        if (! mixer::scenes::sortByTc (model, { &cur, &tcTarget, also })) return false;
+        cueSong = cur.first; cueSub = cur.second;
+        changed();
+        return true;
+    }
+    void go()   { const auto n = mixer::scenes::next (model, cueSong, cueSub); if (n.first >= 0) recallCue (n.first, n.second); }
+    void back() { const auto n = mixer::scenes::prev (model, cueSong, cueSub); if (n.first >= 0) recallCue (n.first, n.second); }
+
+    // El timecode: l'últim que ha arribat (de l'LTC o de l'MTC), i si corre (n'ha arribat fa menys de 300 ms)
+    mixer::tc::Time tcNow;
+    int tcSource = 0;                                // 1: LTC, 2: MTC
+    bool tcRunning() const { return tcMs > 0.0 && juce::Time::getMillisecondCounterHiRes() - tcMs < 300.0; }
+    bool tcFollow() const { return settings->getBoolValue ("tcFollow", true); }
+    void setTcFollow (bool on) { settings->setValue ("tcFollow", on); tcTarget = { -1, -1 }; changed(); }
+    // L'LTC: l'entrada de la targeta per on arriba (0 = IN 1; -1: cap)
+    int ltcInput() const { return ltcIn.load(); }
+    void setLtcInput (int k) { settings->setValue ("ltcIn", k); ltcIn = k; changed(); }
+    // (les proves: el que entraria per l'entrada de l'LTC)
+    void feedLtc (const float* x, int n) { ltc.process (x, n); }
+    void prepareLtc (double sr) { ltc.prepare (sr); }
+    // El MIDI: el dispositiu ("*": tots; "": cap), el canal del Program Change (0: tots) i què s'hi escolta
+    juce::String midiInput() const { return settings->getValue ("midiIn", ""); }
+    void setMidiInput (const juce::String& id) { settings->setValue ("midiIn", id); openMidi(); changed(); }
+    int midiChannel() const { return midiCh.load(); }
+    void setMidiChannel (int ch) { settings->setValue ("midiCh", ch); midiCh = ch; }
+    bool pcOn() const { return settings->getBoolValue ("midiPc", true); }
+    void setPcOn (bool on) { settings->setValue ("midiPc", on); }
+    bool mscOn() const { return settings->getBoolValue ("midiMsc", true); }
+    void setMscOn (bool on) { settings->setValue ("midiMsc", on); }
+    int midiOpen() const { return (int) midiIns.size(); }
+    juce::String lastMidi;                           // l'últim missatge que ha fet alguna cosa (per a la finestra)
+    double lastMidiMs = 0.0;
+    // (fil de missatges, cada 1/30 s; i les proves) el MIDI que ha arribat i el timecode
+    void pollCues()
+    {
+        std::vector<MidiEvt> ev;
+        { const std::lock_guard<std::mutex> l (midiMutex); ev.swap (midiQueue); }
+        for (const auto& e : ev)
+        {
+            if (e.kind == MidiEvt::Program && pcOn())
+            {
+                const int k = mixer::scenes::songForProgram (model, e.n);
+                lastMidi = "Program Change " + juce::String (e.n) + (k >= 0 ? U (" → escena ") + juce::String (k + 1) : U (" (cap escena)"));
+                if (k >= 0 && mixer::scenes::subCount (model, k) > 0) recallCue (k, 0);
+            }
+            else if (e.kind == MidiEvt::Go && mscOn())
+            {
+                if (e.cue.empty()) { lastMidi = U ("MSC GO"); go(); }
+                else
+                {
+                    const auto c = mixer::scenes::cue (model, e.cue);
+                    lastMidi = U ("MSC GO ") + S (e.cue) + (c.first >= 0 ? juce::String() : U (" (no hi és)"));
+                    if (c.first >= 0) recallCue (c.first, c.second);
+                }
+            }
+            else continue;
+            lastMidiMs = juce::Time::getMillisecondCounterHiRes();
+        }
+        // el timecode: el més nou de l'LTC i de l'MTC
+        for (int src = 0; src < 2; ++src)
+        {
+            mixer::tc::Time t; uint32_t seq = 0;
+            if (mixer::tc::unpack ((src == 0 ? ltc.out : mtc.out).load (std::memory_order_acquire), t, seq) && seq != tcSeq[src])
+            {
+                tcSeq[src] = seq; tcNow = t; tcSource = src + 1; tcMs = juce::Time::getMillisecondCounterHiRes();
+            }
+        }
+        if (! tcRunning()) { tcTarget = { -1, -1 }; return; }
+        if (! tcFollow()) return;
+        const auto target = mixer::scenes::cueAt (model, std::max (0, cueSong), tcNow, mixer::scenes::wholeShow (model));
+        if (target == tcTarget) return;
+        tcTarget = target;
+        if (target.first >= 0 && target != std::pair<int, int> { cueSong, cueSub }) recallCue (target.first, target.second, false);
+    }
+    // (les proves) un missatge MIDI, com si arribés d'un dispositiu
+    void midiForTest (const juce::MidiMessage& m) { handleIncomingMidiMessage (nullptr, m); }
+
     // ---- Diverses targetes a la vegada (MultiCard.h) --------------------------------------------------------
     std::vector<std::string> cards;                  // les que sonen juntes (UID, en ordre); menys de dues: una sola
     std::string clockCard;                           // la del rellotge
@@ -308,6 +460,7 @@ public:
     std::unique_ptr<PluginRack> rack;
     mixer::FxRack fxRack;                            // els efectes nostres dels inserts
     std::function<void (int, const std::string&)> openFx;   // la finestra d'un efecte (tira, uid): la posa la vista
+    std::function<void()> openScenes;                // la finestra de les escenes: la posa l'app
     juce::File currentFile;
     bool unsaved = false;
     std::function<void()> onChanged;                 // la interfície es refà (estructura o valors)
@@ -331,13 +484,13 @@ public:
         return n;
     }
     double sampleRate() const { return rate; }
-    juce::String sceneName() const { return currentFile.existsAsFile() ? currentFile.getFileNameWithoutExtension() : U ("escena sense desar"); }
+    juce::String sceneName() const { return currentFile.existsAsFile() ? currentFile.getFileNameWithoutExtension() : U ("xou sense desar"); }
 
     void changed() { if (onChanged) onChanged(); }
     void select (int id) { selected = id; changed(); }
 
     // ---- Arxiu --------------------------------------------------------------------------------------------
-    void newScene() { rack->closeEditors(); model.newScene (8); currentFile = juce::File(); selected = -1; copyToken.clear(); savedVer = model.version(); unsaved = false; resetHistory(); changed(); }
+    void newScene() { rack->closeEditors(); model.newScene (8); currentFile = juce::File(); selected = -1; cueSong = cueSub = -1; copyToken.clear(); savedVer = model.version(); unsaved = false; resetHistory(); changed(); }
     bool open (const juce::File& f)
     {
         std::string err;
@@ -347,7 +500,8 @@ public:
             juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("No s'ha pogut obrir"), S (err));
             return false;
         }
-        currentFile = f; selected = -1; copyToken.clear(); savedVer = model.version(); unsaved = false; resetHistory(); changed();
+        mixer::scenes::sortByTc (model);                                   // (els xous d'abans)
+        currentFile = f; selected = -1; cueSong = cueSub = -1; copyToken.clear(); savedVer = model.version(); unsaved = false; resetHistory(); changed();
         return true;
     }
     bool saveTo (const juce::File& f)
@@ -413,6 +567,7 @@ public:
         nOut = physOut.empty() ? 0 : physOut.back() + 1;
         physIns = nIn; physOuts = nOut;
         newRate = dev->getCurrentSampleRate() > 0 ? dev->getCurrentSampleRate() : 48000.0;
+        ltc.prepare (newRate.load());
         needPrepare = true;                           // (el pla nou es fa al fil de missatges)
         // els fils de les tires: el període d'aquesta targeta, el seu workgroup, i quanta estona giren (un 35 % del
         // període, fins a 300 us: si giren més, se'ls acaba el temps de temps real i el sistema els fa esperar)
@@ -435,6 +590,8 @@ public:
         std::fill (outPtr.begin(), outPtr.end(), nullptr);
         for (int i = 0; i < numInputChannels && i < (int) physIn.size(); ++i)   inPtr[(size_t) physIn[(size_t) i]] = input[i];
         for (int i = 0; i < numOutputChannels && i < (int) physOut.size(); ++i) outPtr[(size_t) physOut[(size_t) i]] = output[i];
+        if (const int li = ltcIn.load (std::memory_order_relaxed); li >= 0 && li < mixer::Engine::kMaxPhys && inPtr[(size_t) li] != nullptr)
+            ltc.process (inPtr[(size_t) li], numSamples);                  // (el timecode: Timecode.h, sense memòria nova)
         engine.process (inPtr.data(), nIn, outPtr.data(), nOut, numSamples);
         for (int i = (int) physOut.size(); i < numOutputChannels; ++i) juce::FloatVectorOperations::clear (output[i], numSamples);
         if (numSamples > 0)
@@ -476,6 +633,50 @@ public:
 private:
     juce::File autosaveFile() const { return settings->getFile().getSiblingFile ("mixer_actual.json"); }
 
+    // ---- El MIDI i el timecode (fils: el de la targeta escriu l'LTC, el del MIDI l'MTC i la cua) ----------------
+    struct MidiEvt { enum Kind { Program, Go } kind = Program; int n = 0; std::string cue; };
+    mixer::tc::LtcReader ltc;
+    mixer::tc::MtcReader mtc;
+    std::atomic<int> ltcIn { -1 }, midiCh { 0 }, midiBank { 0 };
+    uint32_t tcSeq[2] = { 0, 0 };
+    double tcMs = 0.0;
+    std::pair<int, int> tcTarget { -1, -1 };         // la part que tocava a l'últim timecode (salta quan canvia)
+    std::mutex midiMutex;
+    std::vector<MidiEvt> midiQueue;
+    std::vector<std::unique_ptr<juce::MidiInput>> midiIns;
+    void openMidi()
+    {
+        midiIns.clear();
+        midiCh = settings->getIntValue ("midiCh", 0);
+        const juce::String want = midiInput();
+        if (want.isEmpty()) return;
+        for (const auto& d : juce::MidiInput::getAvailableDevices())
+            if (want == "*" || d.identifier == want)
+                if (auto in = juce::MidiInput::openDevice (d.identifier, this)) { in->start(); midiIns.push_back (std::move (in)); }
+    }
+    // (fil del MIDI) l'MTC, aquí mateix; el Program Change i el GO, a la cua (pollCues)
+    void handleIncomingMidiMessage (juce::MidiInput*, const juce::MidiMessage& m) override
+    {
+        if (m.isQuarterFrame()) { mtc.quarter ((uint8_t) (m.getQuarterFrameSequenceNumber() << 4 | m.getQuarterFrameValue())); return; }
+        if (m.isSysEx())
+        {
+            const auto* d = m.getRawData();
+            const int n = m.getRawDataSize();
+            if (mtc.sysex (d, n)) return;
+            std::string cue;
+            if (mixer::tc::mscGo (d, n, cue)) { const std::lock_guard<std::mutex> l (midiMutex); midiQueue.push_back ({ MidiEvt::Go, 0, cue }); }
+            return;
+        }
+        const int ch = midiCh.load();
+        if (ch > 0 && m.getChannel() != ch) return;
+        if (m.isController() && m.getControllerNumber() == 0) { midiBank = m.getControllerValue(); return; }
+        if (m.isProgramChange())
+        {
+            const std::lock_guard<std::mutex> l (midiMutex);
+            midiQueue.push_back ({ MidiEvt::Program, midiBank.load() * 128 + m.getProgramChangeNumber() + 1, {} });
+        }
+    }
+
     void timerCallback() override
     {
         if (needPrepare.exchange (false))
@@ -497,6 +698,7 @@ private:
             dirty = true;
         }
         watchHistory();
+        pollCues();
         engine.collect();
         if (dirty && ++tick % 300 == 0) { dirty = false; saveState(); }   // (l'escena actual es desa cada ~10 s si hi ha canvis)
     }
@@ -696,10 +898,13 @@ public:
             { M::ModDyn,     "DINÀMICA",   "El model, l'ON i tots els valors", m32ui::dyn },
             { M::ModInserts, "INSERTS",    "Els plugins i els efectes, amb els seus paràmetres (substitueixen els que hi hagi)", juce::Colour (0xff9b7be0) },
             { M::ModSends,   "ENVIAMENTS", "Els enviaments, amb nivell, pan i presa (substitueixen els que hi hagi; els que farien un bucle, no)", busCol },
-            { M::ModFader,   "FADER",      "Fader, pan i mute", wingAccent },
+            { M::ModFader,   "FADER",      "El fader", wingAccent },
+            { M::ModPan,     "PAN",        "El pan", wingAccent },
+            { M::ModMute,    "MUTE",       "El mute", wingAccent },
             { M::ModName,    "NOM I COLOR", "El nom i el color de la tira", mainCol },
         };
-        const unsigned last = (unsigned) ses.settings->getIntValue ("pasteStripModules", (int) (M::ModAll & ~M::ModName));
+        unsigned last = (unsigned) ses.settings->getIntValue ("pasteStripModules", (int) (M::ModAll & ~M::ModName));
+        if (last < 256u && (last & M::ModFader)) last |= M::ModPan | M::ModMute;     // (abans, el FADER era fader, pan i mute)
         for (const auto& m : mods)
         {
             auto b = std::make_unique<juce::TextButton> (U (m.name));
@@ -773,8 +978,8 @@ public:
         for (int row = 0; row < 2; ++row)
         {
             auto line = r.removeFromTop (30);
-            const int w = (line.getWidth() - 3 * 6) / 4;
-            for (int c = 0; c < 4; ++c) { toggles[(size_t) (row * 4 + c)]->setBounds (line.removeFromLeft (w)); line.removeFromLeft (6); }
+            const int w = (line.getWidth() - 4 * 6) / 5;
+            for (int c = 0; c < 5; ++c) { toggles[(size_t) (row * 5 + c)]->setBounds (line.removeFromLeft (w)); line.removeFromLeft (6); }
             r.removeFromTop (6);
         }
         r.removeFromTop (8);
@@ -1700,6 +1905,11 @@ public:
         strongBtn.setClickingTogglesState (true);
         strongBtn.onClick = [this] { if (cur() >= 0) { ses.model.setColourStrong (cur(), strongBtn.getToggleState()); ses.changed(); } };
         addAndMakeVisible (strongBtn);
+        safeBtn.setButtonText ("SAFE");
+        safeBtn.setClickingTogglesState (true);
+        safeBtn.setColour (juce::TextButton::buttonOnColourId, safeCol.darker (0.25f));
+        safeBtn.onClick = [this] { if (cur() >= 0) { ses.model.setSafe (cur(), safeBtn.getToggleState()); ses.changed(); } };
+        addAndMakeVisible (safeBtn);
 
         fader.setSliderStyle (juce::Slider::LinearVertical);
         fader.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
@@ -1828,6 +2038,8 @@ public:
         colourBtn.setBounds (top.removeFromLeft (76).reduced (0, 2));
         top.removeFromLeft (4);
         strongBtn.setBounds (top.removeFromLeft (52).reduced (0, 2));
+        top.removeFromLeft (4);
+        safeBtn.setBounds (top.removeFromLeft (52).reduced (0, 2));
         delBtn.setBounds (top.removeFromRight (150).reduced (0, 2));
         top.removeFromRight (14);
         pasteStripBtn.setBounds (top.removeFromRight (96).reduced (0, 2));
@@ -1874,6 +2086,17 @@ public:
             strongBtn.setColour (juce::TextButton::buttonOnColourId, uc.isTransparent() ? wingAccent : uc);
             strongBtn.setToggleState (ses.model.colourStrong (cur()), juce::dontSendNotification);
             strongBtn.setEnabled (! uc.isTransparent());
+            {
+                const unsigned sm = ses.model.safeMods (cur()), gm = ses.model.globalSafeMods();
+                safeBtn.setToggleState (sm == mixer::Model::ModAll, juce::dontSendNotification);
+                // (només uns mòduls: a mig color)
+                if (sm != 0 && sm != mixer::Model::ModAll) safeBtn.setColour (juce::TextButton::buttonColourId, safeCol.withAlpha (0.35f));
+                else safeBtn.removeColour (juce::TextButton::buttonColourId);
+                juce::String tip = U ("RECALL SAFE: les escenes no toquen aquesta tira. Clic: tota o res; per mòduls, al menú Escenes -> RECALL SAFE.");
+                if (sm != 0 && sm != mixer::Model::ModAll) tip << U ("\nSAFE d'aquesta tira: ") << modList (sm);
+                if (gm != 0) tip << U ("\nSAFE de totes: ") << modList (gm);
+                safeBtn.setTooltip (tip);
+            }
             stereoBtn.setToggleState (ses.model.stereo (cur()), juce::dontSendNotification);
             curves();
         }
@@ -2269,7 +2492,7 @@ private:
         for (const auto* m : basic) add (m);
         box->addSectionHeading (U ("Console Lab"));
         for (const auto* m : ours) add (m);
-        if (other != nullptr) { box->addSectionHeading (U ("De l'escena")); add (other); }
+        if (other != nullptr) { box->addSectionHeading (U ("Del xou")); add (other); }
         // o un plugin (VST3 / AU) en aquest lloc: el GATE és abans de l'EQ
         const bool plug = curM == mixer::kPluginModel;
         const juce::String plugName = S (ses.model.getText (id, sl + "/plugin/name"));
@@ -2336,7 +2559,7 @@ private:
         for (auto* c : std::initializer_list<juce::Component*> { &gateGraph, &dynGraph, &eqGraph, &fader, &stereoBtn, &rtaBtn, &rtaPosBtn }) removeChildComponent (c);
         insNote.clear();
         const int id = cur();
-        for (auto* c : std::initializer_list<juce::Component*> { &title, &nameEd, &delBtn, &moveBtn[0], &moveBtn[1], &copyStripBtn, &pasteStripBtn, &colourBtn, &strongBtn }) c->setVisible (id >= 0);
+        for (auto* c : std::initializer_list<juce::Component*> { &title, &nameEd, &delBtn, &moveBtn[0], &moveBtn[1], &copyStripBtn, &pasteStripBtn, &colourBtn, &strongBtn, &safeBtn }) c->setVisible (id >= 0);
         for (int k = 0; k < 3; ++k) { copyBtn[k]->setVisible (id >= 0); pasteBtn[k]->setVisible (id >= 0); }
         if (id >= 0)
         {
@@ -2790,7 +3013,7 @@ private:
     std::unique_ptr<IconButton> copyBtn[3], pasteBtn[3];
     juce::Label title;
     juce::TextEditor nameEd;
-    juce::TextButton stereoBtn, delBtn, copyStripBtn, pasteStripBtn, colourBtn, strongBtn;
+    juce::TextButton stereoBtn, delBtn, copyStripBtn, pasteStripBtn, colourBtn, strongBtn, safeBtn;
     juce::Slider fader;
     DynGraph gateGraph, dynGraph;
     EqGraph eqGraph;
@@ -3346,7 +3569,7 @@ private:
               << U ("  ·  ") << ses.recTake.getFileName();
             if (ses.recorder.drops.load() > 0) t << U ("  ·  COMPTE: el disc no arriba (") << ses.recorder.drops.load() << U (" blocs perduts)");
         }
-        else t << n << (n == 1 ? U (" font") : U (" fonts")) << U (". Cada presa va a una carpeta nova (l'escena i l'hora).");
+        else t << n << (n == 1 ? U (" font") : U (" fonts")) << U (". Cada presa va a una carpeta nova (el xou i l'hora).");
         status.setText (t, juce::dontSendNotification);
     }
 
@@ -3408,8 +3631,10 @@ private:
     Session& ses;
 };
 
+#include "ScenesWindow.h"                        // les escenes: la finestra i l'indicador de la barra (fa servir Session)
+
 // ============================================================================================================
-// La finestra: barra (nom, escena, CPU), pestanyes, botons per crear tires, i la pàgina
+// La finestra: barra (nom, xou, escena, CPU), pestanyes, botons per crear tires, i la pàgina
 // ============================================================================================================
 class MixerView : public juce::Component, private juce::Timer
 {
@@ -3444,6 +3669,7 @@ public:
         addAndMakeVisible (mon);
         addAndMakeVisible (lat);
         addAndMakeVisible (recBtn);
+        addAndMakeVisible (cueBar);
         tips.setLookAndFeel (&laf);
         ses.onChanged = [this] { pendingSync = true; };
         // la finestra d'un efecte nostre (una per efecte; si ja és oberta, al davant)
@@ -3478,7 +3704,7 @@ public:
         g.setColour (dimText); g.setFont (font (11.0f));
         g.drawText (ses.sceneName() + (ses.unsaved ? U ("  (canvis sense desar)") : juce::String()) + U ("   ·   ") + juce::String ((int) ses.model.stripIds().size()) + " canals"
                     + U ("   ·   ") + juce::String (ses.sampleRate() / 1000.0, 1) + " kHz",
-                    92, 4, std::max (100, recBtn.getX() - 100), 26, juce::Justification::centredLeft);
+                    92, 4, std::max (100, cueBar.getX() - 100), 26, juce::Justification::centredLeft);
     }
     void resized() override
     {
@@ -3488,6 +3714,7 @@ public:
         mon.setBounds (top.removeFromRight (360).reduced (6, 3));
         lat.setBounds (top.removeFromRight (200).reduced (6, 3));
         recBtn.setBounds (top.removeFromRight (100).reduced (6, 4));
+        cueBar.setBounds (top.removeFromRight (std::clamp (top.getWidth() - 230, 170, 300)).reduced (6, 2));
         auto tabRow = r.removeFromTop (34).reduced (10, 3);
         for (int k = 0; k < 3; ++k) { tabs[k].setBounds (tabRow.removeFromLeft (106)); tabRow.removeFromLeft (4); }
         for (auto it = addButtons.rbegin(); it != addButtons.rend(); ++it) { (*it)->setBounds (tabRow.removeFromRight (96)); tabRow.removeFromRight (4); }
@@ -3497,11 +3724,12 @@ public:
 private:
     void timerCallback() override
     {
-        if (pendingSync) { pendingSync = false; pages[(size_t) page]->sync(); mon.refresh(); repaint (0, 0, recBtn.getX(), 34); }
+        if (pendingSync) { pendingSync = false; pages[(size_t) page]->sync(); mon.refresh(); repaint (0, 0, cueBar.getX(), 34); }
         pages[(size_t) page]->tick();
         mon.tick();
         lat.tick();
         recBtn.tick();
+        cueBar.tick();
     }
 
     Session& ses;
@@ -3510,6 +3738,7 @@ private:
     MonitorBar mon;
     LatencyBar lat { ses };
     RecButton recBtn { ses };
+    CueBar cueBar { ses };
     juce::TooltipWindow tips { nullptr, 600 };                // (sense, cap setTooltip de l'app no sortia)
     std::map<std::string, std::unique_ptr<fxkit::ui::FxWindow>> fxWindows;
     juce::TextButton tabs[3];
@@ -3703,7 +3932,7 @@ public:
     bool moreThanOneInstanceAllowed() override
     {
         const auto p = getCommandLineParameters();
-        return p.contains ("--shot") || p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info") || p.contains ("--multicard-test") || p.contains ("--record-test") || p.contains ("--check-open") || p.contains ("--render") || p.contains ("--params");
+        return p.contains ("--shot") || p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info") || p.contains ("--multicard-test") || p.contains ("--record-test") || p.contains ("--scene-test") || p.contains ("--check-open") || p.contains ("--render") || p.contains ("--params");
     }
 
     void initialise (const juce::String& cmd) override
@@ -3724,6 +3953,9 @@ public:
         if (args.contains ("--multicard-test")) { setApplicationReturnValue (multiCardTest() ? 0 : 1); quit(); return; }
         // --record-test: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, sense targeta, i llegeix els WAV
         if (args.contains ("--record-test")) { setApplicationReturnValue (recordTest() ? 0 : 1); quit(); return; }
+        // --scene-test: les escenes amb el MIDI (Program Change, MSC, MTC) i l'LTC, com si arribessin (sense targeta ni
+        // dispositius MIDI, i amb una configuració a part)
+        if (args.contains ("--scene-test")) { setApplicationReturnValue (sceneTest() ? 0 : 1); quit(); return; }
         // --check-open [text] [quants]: obre els plugins de la llista de l'app (els que contenen el text) un per un, i diu
         // si s'obre el que diu el nom (Waves: vegeu PluginRack::createChecked). Els deixa oberts, com els inserts.
         // --render "plugin" entrada.wav sortida.wav ["Nom=valor" ...]: fa passar un fitxer per un plugin de la llista de l'app
@@ -3750,6 +3982,7 @@ public:
             quit(); return;
         }
         ses = std::make_unique<Session>();
+        ses->openScenes = [this] { openScenes(); };
         window = std::make_unique<Window> (*ses);
         // les dreceres de teclat (⌘N, ⌘O, ⌘S, ⇧⌘S, ⇧⌘C, ⇧⌘V): ordres de l'app, als menús i a la finestra
         commands.registerAllCommandsForTarget (this);
@@ -3769,6 +4002,7 @@ public:
         setApplicationCommandManagerToWatch (nullptr);          // (abans que s'esborri commands)
         if (window != nullptr) window->removeKeyListener (commands.getKeyMappings());
         scanWindow = nullptr;
+        scenesWindow = nullptr;
         pluginWindow = nullptr;
         testWin = nullptr;
         testRack = nullptr;
@@ -3779,18 +4013,29 @@ public:
     void systemRequestedQuit() override { quit(); }
 
     // ---- Les ordres amb drecera de teclat ----------------------------------------------------------------
-    enum Cmd { cmdNew = 0x2001, cmdOpen, cmdSave, cmdSaveAs, cmdCopyStrip, cmdPasteStrip, cmdUndo, cmdRedo, cmdRecord };
+    enum Cmd { cmdNew = 0x2001, cmdOpen, cmdSave, cmdSaveAs, cmdCopyStrip, cmdPasteStrip, cmdUndo, cmdRedo, cmdRecord, cmdScenes, cmdGo, cmdBack };
     void getAllCommands (juce::Array<juce::CommandID>& c) override
     {
         juce::JUCEApplication::getAllCommands (c);                        // (Surt: ⌘Q)
-        c.addArray ({ cmdNew, cmdOpen, cmdSave, cmdSaveAs, cmdCopyStrip, cmdPasteStrip, cmdUndo, cmdRedo, cmdRecord });
+        c.addArray ({ cmdNew, cmdOpen, cmdSave, cmdSaveAs, cmdCopyStrip, cmdPasteStrip, cmdUndo, cmdRedo, cmdRecord, cmdScenes, cmdGo, cmdBack });
     }
     void getCommandInfo (juce::CommandID id, juce::ApplicationCommandInfo& info) override
     {
         const auto cmd = juce::ModifierKeys::commandModifier, shift = juce::ModifierKeys::shiftModifier;
         switch (id)
         {
-            case cmdNew:    info.setInfo (U ("Escena nova"), {}, "Arxiu", 0); info.addDefaultKeypress ('n', cmd); break;
+            case cmdNew:    info.setInfo (U ("Xou nou"), {}, "Arxiu", 0); info.addDefaultKeypress ('n', cmd); break;
+            case cmdScenes: info.setInfo (U ("Escenes..."), {}, "Escenes", 0); info.addDefaultKeypress ('e', cmd); break;
+            case cmdGo:
+                info.setInfo (U ("GO: la part següent"), {}, "Escenes", 0);
+                info.setActive (ses != nullptr && mixer::scenes::count (ses->model) > 0);
+                info.addDefaultKeypress ('g', cmd);
+                break;
+            case cmdBack:
+                info.setInfo (U ("La part d'abans"), {}, "Escenes", 0);
+                info.setActive (ses != nullptr && ses->cueSong >= 0);
+                info.addDefaultKeypress ('g', cmd | shift);
+                break;
             case cmdOpen:   info.setInfo (U ("Obre..."), {}, "Arxiu", 0); info.addDefaultKeypress ('o', cmd); break;
             case cmdSave:   info.setInfo ("Desa", {}, "Arxiu", 0); info.addDefaultKeypress ('s', cmd); break;
             case cmdSaveAs: info.setInfo ("Desa com a...", {}, "Arxiu", 0); info.addDefaultKeypress ('s', cmd | shift); break;
@@ -3835,6 +4080,9 @@ public:
                 commands.commandStatusChanged();
                 return true;
             case cmdUndo:       ses->undo(); return true;
+            case cmdScenes:     openScenes(); return true;
+            case cmdGo:         ses->go(); return true;
+            case cmdBack:       ses->back(); return true;
             case cmdRedo:       ses->redo(); return true;
             case cmdCopyStrip:  copyStripToClipboard (*ses, ses->selected); return true;
             case cmdPasteStrip: pasteStripDialog (*ses); return true;
@@ -3842,7 +4090,7 @@ public:
         }
     }
 
-    juce::StringArray getMenuBarNames() override { return { "Arxiu", "Edita", "Canal", U ("Configuració") }; }
+    juce::StringArray getMenuBarNames() override { return { "Arxiu", "Edita", "Canal", "Escenes", U ("Configuració") }; }
     juce::PopupMenu getMenuForIndex (int idx, const juce::String&) override
     {
         juce::PopupMenu m;
@@ -3879,12 +4127,28 @@ public:
         }
         else if (idx == 3)
         {
+            m.addCommandItem (&commands, cmdScenes);
+            m.addSeparator();
+            m.addCommandItem (&commands, cmdGo);
+            m.addCommandItem (&commands, cmdBack);
+            m.addSeparator();
+            m.addItem (40, U ("Escena nova (amb la taula d'ara)"));
+            m.addItem (41, U ("Part nova a l'escena d'ara (amb la taula d'ara)"), ses->cueSong >= 0);
+            m.addItem (42, U ("Desa la taula a la part d'ara") + (mixer::scenes::valid (ses->model, ses->cueSong, ses->cueSub)
+                                                                    ? U (" (") + juce::String (ses->cueSong + 1) + "." + juce::String (ses->cueSub + 1) + ")" : juce::String()),
+                       mixer::scenes::valid (ses->model, ses->cueSong, ses->cueSub));
+            m.addSeparator();
+            m.addItem (43, U ("Segueix el timecode"), true, ses->tcFollow());
+            m.addItem (44, U ("MIDI i timecode..."));
+        }
+        else if (idx == 4)
+        {
             m.addItem (20, U ("Targetes de so..."));
             m.addItem (22, U ("Cerca plugins..."));
             m.addItem (21, U ("Llista de plugins..."));
             juce::PopupMenu th;
             const int set = ses->threadSetting();
-            th.addItem (30, U ("Automàtic (segons l'escena: ara ") + juce::String (ses->activeThreads()) + ")", true, set < 0);
+            th.addItem (30, U ("Automàtic (segons el xou: ara ") + juce::String (ses->activeThreads()) + ")", true, set < 0);
             th.addItem (31, U ("Cap (tot al fil de la targeta)"), true, set == 0);
             for (int n : { 1, 2, 4, 6, 8 })
                 if (n <= ses->maxThreads()) th.addItem (31 + n, juce::String (n), true, set == n);
@@ -3899,11 +4163,11 @@ public:
         {
             case 1: s.newScene(); break;
             case 2:
-                chooser = std::make_unique<juce::FileChooser> ("Obre una escena", s.currentFile.existsAsFile() ? s.currentFile.getParentDirectory() : juce::File(), "*.clmix;*.json");
+                chooser = std::make_unique<juce::FileChooser> (U ("Obre un xou"), s.currentFile.existsAsFile() ? s.currentFile.getParentDirectory() : juce::File(), "*.clmix;*.json");
                 chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
                                       [this] (const juce::FileChooser& fc) { if (fc.getResult().existsAsFile()) ses->open (fc.getResult()); });
                 break;
-            case 3: if (s.currentFile.existsAsFile()) s.saveTo (s.currentFile); else saveAs(); break;   // (escena nova o fitxer esborrat)
+            case 3: if (s.currentFile.existsAsFile()) s.saveTo (s.currentFile); else saveAs(); break;   // (xou nou o fitxer esborrat)
             case 4: saveAs(); break;
             case 5: openRecordDialog (s); break;
             case 10: s.selected = s.model.addStrip (Kind::Channel, false); revealNew(); s.changed(); break;
@@ -3913,6 +4177,11 @@ public:
             case 14: s.selected = s.model.addStrip (Kind::Main, true); revealNew(); s.changed(); break;
             case 15: s.model.removeStrip (s.selected); s.selected = -1; s.changed(); break;
             case 16: s.model.clearSolo(); s.changed(); break;
+            case 40: s.addSong(); break;
+            case 41: s.addPart (s.cueSong, s.cueSub >= 0 ? s.cueSub : mixer::scenes::subCount (s.model, s.cueSong) - 1); break;
+            case 42: s.storeCue (s.cueSong, s.cueSub); break;
+            case 43: s.setTcFollow (! s.tcFollow()); break;
+            case 44: openScenes (2); break;
             case 30: s.setThreadSetting (-1); break;
             case 31: case 32: case 33: case 35: case 37: case 39: s.setThreadSetting (id - 31); break;
             case 20:
@@ -3956,11 +4225,22 @@ private:
     void saveAs()
     {
         Session& s = *ses;
-        chooser = std::make_unique<juce::FileChooser> ("Desa l'escena", s.currentFile.existsAsFile() ? s.currentFile : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("escena.clmix"), "*.clmix");
+        chooser = std::make_unique<juce::FileChooser> (U ("Desa el xou"), s.currentFile.existsAsFile() ? s.currentFile : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("xou.clmix"), "*.clmix");
         chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
                               [this] (const juce::FileChooser& fc) { auto f = fc.getResult(); if (f != juce::File()) ses->saveTo (f.withFileExtension (".clmix")); });
     }
     void revealNew() { if (window != nullptr) if (auto* v = dynamic_cast<MixerView*> (window->getContentComponent())) v->revealNew(); }
+    // La finestra de les escenes (una sola; tab: la pestanya, -1 la que hi havia)
+    void openScenes (int tab = -1)
+    {
+        if (scenesWindow == nullptr)
+        {
+            scenesWindow = std::make_unique<ScenesWindow> (*ses, [this] { juce::MessageManager::callAsync ([this] { scenesWindow = nullptr; }); });
+            scenesWindow->addKeyListener (commands.getKeyMappings());
+        }
+        if (tab >= 0) if (auto* p = dynamic_cast<ScenesPanel*> (scenesWindow->getContentComponent())) p->showTab (tab);
+        scenesWindow->toFront (true);
+    }
 
     void shots (const juce::File& dir)
     {
@@ -3998,6 +4278,40 @@ private:
             juce::FileOutputStream out (f);
             juce::PNGImageFormat().writeImageToStream (v.createComponentSnapshot (v.getLocalBounds(), true, 1.0f), out);
         };
+        {   // les escenes del xou (la barra de dalt i, més avall, la finestra), amb el timecode corrent
+            namespace sc = mixer::scenes;
+            auto song = [&] (const char* name, std::initializer_list<std::pair<const char*, const char*>> parts)
+            {
+                const int k = s.addSong();
+                sc::setSongName (m, k, name);
+                int j = 0;
+                for (const auto& [pn, t] : parts)
+                {
+                    if (j > 0) s.addPart (k, j - 1);
+                    sc::setSubName (m, k, j, pn); sc::setTc (m, k, j, t);
+                    ++j;
+                }
+                return k;
+            };
+            song ("Obertura", { { "Intro", "01:00:00:00" }, { "Entra la banda", "01:00:32:00" }, { "Final", "01:03:10:00" } });
+            const int b2 = song ("Balada", { { "Piano sol", "02:00:00:00" }, { "Tornada", "02:01:05:12" } });
+            sc::setProgram (m, b2, 12);
+            song ("Bis", { { U ("Tot a punt").toRawUTF8(), "" } });
+            using MM = mixer::Model;
+            MM::Scope only; only.mods = MM::ModMute;
+            for (int id : { ids[1], ids[2], bus }) only.strips[id] = MM::ModFader | MM::ModSends;
+            sc::setScope (m, 1, 1, only);
+            m.setSafe (ids[5], true);
+            m.setSafeMods (ids[3], MM::ModEq | MM::ModMute);
+            m.setGlobalSafeMods (MM::ModName);
+            s.recallCue (0, 1);
+            s.prepareLtc (48000.0);
+            mixer::tc::Time t0; mixer::tc::parse ("01:00:40:00", t0);
+            const auto x = mixer::tc::ltcSignal (t0, 5, 48000.0, 0.3f);
+            s.feedLtc (x.data(), (int) x.size());
+            s.pollCues();
+            s.publishNow();
+        }
         s.selected = ids[1];
         m.setColour (ids[1], "E0412B"); m.setColour (ids[2], "3F6FE0"); m.setColour (bus, "3FBF6A");
         m.setColourStrong (ids[1], true);                                  // (el Kick, FORT; el canal 3, vermell matisat)
@@ -4034,6 +4348,23 @@ private:
             s.publishNow(); s.selected = ids[4]; s.changed(); snap ("mixer_canal_plugin_llocs");
         }
         v.setPage (2); snap ("mixer_es");
+        {
+            // Escenes...: les tres pestanyes (a ESCENES, una part amb timecode i una amb un abast de tres tires)
+            ScenesPanel sp (s);
+            sp.setSize (1000, 660);
+            auto shotOf = [&] (const char* name)
+            {
+                juce::File f = dir.getChildFile (juce::String (name) + ".png");
+                f.deleteFile();
+                juce::FileOutputStream out (f);
+                juce::PNGImageFormat().writeImageToStream (sp.createComponentSnapshot (sp.getLocalBounds(), true, 1.0f), out);
+            };
+            sp.selectCue (0, 1); shotOf ("mixer_escenes");
+            sp.selectCue (1, 1); shotOf ("mixer_escenes_abast");
+            sp.selectCue (1, -1); shotOf ("mixer_escenes_escena");
+            sp.showTab (1); shotOf ("mixer_escenes_safe");
+            sp.showTab (2); shotOf ("mixer_escenes_midi");
+        }
         {
             // Configuració -> Targetes de so (la part de diverses targetes; la targeta de la captura no s'obre)
             CardsPanel cp (s);
@@ -4307,6 +4638,123 @@ private:
         return fails == 0;
     }
 
+    bool sceneTest()
+    {
+        int fails = 0;
+        auto check = [&] (bool ok, const juce::String& what) { std::printf ("%s  %s\n", ok ? "ok   " : "FALLA", what.toRawUTF8()); if (! ok) ++fails; };
+        namespace tc = mixer::tc;
+        namespace sc = mixer::scenes;
+        const auto cfg = juce::File::createTempFile ("clmixer_scene_test.settings");
+        {
+            Session s (true, cfg);
+            auto& m = s.model;
+            m.newScene (2);
+            std::vector<int> ids;
+            for (int id : m.stripIds()) if (m.kind (id) == Kind::Main) ids.push_back (id);
+            for (int id : m.stripIds()) if (m.kind (id) != Kind::Main) ids.push_back (id);
+            const int a = ids[1];
+            auto fdr = [&] { return m.getNum (a, "fdr"); };
+            // dues escenes: 1 (parts 1.1 a -5 dB i 1.2 a -20 dB, amb timecode) i 2 (2.1 a -30 dB)
+            m.setNum (a, "fdr", -5); s.addSong();
+            m.setNum (a, "fdr", -20); s.addPart (0, 0);
+            m.setNum (a, "fdr", -30); s.addSong();
+            sc::setTc (m, 0, 0, "01:00:00:00"); sc::setTc (m, 0, 1, "01:00:02:00");
+            check (sc::count (m) == 2 && sc::subCount (m, 0) == 2 && s.cueSong == 1 && s.cueSub == 0, "dues escenes (la primera amb dues parts); l'actual, la 2.1");
+            s.setPcOn (true); s.setMscOn (true); s.setTcFollow (true);
+
+            // Program Change 1 (el número 0 del MIDI) -> l'escena 1
+            s.midiForTest (juce::MidiMessage::programChange (1, 0));
+            s.pollCues();
+            check (s.cueSong == 0 && s.cueSub == 0 && std::abs (fdr() + 5) < 1e-6, "Program Change 1: l'escena 1, la primera part (" + juce::String (fdr()) + " dB)");
+            // el canal: només el 3
+            s.setMidiChannel (3);
+            s.midiForTest (juce::MidiMessage::programChange (1, 1));
+            s.pollCues();
+            check (s.cueSong == 0, "amb el canal 3, un Program Change pel canal 1 no fa res");
+            s.midiForTest (juce::MidiMessage::programChange (3, 1));
+            s.pollCues();
+            check (s.cueSong == 1 && std::abs (fdr() + 30) < 1e-6, "pel canal 3, el Program Change 2: l'escena 2");
+            s.setMidiChannel (0);
+            // MSC GO "1.2"
+            const juce::uint8 go[] = { 0x7F, 0x01, 0x02, 0x01, 0x01, '1', '.', '2' };
+            s.midiForTest (juce::MidiMessage::createSysExMessage (go, (int) sizeof go));
+            s.pollCues();
+            check (s.cueSong == 0 && s.cueSub == 1 && std::abs (fdr() + 20) < 1e-6, "MSC GO 1.2: la part 2 de l'escena 1");
+            // el desfer: cridar és un pas
+            s.undo();
+            check (std::abs (fdr() + 30) < 1e-6, U ("Desfés torna a abans de cridar-la (") + juce::String (fdr()) + " dB)");
+            s.recallCue (0, 0);
+
+            // l'LTC (per l'entrada 1): a 01:00:02:05 salta a la 1.2; si torna enrere, a la 1.1
+            s.setLtcInput (0);
+            s.prepareLtc (48000.0);
+            auto ltcAt = [&] (const char* t, int frames)
+            {
+                tc::Time t0; tc::parse (t, t0); t0.rate = tc::R25;
+                const auto x = tc::ltcSignal (t0, frames, 48000.0, 0.3f);
+                s.feedLtc (x.data(), (int) x.size());
+                s.pollCues();
+            };
+            ltcAt ("01:00:01:00", 10);
+            check (s.tcRunning() && s.tcSource == 1 && s.cueSub == 0, "LTC a 01:00:01:10: corre, i es queda a la 1.1 (" + S (tc::text (s.tcNow)) + ")");
+            ltcAt ("01:00:02:00", 10);
+            check (s.cueSong == 0 && s.cueSub == 1 && std::abs (fdr() + 20) < 1e-6, "LTC a 01:00:02:10: salta a la 1.2");
+            ltcAt ("01:00:00:05", 6);
+            check (s.cueSub == 0 && std::abs (fdr() + 5) < 1e-6, "el timecode torna enrere (01:00:00:11): la 1.1");
+            // a mà mana fins que el timecode arriba a una altra part
+            s.recallCue (0, 1);
+            ltcAt ("01:00:00:11", 10);
+            check (s.cueSub == 1, U ("cridada a mà la 1.2 amb el timecode a la 1.1: no hi torna"));
+            ltcAt ("01:00:02:00", 4);
+            ltcAt ("01:00:00:00", 4);
+            check (s.cueSub == 0, "quan el timecode passa per una altra part, torna a manar");
+            // SEGUEIX EL TIMECODE apagat: no salta
+            s.setTcFollow (false);
+            ltcAt ("01:00:02:00", 10);
+            check (s.cueSub == 0, "SEGUEIX EL TIMECODE apagat: no salta");
+            s.setTcFollow (true);
+            // l'MTC (quarts de fotograma): 01:00:02:10 a 25 fps -> 1.2
+            const int f = 10, sec = 2, mn = 0, hr = 1;
+            const int nib[8] = { f & 15, f >> 4, sec & 15, sec >> 4, mn & 15, mn >> 4, hr & 15, (hr >> 4) | (tc::R25 << 1) };
+            for (int rep = 0; rep < 2; ++rep) for (int p = 0; p < 8; ++p) s.midiForTest (juce::MidiMessage::quarterFrame (p, nib[p]));
+            s.pollCues();
+            check (s.tcSource == 2 && s.cueSub == 1 && S (tc::text (s.tcNow)) == "01:00:02:12", "MTC a 01:00:02:10 (+2): salta a la 1.2 (" + S (tc::text (s.tcNow)) + ")");
+            // RECALL SAFE
+            m.setSafe (a, true);
+            s.recallCue (1, 0);
+            check (std::abs (fdr() + 20) < 1e-6, "una tira SAFE no canvia");
+            m.setSafe (a, false);
+            m.setSafeMods (a, mixer::Model::ModFader);
+            m.setFlag (a, "mute", true);
+            s.recallCue (1, 0);
+            check (std::abs (fdr() + 20) < 1e-6 && ! m.getFlag (a, "mute"), "SAFE només el FADER: el fader es queda i el mute torna");
+            m.setSafeMods (a, 0);
+            // GO i ANTERIOR
+            s.recallCue (0, 0); s.go();
+            check (s.cueSong == 0 && s.cueSub == 1, "GO: 1.1 -> 1.2");
+            s.go();
+            check (s.cueSong == 1 && s.cueSub == 0, "GO: 1.2 -> 2.1");
+            s.back();
+            check (s.cueSong == 0 && s.cueSub == 1, "ANTERIOR: 2.1 -> 1.2");
+            // s'ordenen per l'hora: la 1.1 passa a 01:00:03:00 (darrere de la 1.2); l'actual la segueix
+            s.recallCue (0, 0);
+            sc::setTc (m, 0, 0, "01:00:03:00");
+            check (s.sortCues() && sc::subName (m, 0, 1) == "Part 1" && s.cueSong == 0 && s.cueSub == 1 && ! s.sortCues(),
+                   U ("per l'hora: la part passa darrere i l'actual la segueix"));
+            sc::setTc (m, 0, 1, "01:00:00:00");
+            s.sortCues();
+            // es desa i s'obre amb el xou
+            const auto f2 = juce::File::createTempFile ("clmix");
+            s.saveTo (f2);
+            Session t (true, cfg);
+            check (t.open (f2) && sc::count (t.model) == 2 && sc::tcText (t.model, 0, 1) == "01:00:02:00" && t.cueSong < 0, "el xou desat porta les escenes");
+            f2.deleteFile();
+        }
+        cfg.deleteFile();
+        std::printf ("%s\n", fails == 0 ? "TOT CORRECTE" : "HI HA ERRORS");
+        return fails == 0;
+    }
+
     bool multiCardTest()
     {
         int fails = 0;
@@ -4464,7 +4912,18 @@ private:
         // l'estat es desa a l'escena i es torna a obrir
         s.rack->captureStates (m);
         const std::string scene = m.save();
-        check (! m.getText (ch1, "ins/0/state").empty(), "l'estat del plugin es desa a l'escena (" + juce::String ((int) m.getText (ch1, "ins/0/state").size()) + U (" caràcters)"));
+        check (! m.getText (ch1, "ins/0/state").empty(), "l'estat del plugin es desa al xou (" + juce::String ((int) m.getText (ch1, "ins/0/state").size()) + U (" caràcters)"));
+        // una escena crida l'estat del plugin (Scenes.h, PluginRack::applyStates)
+        if (const auto& prm = p->inst->getParameters(); ! prm.isEmpty())
+        {
+            prm[0]->setValueNotifyingHost (0.2f);
+            s.addSong();
+            prm[0]->setValueNotifyingHost (0.8f);
+            s.recallCue (0, 0);
+            check (std::abs (prm[0]->getValue() - 0.2f) < 0.02f && s.rack->find (uid) == p,
+                   U ("una escena torna el paràmetre del plugin (") + prm[0]->getName (40) + ": " + juce::String (prm[0]->getValue(), 3) + U (", el mateix plugin)"));
+            mixer::scenes::removeSong (m, 0);
+        }
         // un segon plugin, i treure'n un
         m.addInsert (ch2, PluginRack::fieldsFor (delay));
         s.publishNow();
@@ -4492,7 +4951,7 @@ private:
         s.engine.collect();
         check (s.rack->find (uid) == nullptr, "treure el plugin el tanca");
         mixer::Model m2;
-        check (m2.load (scene) && m2.insertCount (ch1) == 1 && m2.getText (ch1, "ins/0/name") == "AUPeakLimiter", "l'escena amb el plugin es torna a obrir");
+        check (m2.load (scene) && m2.insertCount (ch1) == 1 && m2.getText (ch1, "ins/0/name") == "AUPeakLimiter", "el xou amb el plugin es torna a obrir");
         // desfer / refer (⌘Z): un fader, i un plugin tret i tornat a posar amb el seu estat d'ara
         {
             s.resetHistory();
@@ -4587,6 +5046,7 @@ private:
     std::unique_ptr<Window> window;
     std::unique_ptr<PluginWindow> pluginWindow;
     std::unique_ptr<PluginScanWindow> scanWindow;
+    std::unique_ptr<ScenesWindow> scenesWindow;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::ApplicationCommandManager commands;
 };

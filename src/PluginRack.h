@@ -233,6 +233,24 @@ public:
                         if (key == "desc" || key == "format") m.setQuiet (id, p + "/" + key, t);
             }
     }
+    // Una escena cridada (Scenes.h, Model::recall): els plugins que ja són oberts reben l'estat de la foto (si no és el
+    // que ja tenen: canviar-lo pot fer un clic); dels que s'havien tret, s'oblida l'estat guardat per al desfer, perquè
+    // en tornar-los a obrir es faci servir el de la foto.
+    void applyStates (const mixer::Model& m, const std::vector<std::pair<int, std::string>>& paths)
+    {
+        for (const auto& [id, p] : paths)
+        {
+            const std::string uid = m.getText (id, p + "/uid"), st = m.getText (id, p + "/state");
+            closedStates.erase (uid);
+            auto it = plugins.find (uid);
+            if (it == plugins.end() || st.empty()) continue;
+            juce::MemoryBlock now;
+            it->second->inst->getStateInformation (now);
+            if (now.toBase64Encoding().toStdString() == st) continue;
+            juce::MemoryBlock mb;
+            if (mb.fromBase64Encoding (S (st)) && mb.getSize() > 0) it->second->inst->setStateInformation (mb.getData(), (int) mb.getSize());
+        }
+    }
     // Algun plugin ha canviat de latència? (cal tornar a fer el pla)
     bool latencyChanged()
     {

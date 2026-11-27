@@ -12,12 +12,12 @@ els circuits del LA-2A i el 1176).
   (LA-2A, 1176 i Transient Designer) o un **plugin** (VST3 / AU).
 - **Els menús de models**, només amb els que ja tenim fets: al GATE, Gate/Expander, Expander i Source Extractor; a
   la DINÀMICA, Compressor; a tots dos, els circuits i el Wave Designer; a + EFECTE, les reverbs, els circuits i el
-  RACKAMP. Els noms van sense "WING" al davant. Els altres models de la WING hi continuen sent: una escena que en té un
-  sona igual i el desplegable l'ensenya a "De l'escena" (`core/mixer/Shown.h`).
+  RACKAMP. Els noms van sense "WING" al davant. Els altres models de la WING hi continuen sent: un xou que en té un
+  sona igual i el desplegable l'ensenya a "Del xou" (`core/mixer/Shown.h`).
 - **Un plugin al GATE o a la DINÀMICA:** al desplegable del model, "Plugin (VST3 / AU)..." obre la finestra de plugins
   i el posa en aquell lloc, en lloc del model de dinàmica. Al GATE sona **abans de l'EQ** (per als plugins que hi
   interessa: un de-esser, un gate extern, un preamp...); a la DINÀMICA, on hi ha el compressor. Clic al nom: la seva
-  finestra. El botó GATE / COMP l'encén i l'apaga (amb fos); la latència es compensa, i l'estat es desa a l'escena
+  finestra. El botó GATE / COMP l'encén i l'apaga (amb fos); la latència es compensa, i l'estat es desa al xou
   (i es copia i s'enganxa amb la secció o la tira, com un plugin nou). El **Wave Designer** (modelador de transitoris: ATTACK, SUSTAIN) sona com el Waves
   Smack Attack, amb què s'ha calibrat; el **Transient Designer (circuit)** és l'SPL Transient Designer fet a partir de
   l'esquema, amb els mateixos controls (vegeu `fxkit/dyn/README.md`). Es creen amb els botons de dalt (+ CANAL, + CANAL ST, + BUS, + MATRIU, + MAIN) o el menú Canal.
@@ -26,7 +26,7 @@ els circuits del LA-2A i el 1176).
   mostra on es pot enviar.
 - **Busos: PRE, POST o SUBGRUP.** A la pàgina d'un bus, ENTRADA → **ENVIOS AL BUS** tria com hi arriben **tots** els
   envios: abans del fader, després, o com a **subgrup** (després del fader i del pan del canal, a 0 dB: sense nivell,
-  només ON). A les cel·les dels envios cap a un bus hi surt el mode del bus. Les escenes d'abans: el mode surt dels
+  només ON). A les cel·les dels envios cap a un bus hi surt el mode del bus. Els xous d'abans: el mode surt dels
   envios que ja hi arribaven.
 - **SOF (Sends On Fader):** a la pàgina CANALS, el botó **SOF** (al costat d'ORDENA) i el desplegable del bus, subgrup
   o matriu. Amb SOF encès, els faders de la pàgina són els nivells dels envios cap allà (en el seu color), i sota cada
@@ -36,19 +36,18 @@ els circuits del LA-2A i el 1176).
 - **Els envios nous neixen a -oo** (des de "+ Envia a..." o des del SOF): els puges tu. (L'envio al main que es crea
   amb cada canal nou va a 0 dB.)
 - **Copiar i enganxar GATE, EQ i COMP:** a la pàgina CANAL, les icones de dalt a la dreta de cada caixa. Copiar desa
-  tota la secció (el model, l'ON i els valors) al porta-retalls del Mac (serveix entre escenes); enganxar la posa a
+  tota la secció (el model, l'ON i els valors) al porta-retalls del Mac (serveix entre xous); enganxar la posa a
   aquest canal, a tots els canals, a tots els busos, a totes les tires o a una de concreta (si és a més d'una, ho
   pregunta: no es pot desfer).
 - **Copiar i enganxar una tira sencera:** a la pàgina CANAL, **COPIA** i **ENGANXA...** (a dalt, al costat d'ESBORRA),
   o Canal → Copia la tira oberta (⇧⌘C) i Enganxa la tira copiada... (⇧⌘V). Copiar ho desa tot al porta-retalls del
-  Mac (serveix entre escenes), també l'estat de cada plugin. Enganxar obre una finestra on tries **què** hi enganxes
-  (un mòdul, uns quants o TOT: ENTRADA, GATE, EQ, DINÀMICA, INSERTS, ENVIAMENTS, FADER, NOM I COLOR; recorda l'última
+  Mac (serveix entre xous), també l'estat de cada plugin. Enganxar obre una finestra on tries **què** hi enganxes
+  (un mòdul, uns quants o TOT: ENTRADA, GATE, EQ, DINÀMICA, INSERTS, ENVIAMENTS, FADER, PAN, MUTE, NOM I COLOR; recorda l'última
   tria) i **a on** (la tira oberta, tots els canals, tots els busos, totes les tires o una de concreta).
   - ENTRADA: trim, fase i filtres LC / HC. L'entrada física i mono / estèreo de cada tira no canvien.
   - INSERTS: els plugins i els efectes amb tots els seus paràmetres; substitueixen els que hi hagi (cada un és un plugin
     nou, obert amb el mateix estat).
   - ENVIAMENTS: substitueixen els que hi hagi; els que farien un bucle (un bus que s'enviaria a si mateix) no s'enganxen.
-  - FADER: fader, pan i mute.
   - A un grup, la tira d'on s'ha copiat no es toca. No es pot desfer.
   - Les icones de GATE, EQ i COMP també enganxen aquella secció d'una tira copiada sencera.
 - **L'EQ és una emulació de la FabFilter Pro-Q 3** (mode Zero Latency, fase mínima: sense latència). Fins a 24
@@ -85,7 +84,7 @@ els circuits del LA-2A i el 1176).
   **Com sona:** s'ha mesurat la Pro-Q 3 de veritat (unes 1.500 configuracions, amb `--render-batch`) i se n'ha tret
   la forma analògica de cada banda i com la passa a digital (vegeu `core/mixer/README.md`). Les campanes són iguals
   (0,002 dB); la resta, fins a fs/10, a menys de 0,6 dB; a prop de Nyquist (a 48 kHz, bandes de més de ~8 kHz amb Q
-  baixa) s'hi aparta més, fins a uns quants dB en els casos extrems. Les escenes d'abans (l'EQ de 4 bandes de la WING)
+  baixa) s'hi aparta més, fins a uns quants dB en els casos extrems. Els xous d'abans (l'EQ de 4 bandes de la WING)
   es converteixen soles en obrir-les, amb el mateix so; les bandes planes (0 dB) no hi passen.
 
   Al gràfic hi ha línies cada 10 Hz fins a 100, cada 100 fins a 1k i cada 1k fins a 20k (amb el número a 100, 1k i
@@ -115,11 +114,11 @@ els circuits del LA-2A i el 1176).
     fabricant, amb quants n'hi ha) i els **plugins** a la dreta (fabricant, categoria i format). Doble clic, Retorn o
     Afegeix: el posa al canal. Amb el teclat: escriu, ↑ ↓ i Retorn; Esc tanca. Si tens VST3 i AU, es pot triar el
     format. Recorda el fabricant, el format i els últims plugins fets servir. Clic al nom d'un insert: la finestra del
-    plugin. L'estat de cada plugin es desa a l'escena.
+    plugin. L'estat de cada plugin es desa al xou.
   - **Waves:** el primer plugin de Waves que s'obre (amb la WaveShell encara sense carregar) sovint surt un altre (en
     demanar el CLA-2A, el Berzerk Distortion...). El mesclador comprova el nom del que s'ha obert i, si no és el bo,
     el torna a obrir (amb el primer encara obert, el segon ja és el bo); si no, prova el mateix plugin en l'altre
-    format (VST3 / AU) i l'escena passa a dir aquest. Si tot i així no és el bo, el nom de l'insert ho diu en vermell
+    format (VST3 / AU) i el xou passa a dir aquest. Si tot i així no és el bo, el nom de l'insert ho diu en vermell
     ("⚠ un altre") i el rètol (passant-hi el ratolí) diu quin s'ha obert. És el mateix que fa el FxProbe de M32Emu.
   - **Latència (per al directe):** al cercador, la columna LATÈNCIA (en ms, a la freqüència de la targeta) i a cada
     fila d'insert del canal; a dalt de la caixa INSERTS, la **latència del canal** (GATE / COMP i inserts encesos). Si
@@ -138,7 +137,7 @@ els circuits del LA-2A i el 1176).
   (pre-fader) i els busos, mains i matrius en **AFL** (post-fader); es pot canviar a E/S → MONITOR, on també hi ha
   **EXCLUSIU** (un solo apaga els altres), **MONO**, **DIM** i el nivell. El monitor surt per les sortides on triïs
   **MONITOR L / R** (E/S → SORTIDES). A la barra de dalt: **SOLO** (encès si n'hi ha algun; clic: els treu tots), DIM,
-  el nivell, el mesurador i per on surt. Els solos no es desen a l'escena; la configuració del monitor sí. El monitor
+  el nivell, el mesurador i per on surt. Els solos no es desen al xou; la configuració del monitor sí. El monitor
   va alineat amb el main (latència) i el solo no toca mai el main.
 - **Latència compensada:** si un canal té latència (un plugin, el 1176 (circuit)), els envios i les sortides es
   retarden perquè tot arribi alineat. **Sense talls** quan la latència canvia (posar, apagar o treure un plugin):
@@ -148,7 +147,7 @@ els circuits del LA-2A i el 1176).
 - **Tots els nuclis:** els canals que no depenen l'un de l'altre es calculen alhora en diversos fils. 128 canals amb
   GATE i COMP a 96 kHz: ~12 % amb 8 fils (en un sol fil serien ~50 %). Els fils van en temps real, amb el període de
   la targeta, i units al *workgroup* d'àudio del Mac (el sistema els tracta com el fil de la targeta). Quants hi
-  treballen depèn de l'escena (**Configuració → Fils de càlcul**: Automàtic, cap o un nombre fix): amb poques tires i
+  treballen depèn del xou (**Configuració → Fils de càlcul**: Automàtic, cap o un nombre fix): amb poques tires i
   buffers petits, menys fils van més regulars (amb 96 kHz / 64 mostres, el BUFFER passa de saltar entre el 30 i el
   150 % a quedar-se al voltant del 30 %).
 - L'aspecte és el de la WING: pàgines **CANALS** (mini-EQ, GATE / COMP / INS amb la reducció, pan, mute, fader i
@@ -158,23 +157,77 @@ els circuits del LA-2A i el 1176).
   (l'scroll de costat), també quan tornes de CANAL o d'E/S i en tornar a obrir l'app.
 - **L'ordre dels canals:** encén **ORDENA** a CANALS i arrossega el nom d'un canal (una línia taronja diu on anirà).
   Amb ORDENA apagat, el nom només obre el canal (no es pot desordenar per error).
-  - A **TOTS**, l'ordre és lliure: pots barrejar canals, busos, mains i matrius com vulguis. Es desa amb l'escena. Un
+  - A **TOTS**, l'ordre és lliure: pots barrejar canals, busos, mains i matrius com vulguis. Es desa amb el xou. Un
     canal nou va després de l'últim canal. **PER GRUPS** (al costat d'ORDENA) hi torna a posar l'ordre per grups.
   - A **CANALS**, **BUSOS** i **MAINS · MATRIUS**, cada tira es mou dins del seu grup. Aquest ordre (canals, busos,
     mains, matrius) és el de TOTS mentre no n'hi hagis fet un de lliure.
 - **Colors:** clic dret al nom d'una tira a CANALS, o **COLOR** a la pàgina CANAL. Hi ha 12 colors, cada un també
   **matisat** (més suau: vermell i vermell matisat...), i "Sense color". La tira queda tenyida, translúcida (a CANALS,
   tota la tira; a CANAL, la franja del nom i la caixa del fader). **FORT** (al costat de COLOR, o al menú del color)
-  fa que el mateix color es vegi més. Es desa amb l'escena, i "NOM I COLOR" l'enganxa a una altra tira (també FORT).
+  fa que el mateix color es vegi més. Es desa amb el xou, i "NOM I COLOR" l'enganxa a una altra tira (també FORT).
 - A la pàgina CANAL, **◀ ▶** van al canal anterior o al següent, en l'ordre de TOTS.
-- **Desfer i refer:** Edita → Desfés (⌘Z) i Refés (⇧⌘Z). Desfà qualsevol canvi de l'escena (valors, tires, envios,
-  inserts, ordre, colors...), fins a 200 passos. Moure un fader o girar un potenciòmetre seguit és un sol pas. No
-  desfà els solos (no són de l'escena) ni els paràmetres de dins d'un plugin (cada plugin té el seu desfer); un plugin
-  tret i tornat a posar amb ⌘Z torna amb els paràmetres que tenia. Obrir una escena o fer-ne una de nova esborra la
-  història.
-- **Escenes** `.clmix` (JSON): Arxiu → Escena nova (⌘N), Obre (⌘O), Desa (⌘S), Desa com a (⇧⌘S) (si l'escena encara
-  no té fitxer, Desa pregunta on, com Desa com a). L'escena actual es desa sola i es torna
-  a obrir en engegar.
+- **Desfer i refer:** Edita → Desfés (⌘Z) i Refés (⇧⌘Z). Desfà qualsevol canvi del xou (valors, tires, envios,
+  inserts, ordre, colors...), fins a 200 passos, també cridar una escena. Moure un fader o girar un potenciòmetre
+  seguit és un sol pas. No desfà els solos (no són del xou), la llista d'escenes ni els paràmetres de dins d'un plugin
+  (cada plugin té el seu desfer); un plugin tret i tornat a posar amb ⌘Z torna amb els paràmetres que tenia. Obrir un
+  xou o fer-ne un de nou esborra la història.
+- **El xou** `.clmix` (JSON): Arxiu → Xou nou (⌘N), Obre (⌘O), Desa (⌘S), Desa com a (⇧⌘S) (si el xou encara no té
+  fitxer, Desa pregunta on, com Desa com a). És tota la taula i, a dins, les escenes. El xou actual es desa sol i es
+  torna a obrir en engegar. (Abans, el fitxer es deia "escena"; els d'abans s'obren igual.)
+- **Escenes** (menú **Escenes**, ⌘E; o clic a l'indicador ESCENA / TC de la barra de dalt). El xou té **escenes** (les
+  cançons) i cada escena, **parts** (les sub-escenes: les parts de la cançó). Cada part és una foto de la taula amb:
+  - el seu **abast** (què crida): una graella de tires × paràmetres (ENTRADA: trim, fase, LC / HC; GATE; EQ; DINÀMICA;
+    INSERTS: els plugins i els efectes, amb els seus paràmetres; ENVIOS, i el mode dels busos; FADER; PAN; MUTE; NOM I
+    COLOR) i E/S (què surt per cada sortida), MONITOR i GRAVACIÓ (les fonts). La fila **TOTES LES TIRES** els canvia a
+    totes (i val per a les tires que es facin després); cada tira pot tenir els seus. Així, una part pot cridar només
+    els MUTE (la columna MUTE a TOTES), només un efecte (INSERTS a la tira del retorn de la reverb) o els MUTE de totes
+    i el FADER d'unes quantes. Clic a una casella (arrossegant, les del costat), al nom (la fila sencera) o al títol
+    d'una columna (aquell paràmetre a totes). Un punt a TOTES: alguna tira el té diferent; una S taronja: és SAFE i no
+    canviarà. Per defecte, tot menys el monitor i la gravació. Les tires no es creen ni s'esborren: l'entrada física i mono / estèreo no canvien,
+    les tires noves no es toquen i les esborrades no tornen. Un envio que ara faria un bucle no s'hi posa.
+  - si vol, una hora de **timecode** (hh:mm:ss:ff; **ARA** hi posa el que arriba). Les parts **s'ordenen soles per
+    l'hora** en acabar d'escriure-la; les que no en tenen van darrere de la d'abans. Si el timecode mira tot el xou,
+    també les escenes (per la seva primera hora). ▲ ▼ no passen una part per davant d'una d'hora més baixa. Els xous
+    d'abans s'ordenen en obrir-los.
+
+  Els **plugins** tornen amb l'estat de la part (com un preset: és el mateix plugin, i només se li canvia si és
+  diferent). **RECALL SAFE**: el que és SAFE no canvia mai en cridar una escena, encara que sigui a l'abast. La pestanya
+  RECALL SAFE té la mateixa graella: la fila TOTES val per a totes les tires (p. ex. tots els MUTE, o els NOMS) i, a
+  sota, cada tira (uns paràmetres o la fila sencera); i E/S, MONITOR i GRAVACIÓ. **TOT SAFE** / **CAP SAFE**. A la
+  pàgina CANAL, el botó **SAFE** fa la tira sencera (o res); si només en són uns paràmetres, és a mig color.
+
+  A la finestra, a dalt: **◀ ANTERIOR**, **GO ▶** (la part següent; a l'última, la primera de l'escena següent; també
+  ⌘G i ⇧⌘G), l'escena d'ara, el timecode que arriba i **SEGUEIX EL TIMECODE**. Pestanya **ESCENES**: la llista (doble
+  clic: la crida), **+ ESCENA** (una de nova amb la taula d'ara), **+ PART** (una part nova després de la triada, amb la
+  taula d'ara), **DESA AQUÍ** (la taula d'ara a la part triada; l'abast i el timecode es queden), **CRIDA**, ▲ ▼ i
+  **ESBORRA**; a la dreta, el nom, el Program Change (una escena) o el timecode i l'abast (una part). Cridar una escena
+  es pot desfer (⌘Z). Les escenes es desen amb el xou.
+
+  **MIDI · TIMECODE** (o Escenes → MIDI i timecode...):
+  - **ENTRADA MIDI**: cap (per defecte), totes o una; el **CANAL** del Program Change (o tots).
+  - **PROGRAM CHANGE** n (1-128; amb el banc, CC 0, de 128 en 128) crida l'escena que té posat aquest número o, si no,
+    la de la posició n (la seva primera part).
+  - **MSC** (MIDI Show Control, el que fan servir QLab i els programes de teatre): GO amb el cue "3" crida l'escena 3;
+    "3.2", la part 2 de l'escena 3; GO sense número, la següent.
+  - **LTC** (l'àudio del timecode) per una entrada de la targeta (no la facis servir en cap canal), i **MTC** per
+    l'entrada MIDI. Es reconeixen 24, 25, 29,97 DF i 30 fps (la freqüència la diu el mateix timecode). L'LTC es llegeix
+    a qualsevol nivell (des de -40 dBFS) i amb la fase girada.
+  - **EL TIMECODE MIRA**: les parts de l'escena d'ara (cada cançó amb el seu timecode, p. ex. des de 00:00:00:00) o
+    tot el xou (cada cançó a una hora diferent).
+
+  Mentre arriba timecode i SEGUEIX EL TIMECODE és encès, es crida la part amb l'hora més alta que ja ha passat, quan
+  canvia (si el timecode salta enrere, també). Cridar una part a mà (o pel MIDI) mana fins que el timecode arriba a una
+  altra part.
+- **El plugin CLM Generador LTC** (VST3, AU i app autònoma; `plugins/ltcgen/`): fa LTC per a un DAW, per a un
+  altre equip o per a les escenes d'aquí. Tres modes: **Lliure** (MARXA / ATURA des de l'**hora d'inici**; ATURA fa
+  pausa i TORNA A L'INICI hi torna), **Segueix el DAW** (el cursor del DAW més l'**hora al zero del DAW**, p. ex.
+  01:00:00:00; calla quan el DAW s'atura i salta quan es localitza) i **Hora del dia** (el rellotge del Mac; si la
+  targeta se'n separa més de 2 fotogrames s'hi torna a lligar, menys en exportar). Freqüències: 23,976, 24, 25,
+  29,97 DF, 29,97 ND i 30. **Sortida**: tots els canals, o només el canal 1 o el 2 (els altres en silenci); el que
+  entra no surt. **Nivell** en dBFS (-12 per defecte). Els flancs pugen en 25 µs (el que diu la norma), sense aliàsing,
+  i hi ha el bit de correcció de polaritat. Es compila amb la resta i es copia sol a `~/Library/Audio/Plug-Ins`
+  (VST3 i Components); l'app autònoma és a `build/CLMLtcGen_artefacts/Debug/Standalone/`. Al DAW va com a efecte en
+  una pista d'àudio o auxiliar (que no estigui en silenci i que es processi encara que no hi hagi regions).
 - **Diverses targetes de so a la vegada:** Configuració → Targetes de so... A dalt, marca les que han de sonar juntes
   i tria quina fa de **rellotge**; **FES-LES SONAR JUNTES**. L'app en fa un dispositiu agregat de CoreAudio (privat:
   només el veu ella; com els d'Audio MIDI Setup), on les altres corregeixen la deriva respecte al rellotge (millor si
@@ -187,8 +240,8 @@ els circuits del LA-2A i el 1176).
   busos, els canals; cadascuna POST fader, PRE fader o ENTRADA, és a dir, multipista), la **carpeta** i el **format**
   (WAV 24 bits o 32 bits en coma flotant). Cada font és un fitxer (estèreo; mono si la presa és mono: l'entrada o el
   PRE d'un canal mono), i totes queden alineades entre elles (amb la latència compensada, com les sortides). Cada presa
-  va a una carpeta nova amb el nom de l'escena i l'hora (per defecte, a Música/Console Lab Mixer). Les fonts són de
-  l'escena; per defecte, el main. L'àudio passa al disc des d'un altre fil, amb 4 s de coixí: si el disc no arriba, ho
+  va a una carpeta nova amb el nom del xou i l'hora (per defecte, a Música/Console Lab Mixer). Les fonts són del
+  xou; per defecte, el main. L'àudio passa al disc des d'un altre fil, amb 4 s de coixí: si el disc no arriba, ho
   diu (blocs perduts). Si la targeta canvia de freqüència, la presa s'acaba.
 - **LATÈNCIA** a la barra de dalt: el total de l'entrada a la sortida i, a sota, de què surt: **targeta** (entrada i
   sortida, cadascuna amb el buffer, la latència que diu el dispositiu i el marge de seguretat; amb una targeta
@@ -218,13 +271,20 @@ L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre 
 
 ## Proves
 
-- `mixer_tests` (des de `tests/`): el model (escena, envios sense bucles, ordre, copiar i enganxar tires), el so, la dinàmica, la latència, l'RTA, els efectes (fxkit),
+- `mixer_tests` (des de `tests/`): el model (xou, envios sense bucles, ordre, copiar i enganxar tires), el so, la dinàmica, la latència, l'RTA, els efectes (fxkit),
   l'EQ contra la Pro-Q 3 de veritat (també les bandes dinàmiques: `tests/proq3_refs.h` i `tests/proq3_dyn_refs.h`), el
-  càlcul en paral·lel (igual bit a bit que en sèrie) i els canvis mentre sona. Ha de dir TOT CORRECTE.
+  càlcul en paral·lel (igual bit a bit que en sèrie), els canvis mentre sona, les escenes (l'abast per tira i
+  paràmetre: només els MUTE, només un efecte; el SAFE per paràmetre; plugins, el fitxer, els abasts d'abans, el timecode) i el timecode (el lector d'LTC amb un LTC generat a les quatre freqüències, MTC, MSC, el
+  drop-frame; el generador d'LTC del plugin). Ha de dir TOT CORRECTE.
+- El plugin generador d'LTC: el so (`LtcWriter`) és a les proves de `mixer_tests` (les sis freqüències a 44,1, 48 i
+  96 kHz, salts, polaritat, flancs). El plugin passa `auval -v aufx Ltcg Dvsd`.
 - `"Console Lab Mixer" --plugin-selftest`: obre plugins AU d'Apple com a inserts (so, latència, estat, enganxar-los a un
-  altre canal amb els mateixos paràmetres).
-- `"Console Lab Mixer" --shot carpeta`: captures de les pàgines i dels diàlegs de targetes i de gravació (no obre la
-  targeta ni desa res).
+  altre canal amb els mateixos paràmetres, una escena que en torna el paràmetre).
+- `"Console Lab Mixer" --scene-test`: les escenes pel camí de l'app, com si arribessin el MIDI i l'LTC: Program Change
+  (i el canal), MSC GO, l'LTC (salta, torna enrere, a mà mana, SEGUEIX apagat), l'MTC, SAFE (també d'un sol paràmetre), GO / ANTERIOR, desfer i
+  desar. Sense targeta ni dispositius MIDI, amb una configuració a part.
+- `"Console Lab Mixer" --shot carpeta`: captures de les pàgines i dels diàlegs de targetes, de gravació i d'escenes (no
+  obre la targeta ni desa res).
 - `"Console Lab Mixer" --record-test`: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, pel mateix camí
   que el botó GRAVA, i llegeix els WAV (canals, mostres, format, nivell).
 - `"Console Lab Mixer" --multicard-test`: fa un agregat amb les dues primeres targetes del Mac, l'obre (sense tocar la
@@ -258,15 +318,18 @@ i després compilar i passar les proves. `ui/Graphs.*`, `ui/WingLook.h`, `ui/M32
 ## Estructura
 
 ```
-src/MixerMain.cpp    l'app: sessió (escena, motor, fils, targeta), pàgines CANALS / CANAL / E/S, menús, --shot,
-                     --plugin-selftest
+src/MixerMain.cpp    l'app: sessió (xou, motor, fils, targeta, MIDI i LTC), pàgines CANALS / CANAL / E/S, menús,
+                     --shot, --plugin-selftest, --scene-test
+src/ScenesWindow.h   la finestra de les escenes (menú Escenes) i l'indicador ESCENA / TC de la barra
 src/PluginRack.h     els plugins VST3 / AU dels inserts (obrir, estat, latència, finestres)
 src/PluginScan.h     la cerca de plugins (al fil principal, dient per on va)
 src/PluginBrowser.h  "+ PLUGIN": la finestra per triar-ne un (cerca, fabricants, plugins, recents)
 src/MultiCard.*      diverses targetes a la vegada: l'agregat de CoreAudio (Mac)
-core/mixer/          el nucli del mesclador (vegeu core/mixer/README.md): MixerModel (escena), MixerEngine (motor),
+plugins/ltcgen/      el plugin CLM Generador LTC (VST3, AU, app autònoma)
+core/mixer/          el nucli del mesclador (vegeu core/mixer/README.md): MixerModel (el xou), MixerEngine (motor),
                      TaskPool (fils), FxInsert (els efectes nostres als inserts), MixerState, ProEq (l'EQ: la Pro-Q 3),
-                     Shown (els models dels menús)
+                     Shown (els models dels menús), Scenes (les escenes), Timecode (LTC, MTC, MSC; el
+                     generador d'LTC)
 core/...             el nucli copiat de M32Emu (tools/nucli.txt)
 fxkit/               els efectes com a plugins (so, pantalla, finestra), compartit amb Console Lab (fxkit/README.md)
 ui/                  aspecte de la WING (WingLook.h), gràfics d'EQ i de dinàmica (Graphs.*), CPU (CpuMeter.h)
@@ -278,5 +341,5 @@ resources/           la icona de l'app (icona.png; la dibuixa icona.py: python3 
 
 ## Pendent
 
-DCA, enllaç de faders, escenes amb noms (*snapshots*), que Console Lab (M32Emu) faci servir fxkit
+DCA, enllaç de faders, temps de fos entre escenes, que Console Lab (M32Emu) faci servir fxkit
 (`fxkit/PER_A_M32EMU.md`), els efectes de la M32 als inserts (ara hi ha els de la WING).

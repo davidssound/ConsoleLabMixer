@@ -1,12 +1,13 @@
-// mixer_tests.cpp - Proves del nucli del Console Lab Mixer (core/mixer/): el model (escena, tires, envios sense
+// mixer_tests.cpp - Proves del nucli del Console Lab Mixer (core/mixer/): el model (xou, tires, envios sense
 // bucles, sortides), el so (guanys, pan, mute, taps), els models de dinàmica, la compensació de latència, el càlcul
-// en paral·lel (ha de donar el mateix que en sèrie) i el canvi de pla mentre sona.
+// en paral·lel (ha de donar el mateix que en sèrie), el canvi de pla mentre sona, les escenes i el timecode.
 #include "mixer/MixerModel.h"
 #include "mixer/MixerEngine.h"
 #include "mixer/Shown.h"
 #include "proq3_refs.h"                     // la Pro-Q 3 de veritat (tools/proq3/referencies.py)
 #include "proq3_dyn_refs.h"                 // i amb bandes dinàmiques (tools/proq3/dinamica.py)
 #include "mixer/FxInsert.h"
+#include "mixer/Scenes.h"
 #include "../fxkit/dyn/spltd/spl_transient_designer.cpp"   // l'original del David (per comparar SplTdCircuit)
 #include <chrono>
 #include <cmath>
@@ -39,6 +40,7 @@ static std::vector<int> mainFirst (const Model& m)
     for (int id : m.stripIds()) if (m.kind (id) != Kind::Main) v.push_back (id);
     return v;
 }
+static std::pair<int, int> P (int a, int b) { return { a, b }; }
 static bool near (double a, double b, double tol) { return std::abs (a - b) <= tol; }
 static double db (double x) { return 20.0 * std::log10 (std::max (1e-12, std::abs (x))); }
 
@@ -58,6 +60,8 @@ struct FakeInsert : InsertProcessor
     }
     int latency() const override { return lat; }
 };
+
+
 
 int main()
 {
@@ -117,7 +121,7 @@ int main()
             int n = 0;
             auto uid = [&n] { return "nou-" + std::to_string (++n); };
             const wing::JValue src = o.copyStrip (a);
-            CHECK (o.pasteStrip (b, src, Model::ModAll, uid) == 8, "enganxar-ho tot: els 8 mòduls");
+            CHECK (o.pasteStrip (b, src, Model::ModAll, uid) == 10, "enganxar-ho tot: els 10 mòduls");
             CHECK (o.getNum (b, "trim", 0) == 6 && o.getFlag (b, "lc/on") && o.getNum (b, "lc/f", 0) == 120 && o.getFlag (b, "gate/on")
                    && o.getNum (b, "eq/bands/1/g", 0) == -3 && o.getText (b, "dyn/mdl") == "LA2A-C" && o.getNum (b, "fdr", 0) == -5
                    && o.getNum (b, "pan", 0) == 30 && o.name (b) == "Veu" && o.getNum (b, "in/l", -1) == 1,
@@ -450,6 +454,38 @@ int main()
             run = false; audio.join();
             CHECK (late == 0 && got > 0, "300 vegades engegar i parar mentre sona: el sink vell no rep res després de setRecordSink (%d trossos rebuts)", got);
         }
+    }
+
+    {
+        // Un insert posat mentre sona (100 mostres de latència, gira la fase i baixa 6 dB): acabat el fos, només en surt
+        // el processat. Un impuls: abans, a p0; després, a p0 + 100 i a -0,5; a p0 no hi ha d'haver res (el sec)
+        Model m; m.newScene (2);
+        const auto ids = mainFirst (m);
+        const int ch1 = ids[1];
+        std::shared_ptr<FakeInsert> fake;
+        InsertResolver res = [&] (int id, int k, const wing::JValue&) -> std::shared_ptr<InsertProcessor> { return id == ch1 && k == 0 ? fake : nullptr; };
+        Engine e; e.prepare (48000);
+        Card c (256, 2, 2);
+        e.publish (m.state (res));
+        auto impulse = [&]
+        {
+            for (int b = 0; b < 8; ++b) c.run (e);                      // (que acabin les rampes i els fosos)
+            c.in[0][10] = 1.0f;
+            std::vector<float> L;
+            for (int b = 0; b < 2; ++b) { c.run (e); L.insert (L.end(), c.out[0].begin(), c.out[0].end()); c.in[0][10] = 0.0f; }
+            return L;
+        };
+        const auto before = impulse();
+        int p0 = 0;
+        for (int i = 0; i < (int) before.size(); ++i) if (std::abs (before[(size_t) i]) > std::abs (before[(size_t) p0])) p0 = i;
+        fake = std::make_shared<FakeInsert> (100, -0.5f);
+        m.addInsert (ch1, { { "type", "test" } });
+        e.publish (m.state (res));
+        const auto after = impulse();
+        float rest = 0.0f;
+        for (int i = 0; i < (int) after.size(); ++i) if (i != p0 + 100) rest = std::max (rest, std::abs (after[(size_t) i]));
+        CHECK (std::abs (after[(size_t) p0 + 100] + 0.5f * before[(size_t) p0]) < 1e-5f && rest < 1e-6f,
+               "insert posat mentre sona: acabat el fos només surt el processat (%.4f a +100; la resta, sec inclòs, %.7f)", after[(size_t) p0 + 100], rest);
     }
 
     std::printf ("--- Latència: envios i sortides alineats ---\n");
@@ -1540,6 +1576,358 @@ int main()
         stop = true; audio.join();
         e.collect();
         CHECK (blocks.load() > 10, "2000 canvis de latència i d'envios retardats mentre sona: sense errors (%d blocs)", blocks.load());
+    }
+
+
+    std::printf ("--- Timecode (LTC, MTC, MSC) ---\n");
+    {
+        tc::Time t;
+        CHECK (tc::parse ("01:02:03:04", t) && t.h == 1 && t.m == 2 && t.s == 3 && t.f == 4 && tc::text (t) == "01:02:03:04", "llegeix i escriu una hora (01:02:03:04)");
+        CHECK (tc::parse ("1:2:3", t) && t.f == 0 && ! tc::parse ("25:00:00:00", t) && ! tc::parse ("hola", t) && ! tc::parse ("1:2", t), "hores curtes i hores dolentes");
+        // 29,97 DF: cada minut se salten el 0 i l'1, menys cada 10 minuts
+        tc::Time d { 0, 0, 59, 29, tc::R2997DF };
+        const tc::Time d1 = tc::add (d, 1);
+        tc::Time e { 0, 9, 59, 29, tc::R2997DF };
+        const tc::Time e1 = tc::add (e, 1);
+        CHECK (d1.m == 1 && d1.s == 0 && d1.f == 2 && e1.m == 10 && e1.s == 0 && e1.f == 0, "29,97 DF: 00:00:59;29 + 1 = 00:01:00;02 i 00:09:59;29 + 1 = 00:10:00;00");
+        bool round = true;
+        for (int r : { tc::R24, tc::R25, tc::R2997DF, tc::R30 })
+            for (int64_t n = 0; n < tc::framesPerDay (r); n += 997) if (tc::toFrames (tc::fromFrames (n, r)) != n) round = false;
+        CHECK (round, "fotogrames -> hora -> fotogrames, a totes les freqüències (tot el dia)");
+
+        // LTC: el generador de dalt, pel lector en blocs de 64, a diverses freqüències
+        for (const auto& [rate, sr] : std::initializer_list<std::pair<int, double>> { { tc::R25, 48000.0 }, { tc::R24, 48000.0 }, { tc::R30, 96000.0 }, { tc::R2997DF, 44100.0 } })
+        {
+            const tc::Time start { 1, 0, 59, 0, rate };
+            auto sig = tc::ltcSignal (start, 60, sr, 0.25f);
+            for (size_t i = 0; i < sig.size(); ++i) sig[i] += 0.01f * (float) std::sin (0.37 * (double) i);   // (una mica de brossa)
+            tc::LtcReader rd;
+            rd.prepare (sr);
+            std::vector<float> silence (2000, 0.0f);
+            rd.process (silence.data(), (int) silence.size());
+            for (size_t i = 0; i < sig.size(); i += 64) rd.process (sig.data() + i, (int) std::min<size_t> (64, sig.size() - i));
+            tc::Time got; uint32_t seq = 0;
+            const bool ok = tc::unpack (rd.out.load(), got, seq);
+            // l'últim fotograma (el 59) es llegeix en acabar: el lector diu el següent
+            const tc::Time want = tc::add (start, 60);
+            CHECK (ok && got == want && seq >= 58, "LTC a %s fps (%.1f kHz): %s (ha d'anar a %s), %u fotogrames llegits", tc::rateName (rate), sr / 1000.0,
+                   tc::text (got).c_str(), tc::text (want).c_str(), seq);
+        }
+        {
+            // LTC amb el senyal girat (fase invertida) i molt baix (-40 dBFS)
+            const tc::Time start { 10, 20, 30, 0, tc::R25 };
+            auto sig = tc::ltcSignal (start, 30, 48000.0, -0.01f);
+            tc::LtcReader rd; rd.prepare (48000.0);
+            rd.process (sig.data(), (int) sig.size());
+            tc::Time got; uint32_t seq = 0;
+            CHECK (tc::unpack (rd.out.load(), got, seq) && got == tc::add (start, 30), "LTC invertit i a -40 dBFS: %s", tc::text (got).c_str());
+        }
+        {
+            // El bit de correcció de polaritat: un nombre parell d'uns a tots els fotogrames (de tot el dia, saltant)
+            bool even = true;
+            for (int r : { tc::R24, tc::R25, tc::R2997DF, tc::R30 })
+                for (int64_t n = 0; n < tc::framesPerDay (r); n += 131)
+                {
+                    uint8_t b[80]; tc::ltcBits (tc::fromFrames (n, r), b, 0x12345678u);
+                    int ones = 0; for (int i = 0; i < 80; ++i) ones += b[i];
+                    if (ones & 1) even = false;
+                }
+            CHECK (even, "LTC: el bit de polaritat fa parells els uns de cada fotograma (les quatre freqüències)");
+        }
+        {
+            // El generador del plugin (LtcWriter), pel lector: les sis velocitats, a 44,1, 48 i 96 kHz, en blocs de 37
+            struct Cfg { int rate; bool pull; const char* name; int reads; };
+            const Cfg cfgs[] = { { tc::R24, true, "23,976", tc::R24 }, { tc::R24, false, "24", tc::R24 }, { tc::R25, false, "25", tc::R25 },
+                                 { tc::R2997DF, false, "29,97 DF", tc::R2997DF }, { tc::R30, true, "29,97 ND", tc::R30 }, { tc::R30, false, "30", tc::R30 } };
+            for (const auto& c : cfgs)
+            {
+                bool allOk = true;
+                std::string detail;
+                for (double sr : { 44100.0, 48000.0, 96000.0 })
+                {
+                    tc::LtcWriter wr; wr.prepare (sr); wr.setRate (c.rate, c.pull);
+                    tc::LtcReader rd; rd.prepare (sr);
+                    const tc::Time start { 9, 59, 58, 3, c.rate };
+                    double pos = (double) tc::toFrames (start);
+                    const int total = (int) (sr * 3.013);             // (no just al final d'un fotograma)
+                    std::vector<float> buf (37);
+                    float peak = 0.0f;
+                    for (int done = 0; done < total; done += 37)
+                    {
+                        const int n = std::min (37, total - done);
+                        pos = wr.render (buf.data(), n, pos, 0.25f);
+                        for (int i = 0; i < n; ++i) peak = std::max (peak, std::abs (buf[(size_t) i]));
+                        rd.process (buf.data(), n);
+                    }
+                    // l'últim fotograma acabat: el lector diu el que va després, que és el que sona ara
+                    tc::Time got; uint32_t seq = 0;
+                    const tc::Time want = tc::fromFrames ((int64_t) std::floor (pos), c.rate);
+                    const bool ok = tc::unpack (rd.out.load(), got, seq) && got.h == want.h && got.m == want.m && got.s == want.s
+                                    && got.f == want.f && got.rate == c.reads && seq >= 70 && peak <= 0.25f;
+                    if (! ok) { allOk = false; detail += " " + tc::text (got) + " (" + tc::text (want) + ")"; }
+                }
+                CHECK (allOk, "generador d'LTC a %s fps (44,1 / 48 / 96 kHz), passant de les 10:00:00:00, llegit%s", c.name, detail.c_str());
+            }
+            // Salts (el DAW localitza): de 01:00:00:00 a 10:20:30:00 i enrere a 00:00:05:00, sense trencar la bifase
+            tc::LtcWriter wr; wr.prepare (48000.0); wr.setRate (tc::R25);
+            tc::LtcReader rd; rd.prepare (48000.0);
+            std::vector<float> buf (512);
+            bool jumps = true;
+            for (const char* at : { "01:00:00:00", "10:20:30:00", "00:00:05:00" })
+            {
+                tc::Time t; tc::parse (at, t); t.rate = tc::R25;
+                double pos = (double) tc::toFrames (t);
+                for (int k = 0; k < 94; ++k) { pos = wr.render (buf.data(), 512, pos, 0.5f); rd.process (buf.data(), 512); }   // (1 s)
+                tc::Time got; uint32_t seq = 0;
+                if (! tc::unpack (rd.out.load(), got, seq) || tc::toFrames (got) != (int64_t) std::floor (pos)) jumps = false;
+            }
+            CHECK (jumps, "generador d'LTC: salta endavant i enrere i el lector el segueix");
+            // Tots els fotogrames comencen amb el mateix signe (es pot saltar a qualsevol lloc) i els flancs tenen pujada
+            tc::LtcWriter w2; w2.prepare (48000.0); w2.setRate (tc::R30);
+            bool same = true;
+            for (int64_t n = 1000; n < 1600; ++n) if (w2.valueAt ((double) n - 1e-4) <= 0.5f || w2.valueAt ((double) n + 0.3 / 80.0) >= -0.5f) same = false;
+            const double edge = 1000.0, w = 31.25e-6 * 30.0;
+            const float mid = w2.valueAt (edge + w * 0.5), early = w2.valueAt (edge + w * 0.1), late = w2.valueAt (edge + w * 1.01);
+            CHECK (same && std::abs (mid) < 0.01f && early > 0.7f && late < -0.99f, "generador d'LTC: tots els fotogrames comencen igual; el flanc dura 31 us (%.2f, %.2f, %.2f)",
+                   early, mid, late);
+        }
+        {
+            // MTC: 8 quarts de fotograma de 01:02:03:04 a 25 fps -> 01:02:03:06 (+2); un fotograma sencer, tal qual
+            tc::MtcReader mt;
+            const int f = 4, sec = 3, mn = 2, hr = 1, rr = tc::R25;
+            const int nib[8] = { f & 15, f >> 4, sec & 15, sec >> 4, mn & 15, mn >> 4, hr & 15, (hr >> 4) | (rr << 1) };
+            for (int p = 0; p < 8; ++p) mt.quarter ((uint8_t) (p << 4 | nib[p]));
+            tc::Time got; uint32_t seq = 0;
+            CHECK (tc::unpack (mt.out.load(), got, seq) && tc::text (got) == "01:02:03:06" && got.rate == tc::R25, "MTC (quarts de fotograma): %s", tc::text (got).c_str());
+            const uint8_t full[] = { 0xF0, 0x7F, 0x7F, 0x01, 0x01, (uint8_t) (3 << 5 | 2), 30, 0, 12, 0xF7 };
+            CHECK (mt.sysex (full, (int) sizeof full) && tc::unpack (mt.out.load(), got, seq) && tc::text (got) == "02:30:00:12" && got.rate == tc::R30,
+                   "MTC (fotograma sencer): %s", tc::text (got).c_str());
+            const uint8_t go[] = { 0xF0, 0x7F, 0x01, 0x02, 0x01, 0x01, '3', '.', '2', 0x00, '1', 0xF7 };
+            const uint8_t go0[] = { 0xF0, 0x7F, 0x7F, 0x02, 0x01, 0x01, 0xF7 };
+            std::string cue, cue0 = "x";
+            CHECK (tc::mscGo (go, (int) sizeof go, cue) && cue == "3.2" && tc::mscGo (go0, (int) sizeof go0, cue0) && cue0.empty(), "MSC GO: el cue \"3.2\" i GO sense número");
+        }
+    }
+
+    std::printf ("--- Escenes del xou (Scenes.h) ---\n");
+    {
+        Model m; m.newScene (4);
+        const auto ids = mainFirst (m);                       // main, CH 1..4
+        const int bus = m.addStrip (Kind::Bus, true);
+        const int a = ids[1], b = ids[2], c = ids[3];
+        m.setNum (a, "fdr", -5); m.setNum (b, "fdr", -10); m.setText (a, "name", "Veu");
+        m.addSend (a, bus, -3.0f);
+        m.addEqBand (a, pq::Bell, 1000, 3, 1, 12);
+        const int s0 = scenes::addSong (m, "Cançó 1", "Inici");
+        CHECK (s0 == 0 && scenes::count (m) == 1 && scenes::subCount (m, 0) == 1 && scenes::songName (m, 0) == "Cançó 1", "una escena nova, amb la sub-escena Inici");
+        // la segona part: tot diferent
+        m.setNum (a, "fdr", -20); m.setNum (b, "fdr", 0); m.setText (a, "name", "Cor"); m.setNum (a, "eq/bands/0/g", -6);
+        m.removeSend (a, bus); m.addSend (b, bus, -1.0f);
+        m.setFlag (c, "mute", true);
+        scenes::addSub (m, 0, "Tornada");
+        CHECK (scenes::subCount (m, 0) == 2, "una sub-escena nova");
+        // es crida la primera: tot torna
+        const auto before = m.version();
+        scenes::recall (m, 0, 0);
+        CHECK (m.version() != before && near (m.getNum (a, "fdr"), -5, 1e-9) && near (m.getNum (b, "fdr"), -10, 1e-9) && m.name (a) == "Veu"
+               && near (m.getNum (a, "eq/bands/0/g"), 3, 1e-9) && m.sendIndex (a, bus) >= 0 && m.sendIndex (b, bus) < 0 && ! m.getFlag (c, "mute"),
+               "cridar Inici: faders, nom, EQ, envios i mute tornen");
+        scenes::recall (m, 0, 1);
+        CHECK (near (m.getNum (a, "fdr"), -20, 1e-9) && m.sendIndex (b, bus) >= 0 && m.sendIndex (a, bus) < 0 && m.getFlag (c, "mute"), "cridar Tornada");
+
+        // l'abast: només el FADER de la tira a
+        Model::Scope sc; sc.mods = 0; sc.strips[a] = Model::ModFader;
+        scenes::setScope (m, 0, 0, sc);
+        scenes::recall (m, 0, 0);
+        CHECK (near (m.getNum (a, "fdr"), -5, 1e-9) && m.name (a) == "Cor" && near (m.getNum (b, "fdr"), 0, 1e-9) && m.getFlag (c, "mute"),
+               "abast (la tira a, només FADER): el fader de a torna; el nom, la tira b i el mute de c, no");
+        const auto sc2 = scenes::scope (m, 0, 0);
+        CHECK (sc2.mods == 0 && sc2.strips.size() == 1 && sc2.of (a) == Model::ModFader && sc2.of (b) == 0 && sc2.outs && ! sc2.mon, "l'abast es desa i es llegeix");
+        // només els MUTE (de totes les tires): el fader i el pan no
+        scenes::recall (m, 0, 1);
+        m.setNum (a, "pan", 40);
+        Model::Scope mutes; mutes.mods = Model::ModMute; mutes.outs = false;
+        scenes::setScope (m, 0, 0, mutes);
+        scenes::recall (m, 0, 0);
+        CHECK (! m.getFlag (c, "mute") && near (m.getNum (a, "fdr"), -20, 1e-9) && near (m.getNum (a, "pan"), 40, 1e-9) && m.name (a) == "Cor",
+               "abast MUTE: els mutes tornen; el fader, el pan i el nom, no");
+        // els MUTE de totes i, a més, el FADER de b
+        m.setFlag (c, "mute", true);
+        mutes.strips[b] = Model::ModMute | Model::ModFader;
+        scenes::setScope (m, 0, 0, mutes);
+        const auto sc3 = scenes::scope (m, 0, 0);
+        scenes::recall (m, 0, 0);
+        CHECK (sc3.of (b) == (Model::ModMute | Model::ModFader) && sc3.of (a) == Model::ModMute && ! m.getFlag (c, "mute") && near (m.getNum (b, "fdr"), -10, 1e-9)
+               && near (m.getNum (a, "fdr"), -20, 1e-9), "abast: MUTE a totes i FADER a b");
+        m.setNum (a, "pan", 0);
+        // una tira amb uns altres mòduls que els de totes: cap (fora de l'abast)
+        mutes.strips[a] = 0;
+        scenes::setScope (m, 0, 0, mutes);
+        m.setFlag (a, "mute", true);
+        scenes::recall (m, 0, 0);
+        CHECK (scenes::scope (m, 0, 0).of (a) == 0 && m.getFlag (a, "mute"), "abast: MUTE a totes menys a la tira a");
+        m.setFlag (a, "mute", false);
+        scenes::setScope (m, 0, 0, {});
+        scenes::recall (m, 0, 1);
+        // l'abast d'abans (un número i les tires): el FADER d'abans era fader, pan i mute
+        {
+            wing::JValue* o = scenes::sub (m, 0, 0)->make ("scope");
+            const std::string t1 = R"({ "all": false, "strips": [ 3, 5 ], "mods": 64, "outs": false })", t2 = R"({ "all": true, "mods": 255 })";
+            wing::Parser p (t1); wing::JValue old; p.parse (old);
+            *o = old;
+            const auto so = scenes::scope (m, 0, 0);
+            CHECK (so.mods == 0 && so.of (3) == (Model::ModFader | Model::ModPan | Model::ModMute) && so.of (5) == so.of (3) && so.of (4) == 0 && ! so.outs,
+                   "l'abast d'abans es llegeix (FADER: fader, pan i mute): %u %u %u %d", so.mods, so.of (3), so.of (5), (int) so.outs);
+            *o = wing::JValue(); wing::Parser p2 (t2); p2.parse (*o);
+            CHECK (scenes::scope (m, 0, 0).mods == Model::ModAll, "l'abast d'abans 255: tot");
+            scenes::setScope (m, 0, 0, {});
+        }
+
+        // RECALL SAFE: la tira b no es toca
+        m.setSafe (b, true);
+        const auto sigOf = [&] (int id) { for (const auto& x : m.state().strips) if (x.id == id) return x.sig; return std::string(); };
+        const std::string sigSafe = sigOf (b);
+        m.setSafe (b, false);
+        CHECK (sigSafe == sigOf (b), "el SAFE no reconfigura la tira (no és a la signatura)");
+        m.setSafe (b, true);
+        scenes::recall (m, 0, 0);
+        CHECK (near (m.getNum (a, "fdr"), -5, 1e-9) && near (m.getNum (b, "fdr"), 0, 1e-9) && m.safe (b), "SAFE: la tira b no canvia i continua SAFE");
+        m.setSafe (b, false);
+        // SAFE per mòduls: a la tira a, el MUTE; a totes, el NOM
+        scenes::recall (m, 0, 1);
+        m.setSafeMods (a, Model::ModMute);
+        m.setGlobalSafeMods (Model::ModName);
+        m.setFlag (a, "mute", true); m.setText (b, "name", "Baix");
+        CHECK (! m.safe (a) && m.safeMods (a) == Model::ModMute && m.safeOf (b) == Model::ModName && sigSafe == sigOf (b), "SAFE per mòduls (no reconfigura)");
+        scenes::recall (m, 0, 0);
+        CHECK (m.getFlag (a, "mute") && near (m.getNum (a, "fdr"), -5, 1e-9) && m.name (a) == "Cor" && m.name (b) == "Baix" && near (m.getNum (b, "fdr"), -10, 1e-9),
+               "SAFE MUTE a la tira a i NOM a totes: el mute de a i els noms es queden; els faders tornen");
+        {
+            Model l2; l2.load (m.save());
+            CHECK (l2.safeMods (a) == Model::ModMute && l2.globalSafeMods() == Model::ModName, "el SAFE per mòduls es desa");
+        }
+        m.setSafeMods (a, 0); m.setGlobalSafeMods (0);
+        m.setFlag (a, "mute", false); m.setText (a, "name", "Veu"); m.setText (b, "name", "B");
+        CHECK (m.safeOf (a) == 0 && m.strip (a)->child ("safe") == nullptr, "sense SAFE, la clau no hi és");
+
+        // E/S: les sortides; amb el SAFE d'E/S, no
+        m.setOut (5, a, TapPre, 0);
+        scenes::recall (m, 0, 0);
+        CHECK (m.findOut (5) == nullptr, "les sortides (E/S) tornen a les de la foto");
+        m.setOut (5, a, TapPre, 0); m.setGlobalSafe ("outs", true);
+        scenes::recall (m, 0, 0);
+        CHECK (m.findOut (5) != nullptr, "amb E/S SAFE, les sortides no es toquen");
+        m.setGlobalSafe ("outs", false);
+
+        // una tira que no hi era a la foto no es toca; una esborrada, tampoc peta
+        const int nova = m.addStrip (Kind::Channel, false);
+        m.setNum (nova, "fdr", -7);
+        m.removeStrip (c);
+        scenes::recall (m, 0, 1);
+        CHECK (near (m.getNum (nova, "fdr"), -7, 1e-9) && m.strip (c) == nullptr && near (m.getNum (a, "fdr"), -20, 1e-9), "les tires noves no es toquen i les esborrades no tornen");
+
+        // un envio de la foto que ara faria un bucle (amb una tira fora de l'abast) no s'hi posa
+        {
+            Model n; n.newScene (1);
+            const int x = mainFirst (n)[1];
+            const int b1 = n.addStrip (Kind::Bus, true), b2 = n.addStrip (Kind::Bus, true);
+            n.addSend (b1, b2);
+            scenes::addSong (n, "A", "1");
+            n.removeSend (b1, b2); n.addSend (b2, b1);
+            Model::Scope only; only.mods = 0; only.strips[b1] = Model::ModAll;
+            scenes::setScope (n, 0, 0, only);
+            scenes::recall (n, 0, 0);
+            CHECK (n.sendIndex (b1, b2) < 0 && n.sendIndex (b2, b1) >= 0, "un envio que faria un bucle no s'hi posa");
+            (void) x;
+        }
+
+        // plugins: la crida diu on són (perquè l'app hi posi l'estat)
+        {
+            Model n; n.newScene (1);
+            const int x = mainFirst (n)[1];
+            n.addInsert (x, { { "uid", "u1" }, { "type", "plugin" }, { "name", "P" }, { "state", "AAAA" } });
+            n.setDynPlugin (x, "dyn", { { "uid", "u2" }, { "type", "plugin" }, { "name", "Q" }, { "state", "BBBB" } });
+            scenes::addSong (n, "A", "1");
+            n.setQuiet (x, "ins/0/state", "CCCC");
+            auto plugs = scenes::recall (n, 0, 0);
+            CHECK (plugs.size() == 2 && n.getText (x, "ins/0/state") == "AAAA" && n.getText (x, "ins/0/uid") == "u1" && n.getText (x, "dyn/plugin/uid") == "u2",
+                   "plugins: la foto torna amb el mateix uid i l'estat desat (%d camins)", (int) plugs.size());
+            Model::Scope f; f.mods = Model::ModFader;
+            scenes::setScope (n, 0, 0, f);
+            CHECK (scenes::recall (n, 0, 0).empty(), "sense INSERTS ni DINÀMICA a l'abast, cap plugin");
+            // només un efecte: els INSERTS d'una tira (el retorn de la reverb); la resta no es toca
+            const int fx = n.addStrip (Kind::Bus, true);
+            n.addFxInsert (fx, "rv", "HALL");
+            n.setNum (fx, "ins/0/fxmix", 100); n.setNum (fx, "fdr", -3);
+            scenes::store (n, 0, 0);
+            n.setNum (fx, "ins/0/fxmix", 30); n.setNum (fx, "fdr", -9); n.setQuiet (x, "ins/0/state", "DDDD");
+            Model::Scope one; one.mods = 0; one.strips[fx] = Model::ModInserts;
+            scenes::setScope (n, 0, 0, one);
+            plugs = scenes::recall (n, 0, 0);
+            CHECK (plugs.empty() && n.getNum (fx, "ins/0/fxmix", 0) == 100 && n.getText (fx, "ins/0/uid") == "rv" && near (n.getNum (fx, "fdr"), -9, 1e-9)
+                   && n.getText (x, "ins/0/state") == "DDDD", "només un efecte: torna l'efecte d'aquella tira (el fader i els altres plugins, no)");
+        }
+
+        // s'ordenen per timecode: les parts sense hora van darrere de la d'abans; les escenes, només si mira tot el xou
+        {
+            Model n; n.newScene (1);
+            scenes::addSong (n, "A", "x");
+            scenes::addSub (n, 0, "c"); scenes::setTc (n, 0, 1, "00:01:00:00");
+            scenes::addSub (n, 0, "c2");
+            scenes::addSub (n, 0, "b"); scenes::setTc (n, 0, 3, "00:00:30:00");
+            auto names = [&] (int k) { std::string s; for (int j = 0; j < scenes::subCount (n, k); ++j) s += scenes::subName (n, k, j) + " "; return s; };
+            std::pair<int, int> cur { 0, 2 }, none { -1, -1 };
+            CHECK (scenes::sortByTc (n, { &cur, &none }) && names (0) == "x b c c2 " && cur == P (0, 3) && none == P (-1, -1),
+                   "les parts per l'hora (la sense hora, amb la d'abans; la triada la segueix): %s", names (0).c_str());
+            CHECK (! scenes::sortByTc (n), "ja ordenades: res");
+            scenes::addSong (n, "Z", "z"); scenes::setTc (n, 1, 0, "00:00:10:00");
+            CHECK (! scenes::sortByTc (n) && scenes::songName (n, 0) == "A", "si el timecode mira l'escena d'ara, les escenes no es mouen");
+            scenes::setWholeShow (n, true);
+            std::pair<int, int> song { 0, -1 };
+            CHECK (scenes::sortByTc (n, { &cur, &song }) && scenes::songName (n, 0) == "Z" && song == P (1, -1) && cur == P (1, 3),
+                   "tot el xou: les escenes per la seva primera hora");
+        }
+
+        // el fitxer: les escenes es desen i es tornen a obrir; el desfer no les guarda
+        scenes::addSong (m, "Cançó 2", "Intro");
+        scenes::setTc (m, 1, 0, "02:00:00:00");
+        scenes::addSub (m, 1, "Pont");
+        scenes::setTc (m, 1, 1, "02:01:30:00");
+        scenes::setTc (m, 0, 1, "00:00:40:00");
+        scenes::setProgram (m, 1, 20);
+        CHECK (! scenes::setTc (m, 1, 1, "hola") && scenes::tcText (m, 1, 1) == "02:01:30:00", "una hora dolenta no canvia res");
+        const std::string file = m.save();
+        Model l;
+        CHECK (l.load (file) && scenes::count (l) == 2 && scenes::subCount (l, 1) == 2 && scenes::subName (l, 1, 1) == "Pont" && scenes::tcText (l, 1, 1) == "02:01:30:00"
+               && scenes::program (l, 1) == 20, "el xou desat porta les escenes (i s'obren)");
+        CHECK (m.snapshot().find ("\"scenes\"") == std::string::npos, "el desfer (snapshot) no porta les escenes");
+        const std::string snap = m.snapshot();
+        scenes::addSong (m, "Cançó 3", "1");
+        m.restore (snap);
+        CHECK (scenes::count (m) == 3, "desfer no treu les escenes");
+
+        // el Program Change: la posició, o el que té posat
+        CHECK (scenes::songForProgram (m, 1) == 0 && scenes::songForProgram (m, 20) == 1 && scenes::songForProgram (m, 2) == -1 && scenes::songForProgram (m, 3) == 2,
+               "Program Change: 1 -> la primera, 20 -> la que el té, 2 -> cap (la segona en té un altre)");
+        CHECK (scenes::cue (m, "2.2") == P (1, 1) && scenes::cue (m, "1") == P (0, 0) && scenes::cue (m, "9.1").first < 0, "MSC: el cue 2.2, l'1 i un que no hi és");
+        // GO i l'anterior
+        CHECK (scenes::next (m, 0, 1) == P (1, 0) && scenes::prev (m, 1, 0) == P (0, 1) && scenes::next (m, -1, -1) == P (0, 0)
+               && scenes::next (m, 2, 0).first < 0, "GO i ANTERIOR passen de cançó");
+        // el timecode: dins de la cançó, o a tot el xou
+        tc::Time t; tc::parse ("02:01:00:00", t);
+        CHECK (scenes::cueAt (m, 1, t, false) == P (1, 0), "timecode 02:01:00:00 a la cançó 2: Intro");
+        tc::parse ("02:01:30:00", t);
+        CHECK (scenes::cueAt (m, 1, t, false) == P (1, 1), "timecode 02:01:30:00: Pont (a l'hora justa)");
+        tc::parse ("01:59:00:00", t);
+        CHECK (scenes::cueAt (m, 1, t, false).first < 0, "abans de la primera hora: cap");
+        tc::parse ("00:00:50:00", t);
+        CHECK (scenes::cueAt (m, 1, t, false).first < 0 && scenes::cueAt (m, 0, t, false) == P (0, 1) && scenes::cueAt (m, 1, t, true) == P (0, 1),
+               "00:00:50:00: a la cançó 2 cap; a la 1, Tornada; a tot el xou, Tornada");
+        scenes::setWholeShow (m, true);
+        CHECK (scenes::wholeShow (m), "el timecode, a tot el xou");
+        // moure i esborrar
+        CHECK (scenes::moveSong (m, 0, 1) && scenes::songName (m, 1) == "Cançó 1" && scenes::moveSub (m, 0, 0, 1) && scenes::subName (m, 0, 0) == "Pont"
+               && scenes::removeSub (m, 0, 0) && scenes::subCount (m, 0) == 1 && scenes::removeSong (m, 2) && scenes::count (m) == 2, "moure i esborrar escenes i sub-escenes");
     }
 
     std::printf ("--- Rendiment (informatiu) ---\n");

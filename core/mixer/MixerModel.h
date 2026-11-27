@@ -1,4 +1,4 @@
-// mixer/MixerModel.h - L'escena del Console Lab Mixer (JSON) i els canvis des de la interfície.
+// mixer/MixerModel.h - El xou del Console Lab Mixer (JSON; abans en dèiem "escena") i els canvis des de la interfície.
 //
 //   { "type": "consolelab.mixer", "version": 1, "nextId": 12,
 //     "strips": [ { "id": 1, "kind": "ch" | "bus" | "mtx" | "main", "name": "CH 1", "color": "E0562B", "stereo": false,
@@ -23,7 +23,13 @@
 //     "mon": { "src": 1, "lvl": 0, "dim": false, "dimDb": -20, "mono": false, "excl": false,
 //              "chTap": "pre", "busTap": "post" },          el monitor: la font sense solo, i PFL / AFL dels solos
 //     "allOrder": [ 3, 9, 1, ... ],                          l'ordre de CANALS -> TOTS (lliure: canals i busos barrejats)
-//     "rec": { "src": [ { "strip": 9, "tap": "post" } ] } }  el que es grava (recSources; sense: el primer main)
+//     "rec": { "src": [ { "strip": 9, "tap": "post" } ] },   el que es grava (recSources; sense: el primer main)
+//     "safe": { "outs": false, "mon": true, "rec": true,   RECALL SAFE de les seccions globals (les escenes no les toquen)
+//               "mods": [ "mute" ] },                        i dels mòduls de totes les tires
+//     "scenes": { ... } }                                    les escenes del xou (Scenes.h): a part (show(); no és a snapshot())
+//
+// "safe" a una tira: RECALL SAFE (les escenes no la toquen): true, sencera; o uns mòduls ([ "eq", "mute" ]; vegeu
+// modsOf). No és a la signatura i les escenes no el canvien.
 //
 // "color": el color que tria l'usuari (RRGGBB); un número (les escenes d'abans) o "": cap. "colorStrong": FORT (el
 // tenyit es veu més; per defecte, no).
@@ -80,6 +86,7 @@ public:
     void newScene (int channels = 8)
     {
         root = JValue();
+        scenes = JValue(); scenes.type = JValue::Object;
         root.make ("type")->setString ("consolelab.mixer");
         root.make ("version")->setNumber (1);
         root.make ("nextId")->setNumber (1);
@@ -100,6 +107,10 @@ public:
         const JValue* t = v.child ("type");
         if (t == nullptr || t->str() != "consolelab.mixer") { if (err) *err = "no és una escena del Console Lab Mixer"; return false; }
         root = std::move (v);
+        // les escenes, a part (el desfer no les guarda)
+        scenes = JValue(); scenes.type = JValue::Object;
+        for (auto it = root.members.begin(); it != root.members.end(); ++it)
+            if (it->first == "scenes") { if (it->second.isObject()) scenes = std::move (it->second); root.members.erase (it); break; }
         if (root.child ("strips") == nullptr) arr (root, "strips");
         if (root.child ("outs") == nullptr) arr (root, "outs");
         int top = 0;
@@ -182,13 +193,22 @@ public:
         if (old) *v = out;
         for (auto& b : v->items) if (b.type == JValue::Object) dynKeys (b);
     }
-    std::string save() const { std::string out; wing::serializePretty (root, out, "\n", 2, 0); return out + "\n"; }
-    // Desfer / refer: l'escena sencera en JSON compacte, i tornar-hi (els solos es queden, si la tira encara hi és)
+    std::string save() const
+    {
+        std::string out;
+        if (scenes.members.empty()) wing::serializePretty (root, out, "\n", 2, 0);
+        else { JValue all = root; *all.make ("scenes") = scenes; wing::serializePretty (all, out, "\n", 2, 0); }
+        return out + "\n";
+    }
+    // Desfer / refer: el xou sencer en JSON compacte (menys les escenes), i tornar-hi (els solos es queden, si la tira
+    // encara hi és; les escenes, les d'ara)
     std::string snapshot() const { std::string out; wing::serialize (root, out); return out; }
     bool restore (const std::string& text)
     {
         const auto keep = solos;
+        JValue sc = scenes;
         if (! load (text)) return false;
+        scenes = std::move (sc);
         for (int id : keep) if (strip (id) != nullptr) solos.push_back (id);
         ++soloVer;
         return true;
@@ -524,10 +544,42 @@ public:
     //   ModInserts els plugins i els efectes, amb els seus paràmetres (l'app hi ha copiat abans l'estat dels plugins).
     //              Substitueixen els de la tira; cada un amb un "uid" nou (newUid), perquè és un altre plugin
     //   ModSends   els enviaments (els que la tira pot fer: el destí hi és i no fa bucle). Substitueixen els de la tira
-    //   ModFader   fader, pan i mute
+    //   ModFader   el fader;  ModPan  el pan;  ModMute  el mute
     //   ModName    nom i color
     enum Module : unsigned { ModInput = 1u, ModGate = 2u, ModEq = 4u, ModDyn = 8u, ModInserts = 16u, ModSends = 32u,
-                             ModFader = 64u, ModName = 128u, ModAll = 255u };
+                             ModFader = 64u, ModName = 128u, ModMute = 256u, ModPan = 512u, ModAll = 1023u };
+    // Els mòduls, en l'ordre de la interfície, i el nom de cada un al JSON
+    static constexpr int kModules = 10;
+    static constexpr unsigned kModOrder[kModules] = { ModInput, ModGate, ModEq, ModDyn, ModInserts, ModSends, ModFader, ModPan, ModMute, ModName };
+    static const char* modKey (unsigned bit)
+    {
+        static constexpr const char* keys[kModules] = { "input", "gate", "eq", "dyn", "ins", "sends", "fader", "pan", "mute", "name" };
+        for (int k = 0; k < kModules; ++k) if (kModOrder[k] == bit) return keys[k];
+        return "";
+    }
+    // Uns mòduls al JSON: [ "eq", "mute" ]; true: tots; false o res: cap; un número: els d'abans (255 = tots; el FADER
+    // d'abans era fader, pan i mute)
+    static unsigned modsOf (const JValue* v, unsigned def = 0)
+    {
+        if (v == nullptr) return def;
+        if (v->type == JValue::Bool) return v->boolean() ? ModAll : 0;
+        if (v->type == JValue::Number)
+        {
+            const unsigned n = (unsigned) std::max (0.0, v->number()) & 255u;
+            return n | ((n & ModFader) ? ModMute | ModPan : 0u);
+        }
+        if (v->type != JValue::Array) return def;
+        unsigned m = 0;
+        for (const auto& e : v->items)
+            for (unsigned bit : kModOrder) if (e.str() == modKey (bit)) m |= bit;
+        return m;
+    }
+    static JValue modsJson (unsigned m)
+    {
+        JValue a; a.type = JValue::Array;
+        for (unsigned bit : kModOrder) if (m & bit) { JValue n; n.setString (modKey (bit)); a.items.push_back (n); }
+        return a;
+    }
     JValue copyStrip (int id) const { const JValue* s = strip (id); return s != nullptr ? *s : JValue(); }
     // Torna quants mòduls s'han enganxat (0: cap; la tira no hi és o "src" no és una tira)
     int pasteStrip (int id, const JValue& src, unsigned mods, const std::function<std::string()>& newUid)
@@ -574,10 +626,132 @@ public:
                 }
                 ++done;
             }
-        if (mods & ModFader) copyKeys ({ "fdr", "pan", "mute" });
+        if (mods & ModFader) copyKeys ({ "fdr" });
+        if (mods & ModPan)   copyKeys ({ "pan" });
+        if (mods & ModMute)  copyKeys ({ "mute" });
         if (mods & ModName)  copyKeys ({ "name", "color", "colorStrong" });
         if (done > 0) changed();
         return done;
+    }
+
+    // ---- Escenes (Scenes.h) ---------------------------------------------------------------------------------
+    // Les escenes del xou: a part de l'arrel (no són a snapshot(): desfer no les toca). touchShow(): han canviat (es
+    // desaran), sense ser un canvi de la taula.
+    JValue& show() { return scenes; }
+    const JValue& show() const { return scenes; }
+    void touchShow() { changed(); }
+    // La foto que es desa a una sub-escena: tot el xou menys les escenes
+    const JValue& picture() const { return root; }
+    // RECALL SAFE: el que les escenes no toquen. Per tira, uns mòduls ("safe" a la tira: true, tots; o [ "mute", ... ]);
+    // per a totes les tires, uns mòduls ("safe/mods" a l'arrel); i les seccions globals ("outs": E/S, "mon": el monitor,
+    // "rec": la gravació). safe(): la tira sencera
+    unsigned safeMods (int id) const { return modsOf (node (strip (id), "safe")); }
+    void setSafeMods (int id, unsigned m)
+    {
+        JValue* s = strip (id);
+        m &= ModAll;
+        if (s == nullptr || safeMods (id) == m) return;
+        if (m == 0) eraseKey (*s, "safe");
+        else if (m == ModAll) s->make ("safe")->setBool (true);
+        else *s->make ("safe") = modsJson (m);
+        changed();
+    }
+    bool safe (int id) const { return safeMods (id) == ModAll; }
+    void setSafe (int id, bool on) { setSafeMods (id, on ? ModAll : 0u); }
+    unsigned globalSafeMods() const { return modsOf (node (&root, "safe/mods")); }
+    void setGlobalSafeMods (unsigned m)
+    {
+        m &= ModAll;
+        if (globalSafeMods() == m) return;
+        *make (&root, "safe/mods") = modsJson (m);
+        changed();
+    }
+    // El que és SAFE d'una tira: els seus mòduls i els de totes
+    unsigned safeOf (int id) const { return safeMods (id) | globalSafeMods(); }
+    bool globalSafe (const std::string& key) const { return flag (&root, "safe/" + key); }
+    void setGlobalSafe (const std::string& key, bool on) { if (globalSafe (key) != on) { root.make ("safe/" + key)->setBool (on); changed(); } }
+    // Què crida una sub-escena: els mòduls de cada tira (mods, els de totes, també les que es facin després; strips, les
+    // que en tenen uns altres) i les seccions globals
+    struct Scope
+    {
+        unsigned mods = ModAll;
+        std::map<int, unsigned> strips;
+        bool outs = true, mon = false, rec = false;
+        unsigned of (int id) const { const auto it = strips.find (id); return (it != strips.end() ? it->second : mods) & ModAll; }
+    };
+    // Crida una foto (picture()) amb aquest abast. Les tires han de ser-hi ara (no se'n creen ni se n'esborren); de cada
+    // una, els mòduls de l'abast que no són SAFE (safeOf). Per mòdul:
+    //   ModInput  trim, fase, LC / HC (l'entrada física i mono / estèreo, no: són l'estructura)
+    //   ModGate, ModEq, ModDyn   la secció sencera (també un plugin al lloc, amb el mateix uid: és el mateix plugin)
+    //   ModInserts  la llista d'inserts (els mateixos uid)
+    //   ModSends  els envios (els que no fan bucle amb els de les tires que no es criden) i el mode dels busos
+    //   ModFader, ModPan, ModMute;  ModName  nom i color
+    // Torna on són els plugins que s'han cridat (tira, "ins/2", "gate/plugin"...): l'app els hi posa l'estat de la foto.
+    std::vector<std::pair<int, std::string>> recall (const JValue& snap, const Scope& sc)
+    {
+        std::vector<std::pair<int, std::string>> plugs;
+        const JValue* list = snap.child ("strips");
+        if (list == nullptr || list->type != JValue::Array) return plugs;
+        struct Todo { int id; const JValue* src; unsigned mods; };
+        std::vector<Todo> todo;
+        for (const auto& x : list->items)
+        {
+            const int id = (int) num (&x, "id", 0);
+            const unsigned mods = strip (id) != nullptr ? sc.of (id) & ~safeOf (id) : 0u;
+            if (mods != 0) todo.push_back ({ id, &x, mods });
+        }
+        for (const auto& td : todo)
+        {
+            const int id = td.id;
+            const JValue* src = td.src;
+            const unsigned mods = td.mods;
+            JValue* s = strip (id);
+            auto copyKeys = [&] (std::initializer_list<const char*> keys) { for (const char* k : keys) if (const JValue* v = src->child (k)) *s->make (k) = *v; };
+            if (mods & ModInput) copyKeys ({ "trim", "inv", "lc", "hc" });
+            if (mods & ModGate) copyKeys ({ "gate" });
+            if (mods & ModEq) { copyKeys ({ "eq" }); if (JValue* e = s->child ("eq")) migrateEq (*e); }
+            if (mods & ModDyn) copyKeys ({ "dyn" });
+            if (mods & ModInserts) copyKeys ({ "ins" });
+            if (mods & ModFader) copyKeys ({ "fdr" });
+            if (mods & ModPan) copyKeys ({ "pan" });
+            if (mods & ModMute) copyKeys ({ "mute" });
+            if (mods & ModName) copyKeys ({ "name", "color", "colorStrong" });
+            if (mods & ModSends) { if (text (s, "kind") == "bus") copyKeys ({ "mode" }); arr (*s, "sends").items.clear(); }
+            for (const auto& p : pluginPaths (id))
+                if ((p.rfind ("gate", 0) == 0 && (mods & ModGate)) || (p.rfind ("dyn", 0) == 0 && (mods & ModDyn)) || (p.rfind ("ins", 0) == 0 && (mods & ModInserts)))
+                    plugs.push_back ({ id, p });
+        }
+        // els envios, després de buidar-los tots (si no, un de vell d'una altra tira de la foto podria fer-ne caure un de bo)
+        for (const auto& td : todo)
+            if (td.mods & ModSends)
+                if (const JValue* v = td.src->child ("sends"); v != nullptr && v->type == JValue::Array)
+                    for (const auto& e : v->items)
+                        if (canSend (td.id, (int) num (&e, "to", -1))) strip (td.id)->child ("sends")->items.push_back (e);
+        if (sc.outs && ! globalSafe ("outs"))
+            if (const JValue* o = snap.child ("outs"); o != nullptr && o->type == JValue::Array)
+            {
+                JValue& d = *root.child ("outs");
+                d.items.clear();
+                for (const auto& e : o->items)
+                {
+                    const int st = (int) num (&e, "strip", -1);
+                    if (st == kMonitorId || strip (st) != nullptr) d.items.push_back (e);
+                }
+            }
+        if (sc.mon && ! globalSafe ("mon"))
+            if (const JValue* v = snap.child ("mon"); v != nullptr && v->isObject())
+            {
+                *root.make ("mon") = *v;
+                if (strip ((int) getNum (kMonitorId, "src", -1)) == nullptr) root.make ("mon/src")->setNumber (-1);
+                ensureMon();
+            }
+        if (sc.rec && ! globalSafe ("rec"))
+        {
+            if (const JValue* v = snap.child ("rec")) *root.make ("rec") = *v;
+            else eraseKey (root, "rec");
+        }
+        changed();
+        return plugs;
     }
 
     // ---- Inserts (plugins): el que l'app hi posa ("uid", "name", "desc", "state"...) ---------------------
@@ -777,10 +951,10 @@ public:
                     c.sends.push_back ({ to, e.child ("on") == nullptr || flag (&e, "on"), sub ? 0.0f : (float) num (&e, "lvl", 0),
                                          tap, sub ? 0.0f : (float) num (&e, "pan", 0) });
                 }
-            // el que canvia el processat: tot menys els envios, el nom, el color, el fader, el pan, el mute i els inserts
+            // el que canvia el processat: tot menys els envios, el nom, el color, el fader, el pan, el mute, els inserts i el SAFE
             // (els plugins i els efectes es configuren sols; el motor llegeix la llista de c.ins a cada pla)
             JValue sig = x;
-            for (const char* k : { "sends", "name", "color", "colorStrong", "fdr", "pan", "mute", "ins" })
+            for (const char* k : { "sends", "name", "color", "colorStrong", "fdr", "pan", "mute", "ins", "safe" })
                 sig.members.erase (std::remove_if (sig.members.begin(), sig.members.end(), [k] (const auto& m) { return m.first == k; }), sig.members.end());
             for (const char* sl : { "gate", "dyn" })                // (el plugin d'un lloc també es configura sol)
                 if (JValue* g = sig.child (sl))
@@ -829,6 +1003,7 @@ public:
 
 private:
     JValue root;
+    JValue scenes;                                           // les escenes del xou (show(); Scenes.h)
     uint64_t ver = 0, soloVer = 0;
     std::vector<int> solos;                                  // (en l'ordre que s'han encès)
 
@@ -860,6 +1035,10 @@ private:
         JValue* v = parent.make (key);
         v->type = JValue::Array; v->raw.clear(); v->members.clear();
         return *v;
+    }
+    static void eraseKey (JValue& o, const std::string& key)
+    {
+        o.members.erase (std::remove_if (o.members.begin(), o.members.end(), [&] (const auto& m) { return m.first == key; }), o.members.end());
     }
     template <typename F> static void eraseIf (JValue& a, F f) { a.items.erase (std::remove_if (a.items.begin(), a.items.end(), f), a.items.end()); }
     // Com node(), però crea el que falti (si el camí passa per un vector, l'element ja hi ha de ser)
