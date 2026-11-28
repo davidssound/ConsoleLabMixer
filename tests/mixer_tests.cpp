@@ -122,7 +122,7 @@ int main()
             int n = 0;
             auto uid = [&n] { return "nou-" + std::to_string (++n); };
             const wing::JValue src = o.copyStrip (a);
-            CHECK (o.pasteStrip (b, src, Model::ModAll, uid) == 10, "enganxar-ho tot: els 10 mòduls");
+            CHECK (o.pasteStrip (b, src, Model::ModAll, uid) == 11, "enganxar-ho tot: els 11 mòduls");
             CHECK (o.getNum (b, "trim", 0) == 6 && o.getFlag (b, "lc/on") && o.getNum (b, "lc/f", 0) == 120 && o.getFlag (b, "gate/on")
                    && o.getNum (b, "eq/bands/1/g", 0) == -3 && o.getText (b, "dyn/mdl") == "LA2A-C" && o.getNum (b, "fdr", 0) == -5
                    && o.getNum (b, "pan", 0) == 30 && o.name (b) == "Veu" && o.getNum (b, "in/l", -1) == 1,
@@ -519,6 +519,128 @@ int main()
         Engine e2; e2.prepare (48000); e2.publish (f.state());
         Card c2 (256, 2, 2); c2.run (e2);
         CHECK (e2.latency() == wing::Fet1176Circuit::kLatency, "1176 (circuit) al COMP: %d mostres de latència compensades", e2.latency());
+    }
+
+    std::printf ("--- DELAY de les tires ---\n");
+    {
+        Model m; m.newScene (2);
+        const auto ids = mainFirst (m);
+        const int ch1 = ids[1], ch2 = ids[2];
+        auto sigOf = [&] (int id) { for (const auto& x : m.state().strips) if (x.id == id) return x.sig; return std::string(); };
+        const std::string sig0 = sigOf (ch1);
+        m.setOut (2, ch1, TapInput, 0);                            // la presa d'entrada del canal 1: no es retarda
+        Engine e; e.prepare (48000);
+        Card c (256, 2, 3);
+        // on: un impuls al canal 1 i on surt (al main i a la sortida de la presa d'entrada)
+        auto peaks = [&] (int& pm, int& pi)
+        {
+            c.run (e, 12);                                         // (el fos d'encendre o canviar: 20 ms, i el retard que s'omple)
+            c.in[0][10] = 1.0f;
+            std::vector<float> L, I;
+            for (int b = 0; b < 4; ++b) { c.run (e); L.insert (L.end(), c.out[0].begin(), c.out[0].end()); I.insert (I.end(), c.out[2].begin(), c.out[2].end()); c.in[0][10] = 0.0f; }
+            pm = 0; for (int i = 0; i < (int) L.size(); ++i) if (std::abs (L[(size_t) i]) > std::abs (L[(size_t) pm])) pm = i;
+            pi = 0; for (int i = 0; i < (int) I.size(); ++i) if (std::abs (I[(size_t) i]) > std::abs (I[(size_t) pi])) pi = i;
+        };
+        int pm = 0, pi = 0;
+        e.publish (m.state()); peaks (pm, pi);
+        const int off0 = pm;
+        m.setFlag (ch1, "dly/on", true); m.setNum (ch1, "dly/ms", 10);     // 480 mostres
+        e.publish (m.state()); peaks (pm, pi);
+        CHECK (pm == off0 + 480 && pi == 10 && e.latency() == 0 && sigOf (ch1) == sig0,
+               "DELAY de 10 ms al canal 1: al main arriba 480 mostres tard (%d -> %d); la presa d'entrada no (%d); no es compensa (latència %d) ni reconfigura la tira",
+               off0, pm, pi, e.latency());
+        m.setNum (ch1, "dly/ms", 5);
+        e.publish (m.state()); peaks (pm, pi);
+        const int at5 = pm;
+        m.setFlag (ch1, "dly/on", false);
+        e.publish (m.state()); peaks (pm, pi);
+        CHECK (at5 == off0 + 240 && pm == off0, "canviar-lo a 5 ms (%d) i apagar-lo (%d) mentre sona", at5 - off0, pm - off0);
+        // encendre'l no fa clic: fon des de 0 (el pic de la diferència entre mostres seguides, amb un sinus)
+        Model s; s.newScene (1);
+        const int a = mainFirst (s)[1];
+        Engine e2; e2.prepare (48000); e2.publish (s.state());
+        Card c2 (256, 1, 1);
+        float last = 0, jump = 0;
+        long t = 0;
+        for (int b = 0; b < 40; ++b)
+        {
+            if (b == 10) { s.setFlag (a, "dly/on", true); s.setNum (a, "dly/ms", 100); e2.publish (s.state()); }
+            for (auto& v : c2.in[0]) v = 0.5f * (float) std::sin (2 * M_PI * 200.0 * (double) t++ / 48000.0);
+            c2.run (e2);
+            for (float v : c2.out[0]) { if (b > 2) jump = std::max (jump, std::abs (v - last)); last = v; }
+        }
+        CHECK (jump < 0.02f, "encendre un DELAY de 100 ms mentre sona: sense clic (salt màxim %.4f)", jump);
+        // al JSON, enganxar i escenes
+        Model l; CHECK (l.load (m.save()) && ! l.getFlag (ch1, "dly/on") && l.getNum (ch1, "dly/ms", -1) == 5, "es desa al xou");
+        m.setFlag (ch1, "dly/on", true);
+        auto uid = [] { return std::string ("u"); };
+        const wing::JValue dj = Model::modsJson (Model::ModDelay);
+        CHECK (m.pasteStrip (ch2, m.copyStrip (ch1), Model::ModDelay, uid) == 1 && m.getFlag (ch2, "dly/on") && m.getNum (ch2, "dly/ms", 0) == 5
+               && Model::modsOf (&dj, 0) == Model::ModDelay && Model::modKey (Model::ModDelay) == std::string ("delay"),
+               "enganxar el DELAY d'una tira a una altra (mòdul \"delay\")");
+        const wing::JValue pic = m.picture();
+        m.setNum (ch1, "dly/ms", 50);
+        Model::Scope noDly; noDly.mods = Model::ModAll & ~Model::ModDelay;
+        m.recall (pic, noDly);
+        const double kept = m.getNum (ch1, "dly/ms", 0);
+        Model::Scope onlyDly; onlyDly.mods = Model::ModDelay;
+        m.recall (pic, onlyDly);
+        CHECK (kept == 50 && m.getNum (ch1, "dly/ms", 0) == 5, "escenes: l'abast sense DELAY no el toca (%.0f ms); amb DELAY, el crida (%.0f ms)", kept, m.getNum (ch1, "dly/ms", 0));
+    }
+
+    std::printf ("--- GANGS: tires que es mouen juntes ---\n");
+    {
+        Model m; m.newScene (4);
+        const auto ids = mainFirst (m);
+        const int c1 = ids[1], c2 = ids[2], c3 = ids[3], c4 = ids[4];
+        const int bus = m.addStrip (Kind::Bus, true), bus2 = m.addStrip (Kind::Bus, true);
+        const int g = m.addGang ("VEUS", "E0562B", Model::ModFader | Model::ModMute | Model::ModEq | Model::ModSends | Model::ModDyn);
+        m.setGangStrips (g, { c1, c2, c3 });
+        m.setGangOn (g, false);                                    // (apagat: cada tira, el seu valor)
+        m.setNum (c1, "fdr", 0); m.setNum (c2, "fdr", -10); m.setNum (c3, "fdr", -144); m.setNum (c4, "fdr", 0);
+        m.addEqBand (c1, mixer::pq::Bell, 1000, 0, 1); m.addEqBand (c2, mixer::pq::Bell, 500, 3, 1);
+        m.addSend (c2, bus2, 0.0f, TapPost);                       // (l'envio al bus és a una altra posició a cada tira)
+        m.addSend (c1, bus, 0.0f, TapPost); m.addSend (c2, bus, -10.0f, TapPost);
+        CHECK (m.getNum (c2, "fdr", 99) == -10, "un gang apagat no mou les altres tires");
+        m.setGangOn (g, true);
+        m.setNum (c1, "fdr", -5);
+        const double a2 = m.getNum (c2, "fdr", 0), a3 = m.getNum (c3, "fdr", 0);
+        m.setNum (c1, "fdr", 10);
+        CHECK (std::abs (a2 + 20) < 1e-3 && a3 == -144 && std::abs (m.getNum (c2, "fdr", 0)) < 1e-3 && std::abs (m.getNum (c3, "fdr", 0) + 20) < 1e-3
+               && m.getNum (c4, "fdr", 99) == 0,
+               "el fader, en relatiu (recorregut de fader): -10 -> %.1f -> %.1f; -oo -> %.0f -> %.1f; la que no és del gang, quieta", a2, m.getNum (c2, "fdr", 0), a3, m.getNum (c3, "fdr", 0));
+        m.setFlag (c3, "mute", true);
+        CHECK (m.getFlag (c1, "mute") && m.getFlag (c2, "mute") && ! m.getFlag (c4, "mute"), "el mute: el mateix a totes");
+        m.setNum (c1, "eq/bands/0/f", 2000); m.setNum (c1, "eq/bands/0/g", -6);
+        CHECK (std::abs (m.getNum (c2, "eq/bands/0/f", 0) - 1000) < 1e-6 && std::abs (m.getNum (c2, "eq/bands/0/g", 0) + 3) < 1e-6 && m.eqBandCount (c3) == 0,
+               "l'EQ: la freqüència en proporció (500 -> %.0f Hz), el guany sumant (3 -> %.1f dB); on no hi ha la banda, res",
+               m.getNum (c2, "eq/bands/0/f", 0), m.getNum (c2, "eq/bands/0/g", 0));
+        m.setNum (c1, m.sendPath (c1, bus) + "/lvl", -10);
+        CHECK (std::abs (m.getNum (c2, m.sendPath (c2, bus) + "/lvl", 0) + 30) < 1e-3 && m.getNum (c2, m.sendPath (c2, bus2) + "/lvl", 99) == 0,
+               "l'envio al mateix bus (a una altra posició): -10 -> %.1f dB; el de l'altre bus, quiet", m.getNum (c2, m.sendPath (c2, bus) + "/lvl", 0));
+        m.setNum (c1, "pan", 50);
+        CHECK (m.getNum (c2, "pan", 99) == 0, "el PAN no és del gang: no es mou");
+        m.setDynModel (c2, "dyn", "LA2A-C");
+        m.setGangOn (g, false); m.setNum (c1, "dyn/peak", 30); m.setGangOn (g, true);
+        m.setNum (c2, "dyn/peak", 50);                             // (20 -> 50: +30)
+        CHECK (m.getText (c1, "dyn/mdl") == "LA2A-C" && m.getText (c3, "dyn/mdl") == "LA2A-C" && m.getText (c4, "dyn/mdl") != "LA2A-C"
+               && std::abs (m.getNum (c1, "dyn/peak", 0) - 60) < 1e-6,
+               "la DINÀMICA: el model a totes; els valors, en relatiu (30 -> %.0f)", m.getNum (c1, "dyn/peak", 0));
+        // una tira, d'un sol gang; esborrar-la la treu; es desa al xou
+        const int g2 = m.addGang ("B", "", Model::ModAll);
+        m.setGangStrips (g2, { c3, c4 });
+        CHECK (m.gangOf (c3) == g2 && m.gangStrips (g) == std::vector<int> ({ c1, c2 }) && m.gangMods (g2) == Model::kGangMods,
+               "una tira és d'un sol gang (passa a l'altre); el nom i el color no es lliguen mai");
+        m.removeStrip (c4);
+        Model l;
+        CHECK (m.gangStrips (g2) == std::vector<int> ({ c3 }) && l.load (m.save()) && l.gangCount() == 2 && l.gangName (0) == "VEUS"
+               && l.gangStrips (0) == std::vector<int> ({ c1, c2 }) && l.gangMods (0) == m.gangMods (0) && l.gangOn (0),
+               "esborrar una tira la treu del gang; els gangs es desen amb el xou");
+        // les escenes no els toquen
+        const wing::JValue pic = m.picture();
+        m.removeGang (g2);
+        m.recall (pic, Model::Scope {});
+        CHECK (m.gangCount() == 1, "les escenes no toquen els gangs");
     }
 
     std::printf ("--- EQ: la FabFilter Pro-Q 3 (ProEq.h) ---\n");

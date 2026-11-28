@@ -47,6 +47,8 @@ struct InsertCfg
     std::shared_ptr<InsertProcessor> proc;           // nullptr: el lloc és buit o el plugin no s'ha pogut obrir
 };
 
+constexpr float kMaxDelayMs = 500.0f;               // el DELAY de les tires, com a molt (~170 m)
+
 struct StripCfg
 {
     int id = 0;
@@ -62,6 +64,8 @@ struct StripCfg
     bool eqOn = true;
     std::vector<pq::Band> eq;                        // l'EQ (ProEq.h: la Pro-Q 3), fins a pq::kMaxBands
     std::vector<InsertCfg> ins;                      // després del COMP, abans del fader
+    bool dlyOn = false;                              // DELAY: després dels inserts, abans del pre-fader (no es compensa)
+    float dlyMs = 0.0f;                              // 0..kMaxDelayMs
     bool mute = false;
     float fdr = 0.0f, pan = 0.0f;
     std::vector<SendCfg> sends;

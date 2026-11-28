@@ -16,6 +16,8 @@
 //                   "ins": [ { "on": true, "type": "plugin", "mix": 100, ... } ],    (l'app els omple; vegeu InsertResolver;
 //                          "mix": sec / processat 0..100 %, el fa l'app; sense: 100)
 //                          o { "on": true, "uid": ..., "type": "fx", "name": "Hall Reverb", "mdl": "HALL", "fxmix": 100, ...claus }
+//                   "dly": { "on": false, "ms": 0 },    DELAY: després dels inserts, abans del pre-fader (0..500 ms; la
+//                          latència no el compensa: és el retard que es vol)
 //                   "mute": false, "fdr": 0, "pan": 0,
 //                   "sends": [ { "to": 9, "on": true, "lvl": 0, "tap": "in" | "pre" | "post", "pan": 0 } ],
 //                   "mode": "pre" | "post" | "sub" } ],     (només els busos) com hi arriben TOTS els envios: el mode del bus
@@ -25,6 +27,8 @@
 //              "chTap": "pre", "busTap": "post" },          el monitor: la font sense solo, i PFL / AFL dels solos
 //     "allOrder": [ 3, 9, 1, ... ],                          l'ordre de CANALS -> TOTS (lliure: canals i busos barrejats)
 //     "rec": { "src": [ { "strip": 9, "tap": "post" } ] },   el que es grava (recSources; sense: el primer main)
+//     "gangs": [ { "name": "GANG 1", "color": "RRGGBB", "on": true, "strips": [ 3, 4 ], "mods": [ "fader" ] } ],
+//                                                            GANGS: les tires que es mouen juntes (vegeu GANGS)
 //     "safe": { "outs": false, "mon": true, "rec": true,   RECALL SAFE de les seccions globals (les escenes no les toquen)
 //               "mods": [ "mute" ] },                        i dels mòduls de totes les tires
 //     "scenes": { ... } }                                    les escenes del xou (Scenes.h): a part (show(); no és a snapshot())
@@ -53,6 +57,7 @@
 #include "../WingSnap.h"
 #include "../wingdyn/All.h"
 #include "../WingModel.h"                           // Model::optionAt, numberText
+#include "../M32Map.h"                              // la llei del fader (els GANGS la mouen en recorregut)
 #include "../WingFx.h"
 #include "../../fxkit/FxUnit.h"                     // fxkit::find, fillDefaults: els efectes dels inserts (també els circuits de fxkit)
 
@@ -266,6 +271,7 @@ public:
         arr (*s.child ("eq"), "bands");                  // (buida, com la Pro-Q: les bandes es posen al gràfic)
         s.make ("dyn");
         arr (s, "ins");
+        s.make ("dly/on")->setBool (false); s.make ("dly/ms")->setNumber (0);
         if (k == Kind::Bus) s.make ("mode")->setString ("post");
         s.make ("mute")->setBool (false);
         s.make ("fdr")->setNumber (0);
@@ -295,6 +301,8 @@ public:
         eraseIf (*root.child ("outs"), [&] (const JValue& o) { return (int) num (&o, "strip", -1) == id; });
         if ((int) getNum (kMonitorId, "src", -1) == id) root.make ("mon/src")->setNumber (-1);
         solos.erase (std::remove (solos.begin(), solos.end(), id), solos.end());
+        for (int g = 0; g < gangCount(); ++g)
+            if (JValue* a = gangAt (g)->child ("strips")) eraseIf (*a, [&] (const JValue& e) { return (int) e.number (-1) == id; });
         changed();
         return true;
     }
@@ -442,9 +450,226 @@ public:
     double getNum (int id, const std::string& path, double def = 0.0) const { return num (obj (id), path, def); }
     bool getFlag (int id, const std::string& path) const { const JValue* v = node (obj (id), path); return v && v->boolean(); }
     std::string getText (int id, const std::string& path) const { return text (obj (id), path); }
-    void setNum (int id, const std::string& path, double v) { if (JValue* j = make (obj (id), path)) { j->setNumber (v); changed(); } }
-    void setFlag (int id, const std::string& path, bool b) { if (JValue* j = make (obj (id), path)) { j->setBool (b); changed(); } }
-    void setText (int id, const std::string& path, const std::string& s) { if (JValue* j = make (obj (id), path)) { j->setString (s); changed(); } }
+    // (si la tira és d'un GANG encès que lliga aquest valor, el moviment es fa també a les altres: vegeu GANGS)
+    void setNum (int id, const std::string& path, double v)
+    {
+        JValue* j = make (obj (id), path);
+        if (j == nullptr) return;
+        const bool had = j->type == JValue::Number;
+        const double old = j->number (v);
+        j->setNumber (v);
+        forGang (id, path, [&] (int m, const std::string& p)
+        {
+            JValue* t = make (strip (m), p);
+            if (t == nullptr) return;
+            const Law l = had ? lawOf (m, p) : Law {};
+            t->setNumber (l.kind == Law::Same || t->type != JValue::Number ? v : l.move (t->number(), old, v));
+        });
+        changed();
+    }
+    void setFlag (int id, const std::string& path, bool b)
+    {
+        JValue* j = make (obj (id), path);
+        if (j == nullptr) return;
+        j->setBool (b);
+        forGang (id, path, [&] (int m, const std::string& p) { if (JValue* t = make (strip (m), p)) t->setBool (b); });
+        changed();
+    }
+    void setText (int id, const std::string& path, const std::string& s)
+    {
+        JValue* j = make (obj (id), path);
+        if (j == nullptr) return;
+        j->setString (s);
+        forGang (id, path, [&] (int m, const std::string& p) { if (JValue* t = make (strip (m), p)) t->setString (s); });
+        changed();
+    }
+    // Només a aquesta tira (encara que sigui d'un gang)
+    void setFlagAlone (int id, const std::string& path, bool b) { if (JValue* j = make (obj (id), path)) { j->setBool (b); changed(); } }
+
+    // ---- GANGS: tires que es mouen juntes ------------------------------------------------------------------
+    // "gangs": [ { "name": "GANG 1", "color": "RRGGBB", "on": true, "strips": [ 3, 4 ], "mods": [ "fader", "mute" ] } ]
+    // Quan es toca un valor d'una tira d'un gang encès (setNum, setFlag, setText; setDynModel) i el valor és d'un dels
+    // mòduls del gang (modOfPath), el mateix moviment es fa a les altres tires del gang:
+    //   - els valors continus, en relatiu (lawOf): el fader i el nivell dels envios, en recorregut de fader; les
+    //     freqüències i la Q, en proporció; la resta (dB, pan, ms, %), sumant-hi la diferència. Sempre dins del rang
+    //     del valor (el que passa del límit s'hi queda: com en una taula, la diferència es perd)
+    //   - els botons, les opcions i els números que no són continus (el pendent d'una banda...): el mateix valor
+    //   - només on l'altra tira en té un d'igual (gangPath): la mateixa banda de l'EQ, l'envio al mateix destí, el
+    //     mateix model de GATE / COMP, el mateix efecte o plugin a la mateixa posició d'insert
+    // Una tira és, com a molt, d'un gang. El nom i el color (ModName) no es lliguen. Les escenes no toquen els gangs
+    // (són del xou, com l'ordre de TOTS) i el que mouen es crida com sempre (cada tira, el seu valor).
+    int gangCount() const { const JValue* g = root.child ("gangs"); return g != nullptr && g->type == JValue::Array ? (int) g->items.size() : 0; }
+    std::string gangName (int g) const { return text (gangAt (g), "name"); }
+    std::string gangColour (int g) const { return text (gangAt (g), "color"); }
+    bool gangOn (int g) const { const JValue* v = node (gangAt (g), "on"); return v == nullptr || v->boolean(); }
+    unsigned gangMods (int g) const { return modsOf (node (gangAt (g), "mods")) & kGangMods; }
+    // Les tires del gang (les que hi són, en l'ordre del model)
+    std::vector<int> gangStrips (int g) const
+    {
+        std::vector<int> out;
+        const JValue* a = node (gangAt (g), "strips");
+        if (a == nullptr) return out;
+        for (int id : stripIds())
+            for (const auto& e : a->items) if ((int) e.number (-1) == id) { out.push_back (id); break; }
+        return out;
+    }
+    // El gang d'una tira (-1: cap)
+    int gangOf (int id) const
+    {
+        if (strip (id) == nullptr) return -1;
+        for (int g = 0; g < gangCount(); ++g)
+            if (const JValue* a = gangAt (g)->child ("strips"))
+                for (const auto& e : a->items) if ((int) e.number (-1) == id) return g;
+        return -1;
+    }
+    // Un gang nou, al final (torna la posició)
+    int addGang (const std::string& name, const std::string& rrggbb, unsigned mods = ModFader | ModMute)
+    {
+        JValue* a = root.child ("gangs");
+        if (a == nullptr || a->type != JValue::Array) a = &arr (root, "gangs");
+        JValue g; g.type = JValue::Object;
+        g.make ("name")->setString (name);
+        g.make ("color")->setString (rrggbb);
+        g.make ("on")->setBool (true);
+        arr (g, "strips");
+        *g.make ("mods") = modsJson (mods & kGangMods);
+        a->items.push_back (g);
+        changed();
+        return (int) a->items.size() - 1;
+    }
+    void removeGang (int g)
+    {
+        JValue* a = root.child ("gangs");
+        if (gangAt (g) == nullptr) return;
+        a->items.erase (a->items.begin() + g);
+        changed();
+    }
+    void setGangName (int g, const std::string& n) { if (JValue* v = gangAt (g); v != nullptr && gangName (g) != n) { v->make ("name")->setString (n); changed(); } }
+    void setGangColour (int g, const std::string& c) { if (JValue* v = gangAt (g); v != nullptr && gangColour (g) != c) { v->make ("color")->setString (c); changed(); } }
+    void setGangOn (int g, bool on) { if (JValue* v = gangAt (g); v != nullptr && gangOn (g) != on) { v->make ("on")->setBool (on); changed(); } }
+    void setGangMods (int g, unsigned m) { if (JValue* v = gangAt (g); v != nullptr && gangMods (g) != (m & kGangMods)) { *v->make ("mods") = modsJson (m & kGangMods); changed(); } }
+    // Les tires del gang (les que eren d'un altre gang en surten)
+    void setGangStrips (int g, const std::vector<int>& ids)
+    {
+        JValue* v = gangAt (g);
+        if (v == nullptr) return;
+        for (int o = 0; o < gangCount(); ++o)
+            if (o != g)
+                if (JValue* s = gangAt (o)->child ("strips"))
+                    eraseIf (*s, [&] (const JValue& e) { return std::find (ids.begin(), ids.end(), (int) e.number (-1)) != ids.end(); });
+        JValue& a = arr (*v, "strips");
+        for (int id : ids) if (strip (id) != nullptr) { JValue n; n.setNumber (id); a.items.push_back (n); }
+        changed();
+    }
+    // De quin mòdul és un valor d'una tira (0: de cap que es lligui: l'entrada física, el nom, el SAFE...)
+    static unsigned modOfPath (const std::string& path)
+    {
+        const std::string h = path.substr (0, path.find ('/'));
+        if (h == "trim" || h == "inv" || h == "lc" || h == "hc") return ModInput;
+        if (h == "gate") return ModGate;
+        if (h == "eq")   return ModEq;
+        if (h == "dyn")  return ModDyn;
+        if (h == "ins")  return ModInserts;
+        if (h == "dly")  return ModDelay;
+        if (h == "sends" || h == "mode") return ModSends;
+        if (h == "fdr")  return ModFader;
+        if (h == "pan")  return ModPan;
+        if (h == "mute") return ModMute;
+        return 0;
+    }
+    // El mateix valor a l'altra tira del gang (dst): el camí, o "" si no en té un d'igual
+    std::string gangPath (int src, int dst, const std::string& path) const
+    {
+        const JValue* a = strip (src);
+        const JValue* b = strip (dst);
+        if (a == nullptr || b == nullptr) return {};
+        std::vector<std::string> seg;
+        for (size_t p = 0;;) { const size_t q = path.find ('/', p); seg.push_back (path.substr (p, q - p)); if (q == std::string::npos) break; p = q + 1; }
+        const std::string& h = seg[0];
+        auto rest = [&] (size_t from) { std::string r; for (size_t k = from; k < seg.size(); ++k) r += "/" + seg[k]; return r; };
+        if (h == "sends")
+        {
+            if (seg.size() < 3) return {};
+            const int k = sendIndex (dst, (int) num (a, "sends/" + seg[1] + "/to", -1));
+            return k < 0 ? std::string() : "sends/" + std::to_string (k) + rest (2);
+        }
+        if (h == "mode") return kind (dst) == Kind::Bus ? path : std::string();
+        if (h == "eq")
+        {
+            if (seg.size() >= 3 && seg[1] == "bands") return node (b, "eq/bands/" + seg[2]) != nullptr ? path : std::string();
+            return node (b, "eq") != nullptr ? path : std::string();
+        }
+        if (h == "gate" || h == "dyn")
+        {
+            if (seg.size() < 2 || node (b, h) == nullptr || seg[1] == "mdl") return {};
+            if (seg[1] == "on") return path;
+            const std::string m = text (a, h + "/mdl");
+            return m != kPluginModel && m == text (b, h + "/mdl") ? path : std::string();
+        }
+        if (h == "ins")
+        {
+            if (seg.size() < 3 || seg[2] == "uid") return {};
+            const std::string p = "ins/" + seg[1];
+            if (node (b, p) == nullptr) return {};
+            for (const char* k : { "type", "mdl", "name" }) if (text (a, p + "/" + k) != text (b, p + "/" + k)) return {};
+            return path;
+        }
+        return modOfPath (path) != 0 ? path : std::string();
+    }
+    // Com es mou un valor en relatiu (Same: el mateix valor)
+    struct Law
+    {
+        enum Kind { Same, Add, Ratio, Fader } kind = Same;
+        double lo = -1e300, hi = 1e300;
+        double move (double cur, double old, double v) const
+        {
+            if (kind == Fader)
+            {
+                const double pos = std::clamp ((double) m32::map::dbToFader ((float) cur) + m32::map::dbToFader ((float) v) - m32::map::dbToFader ((float) old), 0.0, 1.0);
+                return pos <= 0.0005 ? -144.0 : (double) m32::map::faderToDb ((float) pos);
+            }
+            if (kind == Ratio && old > 0 && cur > 0 && v > 0) return std::clamp (cur * v / old, lo, hi);
+            if (kind == Add) return std::clamp (cur + v - old, lo, hi);
+            return v;
+        }
+    };
+    Law lawOf (int id, const std::string& path) const
+    {
+        const size_t sl = path.rfind ('/');
+        const std::string k = sl == std::string::npos ? path : path.substr (sl + 1);
+        const std::string h = path.substr (0, path.find ('/'));
+        auto add = [] (double lo, double hi) { return Law { Law::Add, lo, hi }; };
+        auto ratio = [] (double lo, double hi) { return Law { Law::Ratio, lo, hi }; };
+        if (path == "fdr" || (h == "sends" && k == "lvl")) return Law { Law::Fader };
+        if (path == "pan" || (h == "sends" && k == "pan")) return add (-100, 100);
+        if (path == "trim")   return add (-24, 24);
+        if (path == "lc/f")   return ratio (20, 1000);
+        if (path == "hc/f")   return ratio (1000, 20000);
+        if (path == "dly/ms") return add (0, kMaxDelayMs);
+        if (h == "eq")
+        {
+            if (k == "f")     return ratio (pq::kMinF, pq::kMaxF);
+            if (k == "q")     return ratio (pq::kMinQ, pq::kMaxQ);
+            if (k == "g")     return add (-pq::kMaxG, pq::kMaxG);
+            if (k == "range") return add (-pq::kMaxRange, pq::kMaxRange);
+            if (k == "thr")   return add (pq::kMinThr, 0);
+            return {};
+        }
+        if (h == "gate" || h == "dyn")
+            if (const wing::DynModel* m = findDyn (getText (id, h + "/mdl")))
+                for (const auto& p : m->params)
+                    if (p.key == k && ! p.isBool && p.opts == nullptr && p.specials == nullptr)
+                        return p.log && p.lo > 0 ? ratio (p.lo, p.hi) : add (p.lo, p.hi);
+        if (h == "ins")
+        {
+            if (k == "mix" || k == "fxmix") return add (0, 100);
+            if (const fxkit::Info* i = fxkit::find (getText (id, path.substr (0, sl) + "/mdl")))
+                for (const auto& p : i->params)
+                    if (p.key == k && p.type == fxkit::Param::Number)
+                        return p.log && p.lo > 0 ? ratio (p.lo, p.hi) : add (p.lo, p.hi);
+        }
+        return {};
+    }
 
     // ---- SOLO (no és de l'escena) -------------------------------------------------------------------------
     bool solo (int id) const { return std::find (solos.begin(), solos.end(), id) != solos.end(); }
@@ -501,16 +726,26 @@ public:
         return b;
     }
 
+    // (en un gang que lliga el GATE o la DINÀMICA, també a les altres tires, si no hi tenen un plugin)
     void setDynModel (int id, const std::string& slot, const std::string& code)
+    {
+        if (findDyn (code) == nullptr || ! dynModelOne (id, slot, code)) return;
+        const int g = gangOf (id);
+        if (g >= 0 && gangOn (g) && (gangMods (g) & modOfPath (slot)) != 0)
+            for (int m : gangStrips (g))
+                if (m != id && getText (m, slot + "/mdl") != kPluginModel) dynModelOne (m, slot, code);
+        changed();
+    }
+    bool dynModelOne (int id, const std::string& slot, const std::string& code)
     {
         JValue* s = strip (id);
         JValue* v = s ? s->child (slot) : nullptr;
-        if (v == nullptr || findDyn (code) == nullptr) return;
+        if (v == nullptr) return false;
         const bool on = v->child ("on") && v->child ("on")->boolean();
         *v = JValue();
         slotModel (*v, code);
         v->make ("on")->setBool (on);
-        changed();
+        return true;
     }
 
     // ---- Copiar i enganxar una secció d'una tira: "gate", "eq" o "dyn" (el model, l'ON i tots els valors) -------
@@ -544,17 +779,19 @@ public:
     //   ModGate, ModEq, ModDyn   les seccions (com pasteSection)
     //   ModInserts els plugins i els efectes, amb els seus paràmetres (l'app hi ha copiat abans l'estat dels plugins).
     //              Substitueixen els de la tira; cada un amb un "uid" nou (newUid), perquè és un altre plugin
+    //   ModDelay   el DELAY (ON i temps)
     //   ModSends   els enviaments (els que la tira pot fer: el destí hi és i no fa bucle). Substitueixen els de la tira
     //   ModFader   el fader;  ModPan  el pan;  ModMute  el mute
     //   ModName    nom i color
     enum Module : unsigned { ModInput = 1u, ModGate = 2u, ModEq = 4u, ModDyn = 8u, ModInserts = 16u, ModSends = 32u,
-                             ModFader = 64u, ModName = 128u, ModMute = 256u, ModPan = 512u, ModAll = 1023u };
+                             ModFader = 64u, ModName = 128u, ModMute = 256u, ModPan = 512u, ModDelay = 1024u, ModAll = 2047u };
     // Els mòduls, en l'ordre de la interfície, i el nom de cada un al JSON
-    static constexpr int kModules = 10;
-    static constexpr unsigned kModOrder[kModules] = { ModInput, ModGate, ModEq, ModDyn, ModInserts, ModSends, ModFader, ModPan, ModMute, ModName };
+    static constexpr int kModules = 11;
+    static constexpr unsigned kGangMods = ModAll & ~ModName;   // els que pot lligar un GANG (el nom i el color, no)
+    static constexpr unsigned kModOrder[kModules] = { ModInput, ModGate, ModEq, ModDyn, ModInserts, ModDelay, ModSends, ModFader, ModPan, ModMute, ModName };
     static const char* modKey (unsigned bit)
     {
-        static constexpr const char* keys[kModules] = { "input", "gate", "eq", "dyn", "ins", "sends", "fader", "pan", "mute", "name" };
+        static constexpr const char* keys[kModules] = { "input", "gate", "eq", "dyn", "ins", "delay", "sends", "fader", "pan", "mute", "name" };
         for (int k = 0; k < kModules; ++k) if (kModOrder[k] == bit) return keys[k];
         return "";
     }
@@ -567,6 +804,7 @@ public:
         if (v->type == JValue::Number)
         {
             const unsigned n = (unsigned) std::max (0.0, v->number()) & 255u;
+            if (n == 255u) return ModAll;                              // (tots: també els que han vingut després)
             return n | ((n & ModFader) ? ModMute | ModPan : 0u);
         }
         if (v->type != JValue::Array) return def;
@@ -627,6 +865,7 @@ public:
                 }
                 ++done;
             }
+        if (mods & ModDelay) copyKeys ({ "dly" });
         if (mods & ModFader) copyKeys ({ "fdr" });
         if (mods & ModPan)   copyKeys ({ "pan" });
         if (mods & ModMute)  copyKeys ({ "mute" });
@@ -684,7 +923,7 @@ public:
     // una, els mòduls de l'abast que no són SAFE (safeOf). Per mòdul:
     //   ModInput  trim, fase, LC / HC (l'entrada física i mono / estèreo, no: són l'estructura)
     //   ModGate, ModEq, ModDyn   la secció sencera (també un plugin al lloc, amb el mateix uid: és el mateix plugin)
-    //   ModInserts  la llista d'inserts (els mateixos uid)
+    //   ModInserts  la llista d'inserts (els mateixos uid);  ModDelay  el DELAY
     //   ModSends  els envios (els que no fan bucle amb els de les tires que no es criden) i el mode dels busos
     //   ModFader, ModPan, ModMute;  ModName  nom i color
     // Torna on són els plugins que s'han cridat (tira, "ins/2", "gate/plugin"...): l'app els hi posa l'estat de la foto.
@@ -713,6 +952,7 @@ public:
             if (mods & ModEq) { copyKeys ({ "eq" }); if (JValue* e = s->child ("eq")) migrateEq (*e); }
             if (mods & ModDyn) copyKeys ({ "dyn" });
             if (mods & ModInserts) copyKeys ({ "ins" });
+            if (mods & ModDelay) copyKeys ({ "dly" });
             if (mods & ModFader) copyKeys ({ "fdr" });
             if (mods & ModPan) copyKeys ({ "pan" });
             if (mods & ModMute) copyKeys ({ "mute" });
@@ -938,6 +1178,8 @@ public:
                     if (ins) ic.proc = ins (c.id, (int) k, in->items[k]);
                     c.ins.push_back (ic);
                 }
+            c.dlyOn = flag (&x, "dly/on");
+            c.dlyMs = std::clamp ((float) num (&x, "dly/ms", 0), 0.0f, kMaxDelayMs);
             c.mute = flag (&x, "mute");
             c.fdr = (float) num (&x, "fdr", 0);
             c.pan = (float) num (&x, "pan", 0);
@@ -952,10 +1194,11 @@ public:
                     c.sends.push_back ({ to, e.child ("on") == nullptr || flag (&e, "on"), sub ? 0.0f : (float) num (&e, "lvl", 0),
                                          tap, sub ? 0.0f : (float) num (&e, "pan", 0) });
                 }
-            // el que canvia el processat: tot menys els envios, el nom, el color, el fader, el pan, el mute, els inserts i el SAFE
-            // (els plugins i els efectes es configuren sols; el motor llegeix la llista de c.ins a cada pla)
+            // el que canvia el processat: tot menys els envios, el nom, el color, el fader, el pan, el mute, els inserts, el
+            // DELAY i el SAFE (els plugins i els efectes es configuren sols; el motor llegeix la llista de c.ins i el DELAY a
+            // cada pla)
             JValue sig = x;
-            for (const char* k : { "sends", "name", "color", "colorStrong", "fdr", "pan", "mute", "ins", "safe" })
+            for (const char* k : { "sends", "name", "color", "colorStrong", "fdr", "pan", "mute", "ins", "dly", "safe" })
                 sig.members.erase (std::remove_if (sig.members.begin(), sig.members.end(), [k] (const auto& m) { return m.first == k; }), sig.members.end());
             for (const char* sl : { "gate", "dyn" })                // (el plugin d'un lloc també es configura sol)
                 if (JValue* g = sig.child (sl))
@@ -1007,6 +1250,19 @@ private:
     JValue scenes;                                           // les escenes del xou (show(); Scenes.h)
     uint64_t ver = 0, soloVer = 0;
     std::vector<int> solos;                                  // (en l'ordre que s'han encès)
+
+    // Un gang (nullptr: no hi és)
+    JValue* gangAt (int g) { JValue* a = root.child ("gangs"); return a != nullptr && a->type == JValue::Array && g >= 0 && g < (int) a->items.size() ? &a->items[(size_t) g] : nullptr; }
+    const JValue* gangAt (int g) const { const JValue* a = root.child ("gangs"); return a != nullptr && a->type == JValue::Array && g >= 0 && g < (int) a->items.size() ? &a->items[(size_t) g] : nullptr; }
+    // f (tira, camí) per a cada altra tira del gang d'id que lliga aquest valor i en té un d'igual
+    template <typename F> void forGang (int id, const std::string& path, F f)
+    {
+        const int g = id == kMonitorId ? -1 : gangOf (id);
+        if (g < 0 || ! gangOn (g) || (gangMods (g) & modOfPath (path)) == 0) return;
+        for (int m : gangStrips (g))
+            if (m != id)
+                if (const std::string p = gangPath (id, m, path); ! p.empty()) f (m, p);
+    }
 
     JValue* obj (int id) { return id == kMonitorId ? root.child ("mon") : strip (id); }
     const JValue* obj (int id) const { return id == kMonitorId ? root.child ("mon") : strip (id); }

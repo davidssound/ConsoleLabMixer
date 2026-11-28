@@ -32,7 +32,15 @@ El color de cada tira (`color`: RRGGBB; `colour`, `setColour`) el tria l'usuari.
 són a `sig`).
 
 Cada tira: entrades (físiques i envios) → guany i fase → LO CUT / HI CUT → **GATE** → **EQ** (la Pro-Q 3: fins a 24
-bandes, també dinàmiques; vegeu "EQ") → **COMP** → inserts → *pre* → mute, fader, pan → *post* (sempre L/R).
+bandes, també dinàmiques; vegeu "EQ") → **COMP** → inserts → **DELAY** → *pre* → mute, fader, pan → *post* (sempre L/R).
+
+**DELAY** (`"dly": { "on", "ms" }`, 0..`kMaxDelayMs` = 500 ms; `StripCfg::dlyOn`, `dlyMs`): no és a `sig` i no compta a
+la latència (`lat`): és el retard que es vol, i la compensació el respecta. El motor fa el `Delay` de la tira
+(`RegStrip::dly`, `PlanStrip::dly`) la primera vegada que s'encén, ja de la mida màxima (no creix mentre sona: 64 K
+mostres per canal a 96 kHz), i el guarda mentre la tira hi és; apagat, treballa a 0. Els canvis fan el fos del `Delay`
+(`kFadeMs`). Un `Delay` nou encara no té el so d'abans (`Delay::hist`): comença a 0 i fon cap al temps, el que surt
+d'abans que hi entrés res és silenci i el començament entra amb un fos (si no, el so retardat començaria de cop: un
+clic). Proves: "DELAY de les tires".
 
 Els llocs GATE i COMP fan servir el processador propi de la WING (`wing::Engine::NativeChain`): qualsevol dels 32 models
 de `wingdyn/` o un circuit de Console Lab (LA-2A i 1176), amb les mateixes claus que a la WING. El Wave Designer
@@ -189,7 +197,7 @@ tira, apagat).
 - **Fil de missatges:** `Model` → `state()` → `Engine::publish()` fa un pla nou (ordre, nivells, retards, objectes de
   cada tira) i el deixa al fil d'àudio sense bloquejar. `collect()` esborra els plans vells. Els objectes de cada tira
   (filtres, envolupants) es conserven entre plans: el processat només es torna a configurar si canvia (`sig`: tot
-  menys els envios, el nom, el color, el fader, el pan, el mute i els inserts).
+  menys els envios, el nom, el color, el fader, el pan, el mute, els inserts i el DELAY).
 - Tot el que fa servir el fil d'àudio (objectes de les tires, envios, retards de compensació, plugins) el pla ho guarda
   amb `shared_ptr`: si el registre en fa un de nou o el treu, el vell viu fins que el pla es retira i s'esborra a
   `collect()`. Res de punters crus al pla (prova: "canvis de latència i d'envios retardats mentre sona").
@@ -225,6 +233,24 @@ queden els solos de les tires que encara hi són i les escenes d'ara). La histò
 és una foto, i els canvis seguits en fan un de sol (es tanca quan fa 0,4 s que no canvia res i no hi ha cap botó del
 ratolí premut). Un plugin tret guarda el seu últim estat (`PluginRack::closedStates`) perquè desfer el torni igual.
 
+## GANGS
+
+`"gangs": [ { "name", "color", "on", "strips": [ ids ], "mods": [ "fader", ... ] } ]` a l'arrel del xou (no és a les
+tires: `sig` i el motor no en saben res; les escenes no el toquen). API: `gangCount`, `addGang`, `removeGang`,
+`gangStrips` / `setGangStrips` (una tira només és d'un gang: posar-la en un la treu de l'altre; `removeStrip` la treu),
+`gangMods` / `setGangMods` (`kGangMods`: tots menys `ModName`), `gangOn`, `gangOf (id)`.
+
+Ho fan `setNum`, `setFlag` i `setText` (i `setDynModel`): després d'escriure el valor, `forGang` el porta a les altres
+tires del gang si el gang és encès i el valor és d'un dels seus mòduls (`modOfPath`: trim / inv / lc / hc → ENTRADA,
+sends / mode → ENVIAMENTS...). `gangPath` diu on és el mateix valor a l'altra tira, o res: l'envio al mateix destí
+(una altra posició), la mateixa banda de l'EQ, el mateix model de GATE / COMP (l'ON, sempre), el mateix insert
+(`type`, `mdl` i `name` iguals) a la mateixa posició; el `mode` només als busos. Els números es mouen segons `lawOf`:
+`Fader` (fdr i el `lvl` dels envios: la diferència en recorregut de fader, `m32::map::dbToFader`; a baix, -144),
+`Ratio` (freqüències i Q: en proporció) o `Add` (la diferència), dins del rang (el de la interfície; el dels models de
+dinàmica i dels efectes, de la seva descripció); `Same` (el mateix valor) per a la resta: els discrets (el pendent...)
+i els que abans no hi eren. Bools i textos: el mateix valor. `setFlagAlone`: només aquella tira (l'app l'usa per
+apagar un insert abans de treure'l). Proves: "GANGS".
+
 ## Copiar i enganxar seccions
 
 `copySection` / `pasteSection` (`"gate"`, `"eq"`, `"dyn"`): tota la secció (model, ON, valors). `pasteSection` no
@@ -233,16 +259,17 @@ que hi faltin. Un GATE / COMP amb plugin s'enganxa amb un `uid` nou; una EQ d'ab
 L'app la passa pel porta-retalls del Mac en JSON (`consolelab.mixer.section`).
 
 Una tira sencera: `copyStrip` (el JSON de la tira) i `pasteStrip (id, tira, mòduls, newUid)`. Els mòduls es sumen
-(`ModInput`, `ModGate`, `ModEq`, `ModDyn`, `ModInserts`, `ModSends`, `ModFader`, `ModPan`, `ModMute`, `ModName`;
+(`ModInput`, `ModGate`, `ModEq`, `ModDyn`, `ModInserts`, `ModDelay`, `ModSends`, `ModFader`, `ModPan`, `ModMute`, `ModName`;
 `ModAll`; `kModOrder`: l'ordre de la interfície). Torna quants n'ha enganxat. Al JSON (l'abast i el SAFE de les
-escenes), uns mòduls són una llista de noms (`modsJson` / `modsOf`: `[ "input", "gate", "eq", "dyn", "ins", "sends",
-"fader", "pan", "mute", "name" ]`; `true`: tots; un número: els d'abans, 255 = tots, amb el FADER que era fader, pan i
-mute).
+escenes), uns mòduls són una llista de noms (`modsJson` / `modsOf`: `[ "input", "gate", "eq", "dyn", "ins", "delay",
+"sends", "fader", "pan", "mute", "name" ]`; `true`: tots; un número: els d'abans, 255 = tots (també el DELAY), amb el
+FADER que era fader, pan i mute). Una llista d'abans del DELAY no el porta: aquelles parts no el criden fins que s'hi
+encén la columna.
 - `ModInput`: trim, inv, lc, hc. L'entrada física i `stereo` no.
 - `ModInserts`: substitueix els inserts, cada un amb un `uid` nou (`newUid`), perquè és un altre plugin o efecte amb el
   mateix estat. L'app hi ha copiat abans l'estat dels plugins (`PluginRack::captureStates (model, id)`).
 - `ModSends`: substitueix els envios; només els que `canSend` (sense bucles).
-- `ModFader`: fdr. `ModPan`: pan. `ModMute`: mute. `ModName`: name, color, colorStrong.
+- `ModDelay`: dly. `ModFader`: fdr. `ModPan`: pan. `ModMute`: mute. `ModName`: name, color, colorStrong.
 
 L'app la passa pel porta-retalls en JSON (`consolelab.mixer.strip`, amb un `token` per saber si és del mateix
 xou), i el diàleg `PasteStripDialog` tria els mòduls i les tires.

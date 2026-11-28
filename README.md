@@ -38,6 +38,23 @@ els circuits del LA-2A i el 1176).
   matriu continua sent el seu. Canviar el desplegable amb el SOF encès hi salta; tornar a prémer SOF, faders normals.
 - **Els envios nous neixen a -oo** (des de "+ Envia a..." o des del SOF): els puges tu. (L'envio al main que es crea
   amb cada canal nou va a 0 dB.)
+- **DELAY** a totes les tires (canals, busos, matrius, mains): a la pàgina CANAL, la caixa DELAY (entre INSERTS i el
+  fader). Va després dels inserts i abans del pre-fader: es retarden els envios PRE i POST i les sortides; la presa
+  d'entrada (IN), no. De 0 a 500 ms; al costat, els metres (343 m/s) i les mostres. S'hi pot escriure en ms o en metres
+  ("3.4 m"); doble clic: 0. La compensació de latència no el compta (és el retard que es vol, per alinear micros o
+  altaveus). Encendre'l, apagar-lo o canviar-lo mentre sona fa un fos de 20 ms, sense clics. Les escenes el criden amb la
+  seva columna (DELAY) i COPIA / ENGANXA... també el porta.
+- **GANGS** (com a la Soundcraft Vi o a l'Allen & Heath): tires que es mouen juntes. Canal → **Gangs...**, o el botó
+  **GANG** a la pàgina CANAL (entrar en un gang, sortir-ne, fer-ne un de nou amb la tira). Cada gang té un nom, un color,
+  un **ON** (apagat, cada tira va sola) i **què lliga**, per mòduls: ENTRADA, GATE, EQ, DINÀMICA, INSERTS, DELAY,
+  ENVIAMENTS, FADER, PAN, MUTE (un gang només de FADER i MUTE, un altre de tot...). Quan toques una tira del gang, les
+  altres fan el mateix moviment **en relatiu**: el fader i el nivell dels envios, en recorregut de fader (es mantenen
+  les diferències; una que és a -oo puja des de baix); les freqüències i la Q, en proporció; els dB, el pan, els ms i
+  els %, sumant la diferència. Sempre dins del rang de cada valor: el que arriba al límit s'hi queda (i aquella
+  diferència es perd, com en una taula). Els botons (ON, MUTE...) i les opcions queden iguals a totes. Només on l'altra
+  tira en té un d'igual: la mateixa banda de l'EQ, l'envio al mateix bus, el mateix model de GATE / COMP (canviar el
+  model el canvia a totes), el mateix efecte o plugin a la mateixa posició d'insert. Una tira només pot ser d'un gang;
+  a CANALS duu una etiqueta amb el color i el nom del gang. Els gangs es desen amb el xou i les escenes no els toquen.
 - **Copiar i enganxar GATE, EQ i COMP:** a la pàgina CANAL, les icones de dalt a la dreta de cada caixa. Copiar desa
   tota la secció (el model, l'ON i els valors) al porta-retalls del Mac (serveix entre xous); enganxar la posa a
   aquest canal, a tots els canals, a tots els busos, a totes les tires o a una de concreta (si és a més d'una, ho
@@ -45,7 +62,7 @@ els circuits del LA-2A i el 1176).
 - **Copiar i enganxar una tira sencera:** a la pàgina CANAL, **COPIA** i **ENGANXA...** (a dalt, al costat d'ESBORRA),
   o Canal → Copia la tira oberta (⇧⌘C) i Enganxa la tira copiada... (⇧⌘V). Copiar ho desa tot al porta-retalls del
   Mac (serveix entre xous), també l'estat de cada plugin. Enganxar obre una finestra on tries **què** hi enganxes
-  (un mòdul, uns quants o TOT: ENTRADA, GATE, EQ, DINÀMICA, INSERTS, ENVIAMENTS, FADER, PAN, MUTE, NOM I COLOR; recorda l'última
+  (un mòdul, uns quants o TOT: ENTRADA, GATE, EQ, DINÀMICA, INSERTS, DELAY, ENVIAMENTS, FADER, PAN, MUTE, NOM I COLOR; recorda l'última
   tria) i **a on** (la tira oberta, tots els canals, tots els busos, totes les tires o una de concreta).
   - ENTRADA: trim, fase i filtres LC / HC. L'entrada física i mono / estèreo de cada tira no canvien.
   - INSERTS: els plugins i els efectes amb tots els seus paràmetres; substitueixen els que hi hagi (cada un és un plugin
@@ -162,7 +179,7 @@ els circuits del LA-2A i el 1176).
   de saltar entre el 30 i el 150 % a quedar-se al voltant del 30 %).
 - L'aspecte és el de la WING: pàgines **CANALS** (mini-EQ, GATE / COMP / INS amb la reducció, pan, mute, fader i
   mesuradors; clic al nom: el canal), **CANAL** (ENTRADA, GATE i DINÀMICA amb la corba, EQ amb el gràfic, ENVIAMENTS,
-  INSERTS i el fader) i **E/S**. La barra de reducció del GATE ensenya la reducció d'ara (segueix l'atac, el hold i
+  INSERTS, DELAY i el fader) i **E/S**. La barra de reducció del GATE ensenya la reducció d'ara (segueix l'atac, el hold i
   l'alliberament de la porta); la del COMP, el pic i cau a poc a poc. A CANALS, els bancs **TOTS**, **CANALS**, **BUSOS** i **MAINS · MATRIUS**. Cada banc recorda on el tenies
   (l'scroll de costat), també quan tornes de CANAL o d'E/S i en tornar a obrir l'app.
 - **L'ordre dels canals:** encén **ORDENA** a CANALS i arrossega el nom d'un canal (una línia taronja diu on anirà).
@@ -188,7 +205,7 @@ els circuits del LA-2A i el 1176).
 - **Escenes** (menú **Escenes**, ⌘E; o clic a l'indicador ESCENA / TC de la barra de dalt). El xou té **escenes** (les
   cançons) i cada escena, **parts** (les sub-escenes: les parts de la cançó). Cada part és una foto de la taula amb:
   - el seu **abast** (què crida): una graella de tires × paràmetres (ENTRADA: trim, fase, LC / HC; GATE; EQ; DINÀMICA;
-    INSERTS: els plugins i els efectes, amb els seus paràmetres; ENVIOS, i el mode dels busos; FADER; PAN; MUTE; NOM I
+    INSERTS: els plugins i els efectes, amb els seus paràmetres; DELAY; ENVIOS, i el mode dels busos; FADER; PAN; MUTE; NOM I
     COLOR) i E/S (què surt per cada sortida), MONITOR i GRAVACIÓ (les fonts). La fila **TOTES LES TIRES** els canvia a
     totes (i val per a les tires que es facin després); cada tira pot tenir els seus. Així, una part pot cridar només
     els MUTE (la columna MUTE a TOTES), només un efecte (INSERTS a la tira del retorn de la reverb) o els MUTE de totes
@@ -302,7 +319,7 @@ L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre 
 
 ## Proves
 
-- `mixer_tests` (des de `tests/`): el model (xou, envios sense bucles, ordre, copiar i enganxar tires), el so, la dinàmica, la latència, l'RTA, els efectes (fxkit),
+- `mixer_tests` (des de `tests/`): el model (xou, envios sense bucles, ordre, copiar i enganxar tires, els GANGS), el so, la dinàmica, la latència, l'RTA, els efectes (fxkit),
   l'EQ contra la Pro-Q 3 de veritat (també les bandes dinàmiques: `tests/proq3_refs.h` i `tests/proq3_dyn_refs.h`), el
   càlcul en paral·lel (igual bit a bit que en sèrie), els canvis mentre sona, les escenes (l'abast per tira i
   paràmetre: només els MUTE, només un efecte; el SAFE per paràmetre; plugins, el fitxer, els abasts d'abans, el timecode) i el timecode (el lector d'LTC amb un LTC generat a les quatre freqüències, MTC, MSC, el
@@ -316,7 +333,7 @@ L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre 
   (i el canal), MSC GO, l'LTC (salta, torna enrere, a mà mana, SEGUEIX apagat), l'MTC, SAFE (també d'un sol paràmetre), GO / ANTERIOR, desfer i
   desar. Sense targeta ni dispositius MIDI, amb una configuració a part.
 - `"Console Lab Mixer" --shot carpeta`: captures de les pàgines i dels diàlegs de targetes, de gravació i d'escenes, i
-  la finestra d'un plugin amb la barra (no obre la targeta ni desa res).
+  la finestra d'un plugin amb la barra, i el de GANGS (no obre la targeta ni desa res).
 - `"Console Lab Mixer" --record-test`: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, pel mateix camí
   que el botó GRAVA, i llegeix els WAV (canals, mostres, format, nivell).
 - `"Console Lab Mixer" --multicard-test`: fa un agregat amb la primera targeta del Mac i una altra a la mateixa

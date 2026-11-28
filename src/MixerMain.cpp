@@ -60,23 +60,24 @@ juce::String kindName (Kind k)
 }
 const juce::Colour soloCol { 0xffe8c547 };            // el groc del SOLO
 const juce::Colour safeCol { 0xffd9822b };            // el taronja del RECALL SAFE
+const juce::Colour delayCol { 0xff4fb8b0 };           // el DELAY de les tires
 
 // Els mòduls d'una tira (en l'ordre de Model::kModOrder): el nom curt (les graelles), el llarg i què són
 juce::String modShort (int k)
 {
-    static const char* n[] = { "ENTRADA", "GATE", "EQ", "DIN", "INS", "ENVIOS", "FADER", "PAN", "MUTE", "NOM" };
+    static const char* n[] = { "ENTRADA", "GATE", "EQ", "DIN", "INS", "DELAY", "ENVIOS", "FADER", "PAN", "MUTE", "NOM" };
     return k >= 0 && k < mixer::Model::kModules ? juce::String (n[k]) : juce::String();
 }
 juce::String modLong (int k)
 {
-    static const char* n[] = { "ENTRADA", "GATE", "EQ", "DINÀMICA", "INSERTS", "ENVIOS", "FADER", "PAN", "MUTE", "NOM I COLOR" };
+    static const char* n[] = { "ENTRADA", "GATE", "EQ", "DINÀMICA", "INSERTS", "DELAY", "ENVIOS", "FADER", "PAN", "MUTE", "NOM I COLOR" };
     return k >= 0 && k < mixer::Model::kModules ? U (n[k]) : juce::String();
 }
 juce::String modTip (int k)
 {
     static const char* n[] = { "Trim, fase i filtres LC / HC (l'entrada física i mono / estèreo, no)", "El GATE sencer (també un plugin)", "L'EQ sencera",
                                "La DINÀMICA sencera (també un plugin)", "Els plugins i els efectes de la tira, amb els seus paràmetres",
-                               "Els envios (i el mode, als busos)", "El fader", "El pan", "El mute", "El nom i el color" };
+                               "El DELAY (ON i temps)", "Els envios (i el mode, als busos)", "El fader", "El pan", "El mute", "El nom i el color" };
     return k >= 0 && k < mixer::Model::kModules ? U (n[k]) : juce::String();
 }
 // "EQ, MUTE" (tots: "tot"; cap: "res")
@@ -902,6 +903,44 @@ struct MToggle : public juce::TextButton, public Bound
     Session& ses; IdFn id; std::string path;
 };
 
+// El temps del DELAY (dly/ms): fi a prop de 0 (el mig del recorregut, 50 ms). S'hi pot escriure en ms o en metres
+// ("3.4 m"; el so: 343 m/s, a uns 20 °C)
+constexpr double kSoundMs = 0.343;                     // metres per ms
+struct DelayKnob : public MKnob
+{
+    DelayKnob (Session& s, IdFn i) : MKnob (s, std::move (i), "dly/ms", "TEMPS", delayCol, 0.0, mixer::kMaxDelayMs, 0.0, "ms", false)
+    {
+        slider.setSkewFactorFromMidPoint (50.0);
+        slider.textFromValueFunction = [] (double v) { return juce::String (v, v < 10.0 ? 2 : v < 100.0 ? 1 : 0) + " ms"; };
+        slider.valueFromTextFunction = [] (const juce::String& t)
+        {
+            const auto x = t.trim().toLowerCase();
+            const double v = x.getDoubleValue();
+            return x.endsWith ("m") && ! x.endsWith ("ms") ? v / kSoundMs : v;
+        };
+        slider.setTooltip (U ("El retard, en ms (s'hi pot escriure en metres: \"3.4 m\"). Doble clic: 0"));
+        refresh();
+    }
+};
+// Els metres i les mostres del DELAY
+struct DelayInfo : public juce::Label, public Bound
+{
+    DelayInfo (Session& s, IdFn i) : ses (s), id (std::move (i))
+    {
+        setFont (m32ui::font (11.0f));
+        setColour (juce::Label::textColourId, m32ui::dimText);
+        setJustificationType (juce::Justification::centred);
+        refresh();
+    }
+    void refresh() override
+    {
+        const double ms = ses.model.getNum (id(), "dly/ms", 0);
+        const double fs = ses.engine.sampleRate();
+        setText (juce::String (ms * kSoundMs, 2) + " m  ·  " + juce::String ((int) std::lround (ms * 0.001 * fs)) + U (" mostres"), juce::dontSendNotification);
+    }
+    Session& ses; IdFn id;
+};
+
 // Botó petit amb una icona: copiar (dos fulls) o enganxar (un porta-retalls)
 struct IconButton : public juce::Button
 {
@@ -1005,6 +1044,7 @@ public:
             { M::ModEq,      "EQ",         "L'ON i les bandes", m32ui::eq },
             { M::ModDyn,     "DINÀMICA",   "El model, l'ON i tots els valors", m32ui::dyn },
             { M::ModInserts, "INSERTS",    "Els plugins i els efectes, amb els seus paràmetres (substitueixen els que hi hagi)", juce::Colour (0xff9b7be0) },
+            { M::ModDelay,   "DELAY",      "El DELAY: l'ON i el temps", delayCol },
             { M::ModSends,   "ENVIAMENTS", "Els enviaments, amb nivell, pan i presa (substitueixen els que hi hagi; els que farien un bucle, no)", busCol },
             { M::ModFader,   "FADER",      "El fader", wingAccent },
             { M::ModPan,     "PAN",        "El pan", wingAccent },
@@ -1086,8 +1126,8 @@ public:
         for (int row = 0; row < 2; ++row)
         {
             auto line = r.removeFromTop (30);
-            const int w = (line.getWidth() - 4 * 6) / 5;
-            for (int c = 0; c < 5; ++c) { toggles[(size_t) (row * 5 + c)]->setBounds (line.removeFromLeft (w)); line.removeFromLeft (6); }
+            const int w = (line.getWidth() - 5 * 6) / 6;
+            for (int c = 0; c < 6 && row * 6 + c < (int) toggles.size(); ++c) { toggles[(size_t) (row * 6 + c)]->setBounds (line.removeFromLeft (w)); line.removeFromLeft (6); }
             r.removeFromTop (6);
         }
         r.removeFromTop (8);
@@ -1327,6 +1367,325 @@ void colourMenu (Session& ses, int id, juce::Component* target)
         {
             const juce::Colour c (cs2[(size_t) (r - 1) % 20].argb);
             ses.model.setColour (id, hex (r > 20 ? softColour (c) : c));
+        }
+        ses.changed();
+    });
+}
+
+// ============================================================================================================
+// GANGS (Model, "gangs"): tires que es mouen juntes. El diàleg (Canal -> Gangs..., o GANG a la pàgina CANAL): cada
+// gang, el nom, el color, l'ON, què lliga i quines tires. Els canvis es fan de seguida (es poden desfer).
+// ============================================================================================================
+juce::Colour gangColour (const mixer::Model& m, int g)
+{
+    const std::string c = m.gangColour (g);
+    return c.size() == 6 ? juce::Colour::fromString ("ff" + juce::String (c)) : wingAccent;
+}
+// Un gang nou (amb el següent color de la paleta): torna la posició
+int newGang (Session& ses)
+{
+    const auto& cs = stripColours();
+    const int n = ses.model.gangCount();
+    static constexpr int order[] = { 6, 8, 1, 4, 9, 2, 5, 0, 7, 3, 10, 11 };        // (Cel, Lila, Taronja, Verd...: ben diferents)
+    const juce::Colour c (cs[(size_t) order[n % 12] % cs.size()].argb);
+    using M = mixer::Model;
+    return ses.model.addGang ("GANG " + std::to_string (n + 1), c.toDisplayString (false).toStdString(), M::ModFader | M::ModMute);
+}
+
+class GangsDialog : public juce::Component
+{
+public:
+    GangsDialog (Session& s, int g) : ses (s), sel (g)
+    {
+        using M = mixer::Model;
+        const struct { unsigned bit; const char* name; const char* tip; juce::Colour col; } mods[] = {
+            { M::ModInput,   "ENTRADA",    "Trim, fase i filtres LC / HC", m32ui::input },
+            { M::ModGate,    "GATE",       "L'ON, el model i els valors (a les tires amb el mateix model)", m32ui::gate },
+            { M::ModEq,      "EQ",         "L'ON i les bandes (les que tinguin totes: la banda 1 amb la banda 1...)", m32ui::eq },
+            { M::ModDyn,     "DINÀMICA",   "L'ON, el model i els valors (a les tires amb el mateix model)", m32ui::dyn },
+            { M::ModInserts, "INSERTS",    "L'ON, el MIX i els valors dels efectes (a les tires amb el mateix efecte o plugin a la mateixa posició)", juce::Colour (0xff9b7be0) },
+            { M::ModDelay,   "DELAY",      "L'ON i el temps", delayCol },
+            { M::ModSends,   "ENVIAMENTS", "Nivell, pan, ON i presa dels envios al mateix destí", busCol },
+            { M::ModFader,   "FADER",      "El fader (en relatiu, com si estiguessin enganxats)", wingAccent },
+            { M::ModPan,     "PAN",        "El pan (en relatiu)", wingAccent },
+            { M::ModMute,    "MUTE",       "El mute", wingAccent },
+        };
+        for (const auto& m : mods)
+        {
+            auto b = std::make_unique<juce::TextButton> (U (m.name));
+            styleToggle (*b, m.col);
+            b->setTooltip (U (m.tip));
+            b->onClick = [this] { if (has()) { ses.model.setGangMods (sel, chosen()); ses.changed(); refreshState(); } };
+            bits.push_back (m.bit);
+            addAndMakeVisible (*b);
+            modBtns.push_back (std::move (b));
+        }
+        allBtn.setButtonText ("TOT");
+        allBtn.onClick = [this] { if (has()) { ses.model.setGangMods (sel, M::kGangMods); ses.changed(); refreshState(); } };
+        noneBtn.setButtonText ("CAP");
+        noneBtn.onClick = [this] { if (has()) { ses.model.setGangMods (sel, 0); ses.changed(); refreshState(); } };
+
+        title.setText ("GANGS", juce::dontSendNotification);
+        title.setFont (font (15.0f, true));
+        what.setText (U ("Què lliga:"), juce::dontSendNotification);
+        which.setText (U ("Tires (clic: hi entra o en surt; una tira només pot ser d'un gang):"), juce::dontSendNotification);
+        for (auto* l : { &what, &which }) { l->setFont (font (12.0f)); l->setColour (juce::Label::textColourId, dimText); }
+        note.setText (U ("Quan toques una tira del gang, les altres fan el mateix moviment: els valors continus en relatiu (el fader, "
+                         "en recorregut de fader: es mantenen les diferències), els botons i les opcions iguals. Les escenes no toquen els gangs."),
+                      juce::dontSendNotification);
+        note.setFont (font (11.0f));
+        note.setColour (juce::Label::textColourId, dimText);
+        note.setJustificationType (juce::Justification::topLeft);
+        for (auto* c : std::initializer_list<juce::Component*> { &allBtn, &noneBtn, &title, &what, &which, &note, &addBtn, &delBtn, &nameEd, &colourBtn, &onBtn, &closeBtn, &view })
+            addAndMakeVisible (*c);
+
+        addBtn.setButtonText (U ("+ GANG NOU"));
+        addBtn.onClick = [this] { sel = newGang (ses); ses.changed(); build(); };
+        delBtn.setButtonText (U ("ESBORRA"));
+        delBtn.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff5a2420));
+        delBtn.setTooltip (U ("Esborra aquest gang (les tires es queden com són)"));
+        delBtn.onClick = [this] { if (has()) { ses.model.removeGang (sel); sel = std::min (sel, ses.model.gangCount() - 1); ses.changed(); build(); } };
+        nameEd.setTextToShowWhenEmpty (U ("nom del gang"), dimText);
+        nameEd.onTextChange = [this] { if (has()) { ses.model.setGangName (sel, nameEd.getText().toStdString()); ses.changed(); buildList(); } };
+        colourBtn.setButtonText ("COLOR");
+        colourBtn.onClick = [this] { colourMenu(); };
+        onBtn.setButtonText ("ON");
+        styleToggle (onBtn, wingAccent);
+        onBtn.setTooltip (U ("Apagat, cada tira es mou sola (el gang es queda com és)"));
+        onBtn.onClick = [this] { if (has()) { ses.model.setGangOn (sel, onBtn.getToggleState()); ses.changed(); buildList(); } };
+        closeBtn.setButtonText ("Tanca");
+        closeBtn.onClick = [this] { if (auto* dw = findParentComponentOfClass<juce::DialogWindow>()) dw->exitModalState (0); };
+
+        // les tires, en l'ordre de CANALS -> TOTS
+        for (int id : ses.model.allOrder())
+        {
+            auto b = std::make_unique<juce::TextButton> (S (ses.model.name (id)));
+            b->onClick = [this, id]
+            {
+                if (! has()) return;
+                auto list = ses.model.gangStrips (sel);
+                const auto it = std::find (list.begin(), list.end(), id);
+                if (it != list.end()) list.erase (it); else list.push_back (id);
+                ses.model.setGangStrips (sel, list);
+                ses.changed();
+                refreshState();
+            };
+            grid.addAndMakeVisible (*b);
+            stripIds.push_back (id);
+            stripBtns.push_back (std::move (b));
+        }
+        view.setViewedComponent (&grid, false);
+        view.setScrollBarsShown (true, false);
+        if (ses.model.gangCount() == 0) { sel = newGang (ses); ses.changed(); }      // (sense cap: en fa un, per començar)
+        build();
+        setSize (800, 560);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (panel);
+        g.setColour (juce::Colours::white.withAlpha (0.08f));
+        g.fillRect (listArea.getRight() + 10, listArea.getY(), 1, listArea.getHeight());
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (14, 12);
+        title.setBounds (r.removeFromTop (24));
+        r.removeFromTop (6);
+        auto bottom = r.removeFromBottom (30);
+        closeBtn.setBounds (bottom.removeFromRight (110));
+        r.removeFromBottom (8);
+        note.setBounds (r.removeFromBottom (32));
+        r.removeFromBottom (6);
+        // a l'esquerra, els gangs
+        listArea = r.removeFromLeft (170);
+        {
+            auto l = listArea;
+            delBtn.setBounds (l.removeFromBottom (26));
+            l.removeFromBottom (6);
+            addBtn.setBounds (l.removeFromBottom (26));
+            l.removeFromBottom (8);
+            for (auto& b : gangBtns) { b->setBounds (l.removeFromTop (28)); l.removeFromTop (4); }
+        }
+        r.removeFromLeft (21);
+        auto top = r.removeFromTop (28);
+        nameEd.setBounds (top.removeFromLeft (240).reduced (0, 2));
+        top.removeFromLeft (8);
+        colourBtn.setBounds (top.removeFromLeft (80).reduced (0, 1));
+        top.removeFromLeft (8);
+        onBtn.setBounds (top.removeFromLeft (60).reduced (0, 1));
+        r.removeFromTop (10);
+        auto h = r.removeFromTop (22);
+        noneBtn.setBounds (h.removeFromRight (54).reduced (0, 1));
+        h.removeFromRight (6);
+        allBtn.setBounds (h.removeFromRight (54).reduced (0, 1));
+        what.setBounds (h);
+        r.removeFromTop (6);
+        for (int row = 0; row < 2; ++row)
+        {
+            auto line = r.removeFromTop (30);
+            const int w = (line.getWidth() - 4 * 6) / 5;
+            for (int c = 0; c < 5 && row * 5 + c < (int) modBtns.size(); ++c) { modBtns[(size_t) (row * 5 + c)]->setBounds (line.removeFromLeft (w)); line.removeFromLeft (6); }
+            r.removeFromTop (6);
+        }
+        r.removeFromTop (6);
+        which.setBounds (r.removeFromTop (20));
+        r.removeFromTop (4);
+        view.setBounds (r);
+        const int cols = 7, gap = 5, bw = (r.getWidth() - 14 - (cols - 1) * gap) / cols, bh = 26;
+        for (size_t k = 0; k < stripBtns.size(); ++k)
+            stripBtns[k]->setBounds ((int) (k % cols) * (bw + gap), (int) (k / cols) * (bh + gap), bw, bh);
+        grid.setSize (r.getWidth() - 14, (int) ((stripBtns.size() + cols - 1) / cols) * (bh + gap));
+    }
+
+private:
+    bool has() const { return sel >= 0 && sel < ses.model.gangCount(); }
+    unsigned chosen() const
+    {
+        unsigned m = 0;
+        for (size_t k = 0; k < modBtns.size(); ++k) if (modBtns[k]->getToggleState()) m |= bits[k];
+        return m;
+    }
+    void build() { buildList(); refreshState(); }
+    // la llista de l'esquerra: un botó per gang (el color, el nom i quantes tires)
+    void buildList()
+    {
+        gangBtns.clear();
+        for (int g = 0; g < ses.model.gangCount(); ++g)
+        {
+            const auto c = gangColour (ses.model, g);
+            const bool on = ses.model.gangOn (g);
+            auto b = std::make_unique<juce::TextButton> (S (ses.model.gangName (g)) + "  (" + juce::String ((int) ses.model.gangStrips (g).size()) + ")"
+                                                         + (on ? juce::String() : U ("  OFF")));
+            b->setColour (juce::TextButton::buttonColourId, c.withAlpha (g == sel ? 0.85f : on ? 0.3f : 0.12f));
+            b->setColour (juce::TextButton::textColourOffId, g == sel ? juce::Colours::black : text);
+            b->onClick = [this, g] { sel = g; build(); };
+            addAndMakeVisible (*b);
+            gangBtns.push_back (std::move (b));
+        }
+        resized();
+        repaint();
+    }
+    void refreshState()
+    {
+        const bool h = has();
+        for (auto* c : std::initializer_list<juce::Component*> { &nameEd, &colourBtn, &onBtn, &allBtn, &noneBtn, &delBtn, &view })
+            c->setEnabled (h);
+        for (auto& b : modBtns) b->setEnabled (h);
+        if (! h) return;
+        if (! nameEd.hasKeyboardFocus (true)) nameEd.setText (S (ses.model.gangName (sel)), false);
+        const auto gc = gangColour (ses.model, sel);
+        colourBtn.setColour (juce::TextButton::buttonColourId, gc.withAlpha (0.8f));
+        onBtn.setToggleState (ses.model.gangOn (sel), juce::dontSendNotification);
+        const unsigned m = ses.model.gangMods (sel);
+        for (size_t k = 0; k < modBtns.size(); ++k) modBtns[k]->setToggleState ((m & bits[k]) != 0, juce::dontSendNotification);
+        for (size_t k = 0; k < stripBtns.size(); ++k)
+        {
+            const int id = stripIds[k], g = ses.model.gangOf (id);
+            auto& b = *stripBtns[k];
+            const auto kc = kindColour (ses.model.kind (id));
+            if (g == sel)
+            {
+                b.setColour (juce::TextButton::buttonColourId, gc.withAlpha (0.85f));
+                b.setColour (juce::TextButton::textColourOffId, juce::Colours::black);
+                b.setTooltip (kindName (ses.model.kind (id)) + U (": és d'aquest gang (clic: en surt)"));
+            }
+            else
+            {
+                b.setColour (juce::TextButton::buttonColourId, g >= 0 ? gangColour (ses.model, g).withAlpha (0.22f) : panel.brighter (0.12f));
+                b.setColour (juce::TextButton::textColourOffId, g >= 0 ? dimText : kc.brighter (0.3f));
+                b.setTooltip (kindName (ses.model.kind (id)) + (g >= 0 ? U (": és de ") + S (ses.model.gangName (g)) + U (" (clic: passa a aquest)")
+                                                                     : U (": clic per afegir-la al gang")));
+            }
+        }
+        buildListLabelsOnly();
+    }
+    // (el nombre de tires de cada gang, sense refer els botons)
+    void buildListLabelsOnly()
+    {
+        for (int g = 0; g < (int) gangBtns.size() && g < ses.model.gangCount(); ++g)
+            gangBtns[(size_t) g]->setButtonText (S (ses.model.gangName (g)) + "  (" + juce::String ((int) ses.model.gangStrips (g).size()) + ")"
+                                                 + (ses.model.gangOn (g) ? juce::String() : U ("  OFF")));
+    }
+    void colourMenu()
+    {
+        if (! has()) return;
+        juce::PopupMenu m;
+        const auto& cs = stripColours();
+        for (int soft = 0; soft < 2; ++soft)
+        {
+            for (size_t k = 0; k < cs.size(); ++k)
+            {
+                const juce::Colour c = soft ? softColour (juce::Colour (cs[k].argb)) : juce::Colour (cs[k].argb);
+                m.addColouredItem (soft * 20 + (int) k + 1, U (cs[k].name) + (soft ? U (" matisat") : juce::String()), c);
+            }
+            if (soft == 0) m.addSeparator();
+        }
+        juce::Component::SafePointer<GangsDialog> self (this);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&colourBtn), [self] (int r)
+        {
+            if (self == nullptr || r <= 0 || ! self->has()) return;
+            const juce::Colour c (stripColours()[(size_t) (r - 1) % 20].argb);
+            self->ses.model.setGangColour (self->sel, (r > 20 ? softColour (c) : c).toDisplayString (false).toStdString());
+            self->ses.changed();
+            self->build();
+        });
+    }
+
+    Session& ses;
+    int sel;
+    std::vector<std::unique_ptr<juce::TextButton>> modBtns, gangBtns, stripBtns;
+    std::vector<unsigned> bits;
+    std::vector<int> stripIds;
+    juce::TextButton allBtn, noneBtn, addBtn, delBtn, colourBtn, onBtn, closeBtn;
+    juce::TextEditor nameEd;
+    juce::Label title, what, which, note;
+    juce::Viewport view;
+    juce::Component grid;
+    juce::Rectangle<int> listArea;
+};
+
+void gangsDialog (Session& ses, int g = 0)
+{
+    juce::DialogWindow::LaunchOptions o;
+    o.content.setOwned (new GangsDialog (ses, g));
+    o.dialogTitle = "GANGS";
+    o.dialogBackgroundColour = m32ui::panel;
+    o.escapeKeyTriggersCloseButton = true;
+    o.useNativeTitleBar = true;
+    o.resizable = false;
+    o.launchAsync();
+}
+// GANG a la pàgina CANAL: a quin gang és la tira (entrar-hi, sortir-ne, un de nou) i el diàleg
+void gangMenu (Session& ses, int id, juce::Component* target)
+{
+    juce::PopupMenu m;
+    const int now = ses.model.gangOf (id);
+    m.addSectionHeader (U ("Gang de ") + S (ses.model.name (id)));
+    for (int g = 0; g < ses.model.gangCount(); ++g)
+        m.addColouredItem (g + 1, S (ses.model.gangName (g)) + "  (" + juce::String ((int) ses.model.gangStrips (g).size()) + ")", gangColour (ses.model, g), true, g == now);
+    if (ses.model.gangCount() > 0) m.addSeparator();
+    m.addItem (1000, U ("Un gang nou amb aquesta tira"));
+    m.addItem (1001, U ("Treu-la del gang"), now >= 0);
+    m.addSeparator();
+    m.addItem (1002, U ("Gangs..."));
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target), [&ses, id] (int r)
+    {
+        if (r <= 0 || ses.model.strip (id) == nullptr) return;
+        const int now2 = ses.model.gangOf (id);
+        if (r == 1002) { gangsDialog (ses, std::max (0, now2)); return; }
+        if (r == 1001 && now2 >= 0)
+        {
+            auto list = ses.model.gangStrips (now2);
+            list.erase (std::remove (list.begin(), list.end(), id), list.end());
+            ses.model.setGangStrips (now2, list);
+        }
+        else if (r == 1000) ses.model.setGangStrips (newGang (ses), { id });
+        else if (r >= 1 && r <= ses.model.gangCount() && r - 1 != now2)
+        {
+            auto list = ses.model.gangStrips (r - 1);
+            list.push_back (id);
+            ses.model.setGangStrips (r - 1, list);
         }
         ses.changed();
     });
@@ -1721,7 +2080,20 @@ private:
             g.setColour (dimText); g.setFont (font (10.0f));
             const int l = (int) ses.model.getNum (id, "in/l", -1), r = (int) ses.model.getNum (id, "in/r", -1);
             juce::String src = l < 0 ? juce::String ("-") : "IN " + juce::String (l + 1) + (ses.model.stereo (id) && r >= 0 ? "-" + juce::String (r + 1) : juce::String());
-            g.drawText (src, info, juce::Justification::centred);
+            if (const int gg = ses.model.gangOf (id); gg >= 0)
+            {
+                // GANG: una etiqueta amb el seu color i el nom, a la dreta de l'entrada
+                auto ia = info;
+                auto pill = ia.removeFromRight (ia.getWidth() / 2 + 6).reduced (2, 1).toFloat();
+                const bool on = ses.model.gangOn (gg);
+                g.setColour (gangColour (ses.model, gg).withAlpha (on ? 0.9f : 0.3f));
+                g.fillRoundedRectangle (pill, 3.0f);
+                g.setColour (on ? juce::Colours::black : dimText); g.setFont (font (9.0f, true));
+                g.drawFittedText (S (ses.model.gangName (gg)), pill.toNearestInt().reduced (2, 0), juce::Justification::centred, 1, 0.7f);
+                g.setColour (dimText); g.setFont (font (10.0f));
+                g.drawText (src, ia, juce::Justification::centred);
+            }
+            else g.drawText (src, info, juce::Justification::centred);
             paintMini (g);
             drawMeterPair (g, meterArea.toFloat(), hold, holdR, true, muteBtn.getToggleState());
             if (sofTarget >= 0)
@@ -2018,6 +2390,8 @@ public:
         safeBtn.setColour (juce::TextButton::buttonOnColourId, safeCol.darker (0.25f));
         safeBtn.onClick = [this] { if (cur() >= 0) { ses.model.setSafe (cur(), safeBtn.getToggleState()); ses.changed(); } };
         addAndMakeVisible (safeBtn);
+        gangBtn.onClick = [this] { if (cur() >= 0) gangMenu (ses, cur(), &gangBtn); };
+        addAndMakeVisible (gangBtn);
 
         fader.setSliderStyle (juce::Slider::LinearVertical);
         fader.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
@@ -2111,6 +2485,7 @@ public:
         drawBox (g, boxDyn, U ("DINÀMICA"), m32ui::dyn);
         drawBox (g, boxSend, "ENVIAMENTS", busCol);
         drawBox (g, boxIns, "INSERTS (plugins i efectes)", juce::Colour (0xff9b7be0));
+        drawBox (g, boxDly, "DELAY", delayCol);
         drawBox (g, boxFader, kindName (ses.model.kind (cur())), col);
         // el color triat: la caixa del canal i la franja del nom, tenyides (translúcides)
         if (const auto uc = stripColour (ses.model, cur()); ! uc.isTransparent())
@@ -2148,6 +2523,8 @@ public:
         strongBtn.setBounds (top.removeFromLeft (52).reduced (0, 2));
         top.removeFromLeft (4);
         safeBtn.setBounds (top.removeFromLeft (52).reduced (0, 2));
+        top.removeFromLeft (4);
+        gangBtn.setBounds (top.removeFromLeft (110).reduced (0, 2));
         delBtn.setBounds (top.removeFromRight (150).reduced (0, 2));
         top.removeFromRight (14);
         pasteStripBtn.setBounds (top.removeFromRight (96).reduced (0, 2));
@@ -2161,6 +2538,7 @@ public:
         boxDyn = row1.removeFromRight (330); row1.removeFromRight (6);
         boxEq = row1;
         boxFader = r.removeFromRight (120);  r.removeFromRight (6);
+        boxDly = r.removeFromRight (130);    r.removeFromRight (6);
         boxIns = r.removeFromRight (300);    r.removeFromRight (6);
         boxSend = r;
         // les icones de copiar i enganxar, a dalt a la dreta de GATE, EQ i DINÀMICA
@@ -2206,6 +2584,22 @@ public:
                 safeBtn.setTooltip (tip);
             }
             stereoBtn.setToggleState (ses.model.stereo (cur()), juce::dontSendNotification);
+            if (const int gg = ses.model.gangOf (cur()); gg >= 0)
+            {
+                const bool on = ses.model.gangOn (gg);
+                gangBtn.setButtonText (U ("GANG: ") + S (ses.model.gangName (gg)) + (on ? juce::String() : U (" (OFF)")));
+                gangBtn.setColour (juce::TextButton::buttonColourId, gangColour (ses.model, gg).withAlpha (on ? 0.85f : 0.3f));
+                gangBtn.setColour (juce::TextButton::textColourOffId, on ? juce::Colours::black : text);
+                gangBtn.setTooltip (U ("Aquesta tira és del gang ") + S (ses.model.gangName (gg)) + U (": lliga ") + modList (ses.model.gangMods (gg))
+                                    + U (" amb ") + juce::String ((int) ses.model.gangStrips (gg).size() - 1) + U (" tires més. Clic: canviar-ho"));
+            }
+            else
+            {
+                gangBtn.setButtonText ("GANG");
+                gangBtn.removeColour (juce::TextButton::buttonColourId);
+                gangBtn.removeColour (juce::TextButton::textColourOffId);
+                gangBtn.setTooltip (U ("GANGS: tires que es mouen juntes. Clic: posar-la en un gang"));
+            }
             curves();
         }
         repaint();
@@ -2662,7 +3056,7 @@ private:
     void rebuild()
     {
         bound.clear(); comps.clear();
-        for (auto* g : { &gIn, &gGateHead, &gGate, &gEqHead, &gEq, &gEqChips, &gDynHead, &gDyn, &gSend, &gIns, &gInsAdd, &gFader, &gBus, &gInsLat, &gInsTotal }) g->clear();
+        for (auto* g : { &gIn, &gGateHead, &gGate, &gEqHead, &gEq, &gEqChips, &gDynHead, &gDyn, &gSend, &gIns, &gInsAdd, &gFader, &gBus, &gInsLat, &gInsTotal, &gDly }) g->clear();
         addSendBox = addPluginBtn = addFxBtn = busModeBox = nullptr;
         for (auto* c : std::initializer_list<juce::Component*> { &gateGraph, &dynGraph, &eqGraph, &fader, &stereoBtn, &rtaBtn, &rtaPosBtn }) removeChildComponent (c);
         insNote.clear();
@@ -2817,6 +3211,15 @@ private:
                     insNote = U ("Van després del COMP, abans del fader. La latència es compensa.")
                               + (ses.rack->known.getNumTypes() == 0 ? U ("\nEncara no hi ha plugins a la llista: Configuració → Cerca plugins...") : juce::String());
             }
+            // DELAY: ON, el temps i els metres
+            {
+                auto on = std::make_unique<MToggle> (ses, idFn(), "dly/on", "DELAY", delayCol);
+                on->setTooltip (U ("Retarda la tira després dels inserts, abans del pre-fader (els envios PRE i POST, les sortides). "
+                                   "No es compensa: és per alinear micros o altaveus."));
+                own (std::move (on), gDly);
+                own (std::make_unique<DelayKnob> (ses, idFn()), gDly);
+                own (std::make_unique<DelayInfo> (ses, idFn()), gDly);
+            }
             // CANAL: PAN, MUTE i fader
             own (std::make_unique<MKnob> (ses, idFn(), "pan", "PAN", wingAccent, -100, 100, 0, "", false), gFader);
             own (std::make_unique<MToggle> (ses, idFn(), "mute", "MUTE", mute), gFader);
@@ -2917,7 +3320,7 @@ private:
             ses.changed();
             return;
         }
-        ses.model.setFlag (id, p + "/on", false);
+        ses.model.setFlagAlone (id, p + "/on", false);           // (només aquesta: no és un moviment del gang)
         ses.changed();
         juce::Component::SafePointer<StripPage> sp (this);
         juce::Timer::callAfterDelay (150, [sp, id, uid]
@@ -3096,6 +3499,16 @@ private:
             a.removeFromTop (6);
             insNoteArea = a.removeFromTop (48);
         }
+        // DELAY
+        if (gDly.size() >= 3)
+        {
+            auto a = boxDly.reduced (8).withTrimmedTop (24);
+            gDly[0]->setBounds (a.removeFromTop (26));
+            a.removeFromTop (8);
+            gDly[1]->setBounds (a.removeFromTop (64).withSizeKeepingCentre (80, 64));
+            a.removeFromTop (4);
+            gDly[2]->setBounds (a.removeFromTop (16));
+        }
         // CANAL
         {
             auto a = boxFader.reduced (8).withTrimmedTop (22);
@@ -3121,7 +3534,7 @@ private:
     std::unique_ptr<IconButton> copyBtn[3], pasteBtn[3];
     juce::Label title;
     juce::TextEditor nameEd;
-    juce::TextButton stereoBtn, delBtn, copyStripBtn, pasteStripBtn, colourBtn, strongBtn, safeBtn;
+    juce::TextButton stereoBtn, delBtn, copyStripBtn, pasteStripBtn, colourBtn, strongBtn, safeBtn, gangBtn;
     juce::Slider fader;
     DynGraph gateGraph, dynGraph;
     EqGraph eqGraph;
@@ -3136,12 +3549,12 @@ private:
     mixer::DynSlotCfg gateCfg, dynCfg;
     std::vector<std::unique_ptr<juce::Component>> comps;
     std::vector<Bound*> bound;
-    std::vector<juce::Component*> gIn, gGateHead, gGate, gEqHead, gEq, gDynHead, gDyn, gSend, gIns, gInsAdd, gFader, gBus, gInsLat, gInsTotal;
+    std::vector<juce::Component*> gIn, gGateHead, gGate, gEqHead, gEq, gDynHead, gDyn, gSend, gIns, gInsAdd, gFader, gBus, gInsLat, gInsTotal, gDly;
     juce::Component* addSendBox = nullptr;
     juce::Component* addPluginBtn = nullptr;
     juce::Component* addFxBtn = nullptr;
     juce::Component* busModeBox = nullptr;
-    juce::Rectangle<int> boxIn, boxGate, boxEq, boxDyn, boxSend, boxIns, boxFader, meterArea, dbArea, insNoteArea;
+    juce::Rectangle<int> boxIn, boxGate, boxEq, boxDyn, boxSend, boxIns, boxDly, boxFader, meterArea, dbArea, insNoteArea;
     juce::String insNote;
     std::string built, comboSig;
     float hold = 0, holdR = 0, inLevel = 0, dynGr = 0, gateGr = 0;
@@ -4465,6 +4878,8 @@ public:
             m.addCommandItem (&commands, cmdCopyStrip);
             m.addCommandItem (&commands, cmdPasteStrip);
             m.addSeparator();
+            m.addItem (17, U ("Gangs..."));
+            m.addSeparator();
             m.addItem (16, "Treu tots els solos", ses->model.anySolo());
         }
         else if (idx == 3)
@@ -4523,6 +4938,7 @@ public:
             case 14: s.selected = s.model.addStrip (Kind::Main, true); revealNew(); s.changed(); break;
             case 15: s.model.removeStrip (s.selected); s.selected = -1; s.changed(); break;
             case 16: s.model.clearSolo(); s.changed(); break;
+            case 17: gangsDialog (s, std::max (0, s.model.gangOf (s.selected))); break;
             case 40: s.addSong(); break;
             case 41: s.addPart (s.cueSong, s.cueSub >= 0 ? s.cueSub : mixer::scenes::subCount (s.model, s.cueSong) - 1); break;
             case 42: s.storeCue (s.cueSong, s.cueSub); break;
@@ -4688,6 +5104,13 @@ private:
         m.setColour (ids[1], "E0412B"); m.setColour (ids[2], "3F6FE0"); m.setColour (bus, "3FBF6A");
         m.setColourStrong (ids[1], true);                                  // (el Kick, FORT; el canal 3, vermell matisat)
         m.setColour (ids[3], softColour (juce::Colour (0xffe0412b)).toDisplayString (false).toStdString());
+        {   // GANGS: les veus (fader, mute, EQ i envios) i els toms (fader i mute)
+            using MM = mixer::Model;
+            const int gv = m.addGang ("VEUS", "4FB3E8", MM::ModFader | MM::ModMute | MM::ModEq | MM::ModSends);
+            m.setGangStrips (gv, { ids[4], ids[5] });
+            const int gt = m.addGang ("TOMS", "8F6BD8", MM::ModFader | MM::ModMute);
+            m.setGangStrips (gt, { ids[6], ids[7] });
+        }
         v.setPage (0); v.setBank (0); snap ("mixer_canals");
         m.moveInAll (bus, 2); m.moveInAll (mtx, 4); s.publishNow();       // TOTS: busos i matrius entre els canals
         v.setOrdering (true); snap ("mixer_canals_tots_lliure"); v.setOrdering (false);
@@ -4762,6 +5185,13 @@ private:
             f.deleteFile();
             juce::FileOutputStream out (f);
             juce::PNGImageFormat().writeImageToStream (rp.createComponentSnapshot (rp.getLocalBounds(), true, 1.0f), out);
+        }
+        {
+            GangsDialog gd (s, 0);
+            juce::File f = dir.getChildFile ("mixer_gangs.png");
+            f.deleteFile();
+            juce::FileOutputStream out (f);
+            juce::PNGImageFormat().writeImageToStream (gd.createComponentSnapshot (gd.getLocalBounds(), true, 1.0f), out);
         }
         {
             // Enganxar una tira: el diàleg (quins mòduls i a on)

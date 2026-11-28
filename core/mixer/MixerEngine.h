@@ -1,7 +1,8 @@
 // mixer/MixerEngine.h - El so del Console Lab Mixer.
 //
 // Cada tira (canal, bus, matriu o main: totes iguals) fa: entrada (entrades físiques i els envios que li arriben) ->
-// guany i fase -> LO CUT / HI CUT -> GATE -> EQ -> COMP -> inserts -> [pre] -> mute, fader i pan -> [post].
+// guany i fase -> LO CUT / HI CUT -> GATE -> EQ -> COMP -> inserts -> DELAY -> [pre] -> mute, fader i pan -> [post].
+// El DELAY (0..500 ms) és el retard que es vol (alinear micros o altaveus): la compensació de latència no el compta.
 // Els llocs GATE i COMP fan servir el processador propi de la WING (wing::Engine::NativeChain) amb qualsevol model de
 // dinàmica (wingdyn/) o circuit de Console Lab.
 //
@@ -145,6 +146,19 @@ public:
             r.latency = ps.latency;
             ps.physDelay = arr[(size_t) i];
             ps.physDl = nullptr;                      // (només les tires que reben envios: les altres no en tindran mai)
+            // DELAY: des que n'hi ha hagut un, el retard hi és sempre (apagat: a 0, amb fos); el primer comença a 0 i fon cap al temps
+            {
+                const int chans = s.stereo ? 2 : 1;
+                ps.dlySamples = s.dlyOn ? std::clamp ((int) std::lround (s.dlyMs * 0.001 * rate), 0, (int) std::lround (kMaxDelayMs * 0.001 * rate)) : 0;
+                if (r.dly != nullptr && r.dly->chans != chans) r.dly = nullptr;          // (ha passat a mono / estèreo)
+                if (r.dly == nullptr && ps.dlySamples > 0)
+                {
+                    // de la mida màxima (no creix mentre sona); comença a 0 i sense so d'abans (encara no el veu el fil d'àudio)
+                    r.dly = std::make_shared<Delay> ((int) std::lround (kMaxDelayMs * 0.001 * rate), chans);
+                    for (int k = 0; k < chans; ++k) { r.dly->cur[k] = 0; r.dly->fpos[k] = p->fade; r.dly->hist[k] = 0; }
+                }
+                ps.dly = r.dly;
+            }
             ps.meters = r.meters != nullptr ? r.meters : (r.meters = std::make_shared<Meters>());
             maxLevel = std::max (maxLevel, level[(size_t) i]);
         }
@@ -495,6 +509,10 @@ private:
         int cur[2] { -1, -1 }, from[2] {}, fpos[2] {};   // el retard d'ara, el d'abans i on és el fos (fil d'àudio)
         std::shared_ptr<Delay> prev;                   // el que substitueix (fins que n'ha copiat el so)
         std::atomic<bool> seeded { false };
+        // Un retard nou que encara no té el so d'abans (el DELAY d'una tira quan s'encén): quantes mostres hi ha entrat
+        // (-1: ja és tot ple, o no cal). El que surt d'abans que hi entrés res és silenci, i el començament entra amb un
+        // fos: si no, el so retardat començaria de cop (un clic).
+        int hist[2] { -1, -1 };
         explicit Delay (int capacity, int numChans) : chans (numChans)
         {
             int c = 1; while (c < capacity + kChunk) c <<= 1;
@@ -505,7 +523,7 @@ private:
         // Com run, però si no hi ha retard ni fos només desa el so (per si després cal) i torna 'in' (sense copiar)
         const float* pass (int ch, const float* in, float* tmp, int n, int d, int fade)
         {
-            if (d != 0 || cur[ch] != 0 || fpos[ch] < fade || ! seeded.load (std::memory_order_relaxed)) { run (ch, in, tmp, n, d, fade); return tmp; }
+            if (d != 0 || cur[ch] != 0 || fpos[ch] < fade || hist[ch] >= 0 || ! seeded.load (std::memory_order_relaxed)) { run (ch, in, tmp, n, d, fade); return tmp; }
             float* b = buf[ch].data();
             const int p = w[ch], first = std::min (n, mask + 1 - p);
             std::copy (in, in + first, b + p);
@@ -521,6 +539,32 @@ private:
             if (cur[ch] < 0) { cur[ch] = d; fpos[ch] = fade; }            // la primera vegada: sense fos
             else if (d != cur[ch]) { from[ch] = cur[ch]; cur[ch] = d; fpos[ch] = 0; }
             const int c0 = cur[ch];
+            if (hist[ch] >= 0)
+            {
+                // (el so que hi ha entrat: h mostres; la més vella entra amb un fos de 'fade' mostres)
+                const int f0 = from[ch];
+                int fp = fpos[ch], h = hist[ch];
+                auto at = [&] (int dd)
+                {
+                    const int k = h - 1 - dd;                          // quantes mostres després de la primera
+                    if (k < 0) return 0.0f;
+                    const float v = b[(p - dd) & mask];
+                    return k < fade && dd > 0 ? v * fadeShape ((float) (k + 1) / (float) fade) : v;   // (sense retard: el so d'ara, ja sonava)
+                };
+                for (int i = 0; i < n; ++i)
+                {
+                    b[p] = in[i];
+                    ++h;
+                    const float nw = at (c0);
+                    if (fp < fade) { const float x = fadeShape ((float) (fp + 1) / (float) fade); const float old = at (f0); out[i] = old + (nw - old) * x; ++fp; }
+                    else out[i] = nw;
+                    p = (p + 1) & mask;
+                }
+                fpos[ch] = fp;
+                hist[ch] = h > mask + fade ? -1 : h;                   // (ple: com els altres)
+                w[ch] = p;
+                return;
+            }
             if (fpos[ch] >= fade)
             {
                 for (int i = 0; i < n; ++i) { b[p] = in[i]; out[i] = b[(p - c0) & mask]; p = (p + 1) & mask; }
@@ -679,7 +723,7 @@ private:
         }
 
         // rt: l'RTA, si s'analitza aquesta tira (abans de l'EQ o després, rtPost); en mono, (L + R) / 2
-        void run (const StripCfg& c, int len, Meters& m, int fade, m32::Rta* rt = nullptr, bool rtPost = true)
+        void run (const StripCfg& c, int len, Meters& m, int fade, m32::Rta* rt = nullptr, bool rtPost = true, Delay* dly = nullptr, int dlyD = 0)
         {
             float* L = inL.data();
             float* R = stereo ? inR.data() : nullptr;
@@ -732,9 +776,12 @@ private:
             // inserts
             for (const auto& in : c.ins) faded (in.proc.get(), in.on, L, R, len, fade);
             endFades();
-            // pre-fader
-            std::copy (L, L + len, preL.data());
-            std::copy (R ? R : L, (R ? R : L) + len, preR.data());
+            // DELAY i pre-fader (pass: sense retard ni fos, no copia res al buffer de sortida)
+            const float* oL = dly != nullptr ? dly->pass (0, L, preL.data(), len, dlyD, fade) : L;
+            const float* oR = R == nullptr ? nullptr : dly != nullptr ? dly->pass (1, R, preR.data(), len, dlyD, fade) : R;
+            if (oL != preL.data()) std::copy (oL, oL + len, preL.data());
+            if (oR == nullptr) std::copy (preL.data(), preL.data() + len, preR.data());
+            else if (oR != preR.data()) std::copy (oR, oR + len, preR.data());
             // mute, fader i pan -> post (L/R)
             const float f = c.mute ? 0.0f : wing::Engine::dbGain (c.fdr);
             float gl, gr;
@@ -772,6 +819,8 @@ private:
         uint64_t ver = 0;
         int latency = 0, physDelay = 0;
         std::shared_ptr<Delay> physDl;
+        std::shared_ptr<Delay> dly;                    // el DELAY (nullptr: mai n'hi ha hagut)
+        int dlySamples = 0;
         std::vector<PlanEdge> in;
     };
     struct PlanOut { int phys = 0, src = 0, tap = TapPost, side = 0, delay = 0; std::shared_ptr<Delay> dl; };   // src -1: el monitor
@@ -855,7 +904,7 @@ private:
         if (R) phys (c.inR >= 0 ? c.inR : c.inL, 1, R);
         mixIn (p, ps.in, L, R, d.tmpL.data(), d.tmpR.data(), len);     // envios que hi arriben
         const bool rt = c.id == x.rtaId;
-        d.run (c, len, *ps.meters, p.fade, rt ? &rta : nullptr, x.rtaPost);
+        d.run (c, len, *ps.meters, p.fade, rt ? &rta : nullptr, x.rtaPost, ps.dly.get(), ps.dlySamples);
         if (rt) rtaBlocks.fetch_add (1, std::memory_order_release);
         // el que ha costat (ns per mostra): una mitjana d'uns 50 trossos (la tira la fa un sol fil cada vegada)
         const float v = (float) std::chrono::duration<double, std::nano> (std::chrono::steady_clock::now() - t0).count() / (float) len;
@@ -909,7 +958,7 @@ private:
     }
 
     // Registre (fil de missatges): els objectes de cada tira, envio i sortida, per id
-    struct RegStrip { std::shared_ptr<StripDsp> dsp; std::shared_ptr<StripCfg> cfg; std::shared_ptr<Meters> meters; std::shared_ptr<Delay> physDl; std::string sig; uint64_t ver = 0; int latency = 0; };
+    struct RegStrip { std::shared_ptr<StripDsp> dsp; std::shared_ptr<StripCfg> cfg; std::shared_ptr<Meters> meters; std::shared_ptr<Delay> physDl, dly; std::string sig; uint64_t ver = 0; int latency = 0; };
     struct RegEdge { std::shared_ptr<EdgeDsp> dsp; std::shared_ptr<Delay> dl; };
     struct RegOut { std::shared_ptr<Delay> dl; };
     struct Registry
