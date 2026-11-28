@@ -182,6 +182,11 @@ els circuits del LA-2A i el 1176).
   INSERTS, DELAY i el fader) i **E/S**. La barra de reducció del GATE ensenya la reducció d'ara (segueix l'atac, el hold i
   l'alliberament de la porta); la del COMP, el pic i cau a poc a poc. A CANALS, els bancs **TOTS**, **CANALS**, **BUSOS** i **MAINS · MATRIUS**. Cada banc recorda on el tenies
   (l'scroll de costat), també quan tornes de CANAL o d'E/S i en tornar a obrir l'app.
+- **Finestres a part:** cada pàgina (CANALS, CANAL, E/S) pot anar en una finestra seva, per tenir-les en pantalles
+  diferents: clic dret a la pestanya (o **Visualització**) → "En una finestra a part". La pestanya duu un símbol de
+  finestra i, en clicar-la, la porta al davant. Si CANAL és a part, el clic al nom d'un canal a CANALS el mostra en aquella
+  finestra (sense treure-li el teclat a CANALS). Tancar la finestra la torna a la principal. Les que són a part, i on són
+  (també en una altra pantalla), es recorden en tornar a obrir l'app. Les dreceres de teclat hi funcionen igual.
 - **L'ordre dels canals:** encén **ORDENA** a CANALS i arrossega el nom d'un canal (una línia taronja diu on anirà).
   Amb ORDENA apagat, el nom només obre el canal (no es pot desordenar per error).
   - A **TOTS**, l'ordre és lliure: pots barrejar canals, busos, mains i matrius com vulguis. Es desa amb el xou. Un

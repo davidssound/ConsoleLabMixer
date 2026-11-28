@@ -635,6 +635,7 @@ public:
         changed();
         return true;
     }
+    bool isShot() const { return shot; }               // (les captures: no es desa res)
     void saveState()
     {
         if (shot) return;
@@ -4195,26 +4196,36 @@ private:
 #include "ScenesWindow.h"                        // les escenes: la finestra i l'indicador de la barra (fa servir Session)
 
 // ============================================================================================================
-// La finestra: barra (nom, xou, escena, CPU), pestanyes, botons per crear tires, i la pàgina
+// La finestra: barra (nom, xou, escena, CPU), pestanyes, botons per crear tires, i la pàgina. Cada pàgina (CANALS,
+// CANAL, E/S) pot anar en una finestra a part (clic dret a la pestanya, o Visualització): s'hi mou tal com és, i en
+// tancar-la torna aquí. Les que són a part (i on són) es recorden d'una vegada per l'altra.
 // ============================================================================================================
 class MixerView : public juce::Component, private juce::Timer
 {
 public:
+    static constexpr const char* kNames[3] = { "CANALS", "CANAL", "E/S" };
+
     explicit MixerView (Session& s) : ses (s), cpu (s.dm, s.blockLoad), mon (s)
     {
         setLookAndFeel (&laf);
         pages.push_back (std::make_unique<StripsPage> (s));
         pages.push_back (std::make_unique<StripPage> (s));
         pages.push_back (std::make_unique<IoPage> (s));
-        const char* names[] = { "CANALS", "CANAL", "E/S" };
         for (int k = 0; k < 3; ++k)
         {
-            tabs[k].setButtonText (names[k]);
+            tabs[k].setButtonText (kNames[k]);
             tabs[k].setColour (juce::TextButton::buttonOnColourId, wingAccent);
-            tabs[k].onClick = [this, k] { setPage (k); };
+            tabs[k].onLeft = [this, k] { setPage (k); };
+            tabs[k].onRight = [this, k] { tabMenu (k); };
             addAndMakeVisible (tabs[k]);
             addChildComponent (*pages[(size_t) k]);
-            pages[(size_t) k]->openStrip = [this] (int) { setPage (1); };
+            // (clic al nom d'un canal a CANALS) CANAL: aquí, o la seva finestra al davant (sense treure el teclat a CANALS)
+            pages[(size_t) k]->openStrip = [this] (int)
+            {
+                if (! isApart (1)) { setPage (1); return; }
+                if (wins[1]->isMinimised()) wins[1]->setMinimised (false);
+                wins[1]->toFront (false);
+            };
         }
         for (auto [label, kind, st] : { std::tuple<const char*, Kind, bool> { "+ CANAL", Kind::Channel, false }, { "+ CANAL ST", Kind::Channel, true },
                                         { "+ BUS", Kind::Bus, true }, { "+ MATRIU", Kind::Matrix, true }, { "+ MAIN", Kind::Main, true } })
@@ -4243,14 +4254,67 @@ public:
         setPage (0);
         startTimerHz (30);
     }
-    ~MixerView() override { stopTimer(); ses.onChanged = nullptr; ses.openFx = nullptr; fxWindows.clear(); tips.setLookAndFeel (nullptr); setLookAndFeel (nullptr); }
+    ~MixerView() override
+    {
+        stopTimer();
+        saveApart();
+        for (auto& w : wins) w = nullptr;                    // (abans que les pàgines: les tenen sense ser-ne amos)
+        ses.onChanged = nullptr; ses.openFx = nullptr; fxWindows.clear(); tips.setLookAndFeel (nullptr); setLookAndFeel (nullptr);
+    }
 
+    // Una pàgina: aquí (la que es veu), o, si és a part, la seva finestra al davant
     void setPage (int k)
     {
+        if (isApart (k))
+        {
+            if (wins[k]->isMinimised()) wins[k]->setMinimised (false);
+            wins[k]->toFront (true);
+            return;
+        }
         page = k;
-        for (int i = 0; i < 3; ++i) { tabs[i].setToggleState (i == k, juce::dontSendNotification); pages[(size_t) i]->setVisible (i == k); }
+        for (int i = 0; i < 3; ++i) if (! isApart (i)) pages[(size_t) i]->setVisible (i == k);
+        updateTabs();
         pages[(size_t) k]->sync();
     }
+    bool isApart (int k) const { return wins[k] != nullptr; }
+    Page& pageAt (int k) { return *pages[(size_t) k]; }
+    // Treu la pàgina a una finestra a part (state: on era, getWindowStateAsString), o la torna aquí
+    void setApart (int k, bool on, const juce::String& state = {})
+    {
+        if (on == isApart (k)) { if (on) setPage (k); return; }
+        Page& p = *pages[(size_t) k];
+        if (on)
+        {
+            removeChildComponent (&p);
+            wins[k] = std::make_unique<PageWindow> (kNames[k], p, laf, [sp = juce::Component::SafePointer<MixerView> (this), k]
+                                                    { juce::MessageManager::callAsync ([sp, k] { if (sp != nullptr) sp->setApart (k, false); }); });
+            const juce::Point<int> least[3] = { { 500, 400 }, { 1200, 650 }, { 700, 400 } };
+            wins[k]->setResizeLimits (least[k].x, least[k].y, 10000, 10000);
+            if (state.isEmpty() || ! wins[k]->restoreWindowStateFromString (state))
+                wins[k]->centreWithSize (std::max (least[k].x, getWidth()), std::max (least[k].y, getHeight() - 68));
+            if (keys != nullptr) wins[k]->addKeyListener (keys);
+            p.setVisible (true);
+            wins[k]->setVisible (true);
+            p.sync();
+            // aquí, la primera de les que hi queden (cap: un avís)
+            if (page == k)
+            {
+                page = -1;
+                for (int i = 0; i < 3; ++i) if (! isApart (i)) { setPage (i); break; }
+            }
+        }
+        else
+        {
+            wins[k] = nullptr;                               // (la treu de la finestra, sense esborrar-la)
+            addChildComponent (p);
+            resized();
+            setPage (k);
+        }
+        updateTabs();
+        saveApart();
+        repaint();
+    }
+    void setKeys (juce::KeyListener* k) { keys = k; }       // (les dreceres de l'app, també a les finestres a part)
     void step() { pendingSync = true; timerCallback(); }       // (les captures: sense esperar el temporitzador)
     void revealNew() { if (auto* sp = dynamic_cast<StripsPage*> (pages[0].get())) sp->reveal (ses.selected); }
     void setBank (int b) { if (auto* sp = dynamic_cast<StripsPage*> (pages[0].get())) sp->setBank (b); }
@@ -4260,6 +4324,12 @@ public:
     void paint (juce::Graphics& g) override
     {
         g.fillAll (bg);
+        if (page < 0)
+        {
+            g.setColour (dimText); g.setFont (font (14.0f));
+            g.drawText (U ("Les tres pàgines són en finestres a part. Clic a una pestanya per portar-la al davant; tanca-la per tornar-la aquí."),
+                        getLocalBounds().withTrimmedTop (68), juce::Justification::centred);
+        }
         g.setColour (wingAccent); g.setFont (font (18.0f, true));
         g.drawText ("MIXER", 12, 4, 80, 26, juce::Justification::centredLeft);
         g.setColour (dimText); g.setFont (font (11.0f));
@@ -4279,14 +4349,97 @@ public:
         auto tabRow = r.removeFromTop (34).reduced (10, 3);
         for (int k = 0; k < 3; ++k) { tabs[k].setBounds (tabRow.removeFromLeft (106)); tabRow.removeFromLeft (4); }
         for (auto it = addButtons.rbegin(); it != addButtons.rend(); ++it) { (*it)->setBounds (tabRow.removeFromRight (96)); tabRow.removeFromRight (4); }
-        for (auto& p : pages) p->setBounds (r);
+        for (int k = 0; k < 3; ++k) if (! isApart (k)) pages[(size_t) k]->setBounds (r);
     }
 
 private:
+    // Una pestanya: clic, la pàgina; clic dret (o ctrl-clic), el menú per treure-la a part o tornar-la. Si és a part, un
+    // petit símbol de finestra a la dreta
+    struct Tab : public juce::TextButton
+    {
+        std::function<void()> onLeft, onRight;
+        bool apart = false;
+        void clicked (const juce::ModifierKeys& m) override
+        {
+            if (m.isPopupMenu()) { if (onRight) onRight(); }
+            else if (onLeft) onLeft();
+        }
+        void paintButton (juce::Graphics& g, bool over, bool down) override
+        {
+            juce::TextButton::paintButton (g, over, down);
+            if (! apart) return;
+            const auto b = getLocalBounds().toFloat();
+            const juce::Rectangle<float> w (b.getRight() - 17.0f, b.getCentreY() - 5.0f, 10.0f, 8.0f);
+            g.setColour (m32ui::text.withAlpha (0.8f));
+            g.drawRect (w.translated (-2.5f, 2.5f), 1.0f);
+            g.setColour (findColour (juce::TextButton::buttonColourId).darker (0.2f));
+            g.fillRect (w);
+            g.setColour (m32ui::text.withAlpha (0.8f));
+            g.drawRect (w, 1.0f);
+        }
+    };
+    // Una pàgina en una finestra seva (la pàgina no és seva: en tancar-se, torna a MixerView)
+    class PageWindow : public juce::DocumentWindow
+    {
+    public:
+        PageWindow (const juce::String& name, Page& p, juce::LookAndFeel& lf, std::function<void()> onClose)
+            : juce::DocumentWindow (U ("Console Lab Mixer  ·  ") + name, bg, juce::DocumentWindow::allButtons), closed (std::move (onClose))
+        {
+            setLookAndFeel (&lf);
+            setUsingNativeTitleBar (true);
+            setContentNonOwned (&p, false);
+            setResizable (true, true);
+        }
+        ~PageWindow() override { clearContentComponent(); setLookAndFeel (nullptr); }
+        void closeButtonPressed() override { if (closed) closed(); }
+    private:
+        std::function<void()> closed;
+    };
+
+    void tabMenu (int k)
+    {
+        juce::PopupMenu m;
+        m.addItem (1, isApart (k) ? U ("Torna-la a la finestra principal") : U ("En una finestra a part"));
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&tabs[k]),
+                         [sp = juce::Component::SafePointer<MixerView> (this), k] (int r) { if (r == 1 && sp != nullptr) sp->setApart (k, ! sp->isApart (k)); });
+    }
+    void updateTabs()
+    {
+        for (int i = 0; i < 3; ++i)
+        {
+            tabs[i].apart = isApart (i);
+            tabs[i].setToggleState (! isApart (i) && i == page, juce::dontSendNotification);
+            tabs[i].setTooltip (isApart (i) ? U ("És en una finestra a part: clic per portar-la al davant (clic dret: tornar-la aquí)")
+                                            : U ("Clic dret: en una finestra a part"));
+            tabs[i].repaint();
+        }
+    }
+    // Les que són a part i on són (Session::settings: "pageWindow0".."pageWindow2"; "": aquí)
+    void saveApart()
+    {
+        if (ses.isShot() || ses.settings == nullptr || ! restored) return;
+        for (int k = 0; k < 3; ++k) ses.settings->setValue ("pageWindow" + juce::String (k), isApart (k) ? wins[k]->getWindowStateAsString() : juce::String());
+        ses.settings->saveIfNeeded();
+    }
+    void restoreApart()
+    {
+        restored = true;
+        if (ses.isShot() || ses.settings == nullptr) return;
+        for (int k = 0; k < 3; ++k)
+            if (const auto st = ses.settings->getValue ("pageWindow" + juce::String (k)); st.isNotEmpty()) setApart (k, true, st);
+    }
+    bool shown (int k) const { return isApart (k) || k == page; }
+
     void timerCallback() override
     {
-        if (pendingSync) { pendingSync = false; pages[(size_t) page]->sync(); mon.refresh(); repaint (0, 0, cueBar.getX(), 34); }
-        pages[(size_t) page]->tick();
+        if (! restored) restoreApart();                      // (un cop la finestra principal ja és a la pantalla)
+        if (pendingSync)
+        {
+            pendingSync = false;
+            for (int k = 0; k < 3; ++k) if (shown (k)) pages[(size_t) k]->sync();
+            mon.refresh(); repaint (0, 0, cueBar.getX(), 34);
+        }
+        for (int k = 0; k < 3; ++k) if (shown (k)) pages[(size_t) k]->tick();
         mon.tick();
         lat.tick();
         recBtn.tick();
@@ -4302,11 +4455,13 @@ private:
     CueBar cueBar { ses };
     juce::TooltipWindow tips { nullptr, 600 };                // (sense, cap setTooltip de l'app no sortia)
     std::map<std::string, std::unique_ptr<fxkit::ui::FxWindow>> fxWindows;
-    juce::TextButton tabs[3];
+    Tab tabs[3];
     std::vector<std::unique_ptr<Page>> pages;
+    std::unique_ptr<PageWindow> wins[3];                     // (després de pages: s'esborren abans)
     std::vector<std::unique_ptr<juce::TextButton>> addButtons;
-    int page = 0;
-    bool pendingSync = false;
+    juce::KeyListener* keys = nullptr;
+    int page = 0;                                            // la que es veu aquí (-1: cap, totes són a part)
+    bool pendingSync = false, restored = false;
 };
 
 } // namespace
@@ -5032,6 +5187,7 @@ public:
         // les dreceres de teclat (⌘N, ⌘O, ⌘S, ⇧⌘S, ⇧⌘C, ⇧⌘V): ordres de l'app, als menús i a la finestra
         commands.registerAllCommandsForTarget (this);
         window->addKeyListener (commands.getKeyMappings());
+        if (auto* v = view()) v->setKeys (commands.getKeyMappings());
         setApplicationCommandManagerToWatch (&commands);
        #if JUCE_MAC
         juce::MenuBarModel::setMacMainMenu (this);
@@ -5135,7 +5291,7 @@ public:
         }
     }
 
-    juce::StringArray getMenuBarNames() override { return { "Arxiu", "Edita", "Canal", "Escenes", U ("Configuració") }; }
+    juce::StringArray getMenuBarNames() override { return { "Arxiu", "Edita", U ("Visualització"), "Canal", "Escenes", U ("Configuració") }; }
     juce::PopupMenu getMenuForIndex (int idx, const juce::String&) override
     {
         juce::PopupMenu m;
@@ -5172,6 +5328,12 @@ public:
         }
         else if (idx == 2)
         {
+            // les pàgines, cadascuna en una finestra a part (o a la principal)
+            for (int k = 0; k < 3; ++k)
+                m.addItem (50 + k, juce::String (MixerView::kNames[k]) + U (" en una finestra a part"), view() != nullptr, view() != nullptr && view()->isApart (k));
+        }
+        else if (idx == 3)
+        {
             m.addItem (10, "Afegeix un canal mono");
             m.addItem (11, U ("Afegeix un canal estèreo"));
             m.addItem (12, "Afegeix un bus");
@@ -5187,7 +5349,7 @@ public:
             m.addSeparator();
             m.addItem (16, "Treu tots els solos", ses->model.anySolo());
         }
-        else if (idx == 3)
+        else if (idx == 4)
         {
             m.addCommandItem (&commands, cmdScenes);
             m.addSeparator();
@@ -5203,7 +5365,7 @@ public:
             m.addItem (43, U ("Segueix el timecode"), true, ses->tcFollow());
             m.addItem (44, U ("MIDI i timecode..."));
         }
-        else if (idx == 4)
+        else if (idx == 5)
         {
             m.addItem (20, U ("Targetes de so..."));
             m.addItem (22, U ("Cerca plugins..."));
@@ -5229,6 +5391,7 @@ public:
         }
         switch (id)
         {
+            case 50: case 51: case 52: if (auto* v = view()) v->setApart (id - 50, ! v->isApart (id - 50)); break;
             case 1: askToSave ([this] { ses->newScene(); }); break;
             case 2:
                 chooser = std::make_unique<juce::FileChooser> (U ("Obre un xou"), s.currentFile.existsAsFile() ? s.currentFile.getParentDirectory() : juce::File(), "*.clmix;*.json");
@@ -5329,7 +5492,8 @@ private:
                 else saveAs (then);                                      // (xou nou: tria on)
             });
     }
-    void revealNew() { if (window != nullptr) if (auto* v = dynamic_cast<MixerView*> (window->getContentComponent())) v->revealNew(); }
+    MixerView* view() const { return window != nullptr ? dynamic_cast<MixerView*> (window->getContentComponent()) : nullptr; }
+    void revealNew() { if (auto* v = view()) v->revealNew(); }
     // La finestra de les escenes (una sola; tab: la pestanya, -1 la que hi havia)
     void openScenes (int tab = -1)
     {
@@ -5455,6 +5619,18 @@ private:
             s.publishNow(); s.selected = ids[4]; s.changed(); snap ("mixer_canal_plugin_llocs");
         }
         v.setPage (2); snap ("mixer_es");
+        {   // CANAL en una finestra a part: aquí, CANALS (a la pestanya de CANAL, el símbol); a la finestra, el canal triat
+            v.setPage (0);
+            v.setApart (1, true);
+            s.selected = ids[2]; s.changed(); snap ("mixer_a_part");
+            auto& cp = v.pageAt (1);
+            juce::File f = dir.getChildFile ("mixer_a_part_canal.png");
+            f.deleteFile();
+            juce::FileOutputStream out (f);
+            juce::PNGImageFormat().writeImageToStream (cp.createComponentSnapshot (cp.getLocalBounds(), true, 1.0f), out);
+            v.setApart (1, false);                                          // (torna aquí, i es veu)
+            snap ("mixer_a_part_tornada");
+        }
         {
             // Escenes...: les tres pestanyes (a ESCENES, una part amb timecode i una amb un abast de tres tires)
             ScenesPanel sp (s);
