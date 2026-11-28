@@ -257,8 +257,11 @@ NaN, cap mut) i canvis mentre sona.
 L'app (`src/PluginRack.h`) obre els plugins VST3 / AU i els dona al motor com a `InsertProcessor`
 (`InsertResolver`, des de `Model::state`). Al xou, cada insert porta `uid`, `name`, `maker`, `format`, `desc` (la
 `PluginDescription` de JUCE en XML) i `state` (base64). L'estat es copia al xou abans de desar (`Model::setQuiet`:
-no compta com a canvi, i no fa reconfigurar la tira). Si el plugin canvia de latència, es fa un pla nou. Prova:
-`"Console Lab Mixer" --plugin-selftest` (els AU d'Apple: so, latència compensada, estat, treure'n un).
+no compta com a canvi, i no fa reconfigurar la tira). Si el plugin canvia de latència, es fa un pla nou. `"mix"`
+(0..100, sense: 100) és el sec / processat; el fa l'app dins del seu `InsertProcessor` (el motor no en sap res), amb
+el sec retardat la latència del plugin. És dins de l'objecte del plugin (`"ins/k/mix"`, `"gate/plugin/mix"`): no és a
+la signatura. L'ON / OFF de la finestra del plugin és el `"on"` de l'insert o del lloc. Prova:
+`"Console Lab Mixer" --plugin-selftest` (els AU d'Apple: so, latència compensada, estat, treure'n un, MIX i ON).
 
 ## Escenes
 

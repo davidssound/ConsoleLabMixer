@@ -131,6 +131,26 @@ public:
         opt.osxLibrarySubFolder = "Application Support";
         settings = own != juce::File() ? std::make_unique<juce::PropertiesFile> (own, opt) : std::make_unique<juce::PropertiesFile> (opt);
         rack = std::make_unique<PluginRack> (*settings);
+        // la barra de la finestra d'un plugin (ON / OFF i MIX): a l'escena, com si es toqués a la tira
+        rack->host.on = [this] (const std::string& uid) { int id; std::string p; return findPlugin (uid, id, p) ? (model.getFlag (id, pluginOnPath (p)) ? 1 : 0) : -1; };
+        rack->host.setOn = [this] (const std::string& uid, bool v) { int id; std::string p; if (findPlugin (uid, id, p)) { model.setFlag (id, pluginOnPath (p), v); changed(); } };
+        rack->host.mix = [this] (const std::string& uid) { int id; std::string p; return findPlugin (uid, id, p) ? model.getNum (id, p + "/mix", 100.0) : 100.0; };
+        rack->host.setMix = [this] (const std::string& uid, double v)
+        {
+            int id; std::string p;
+            if (! findPlugin (uid, id, p)) return;
+            model.setNum (id, p + "/mix", v);
+            if (auto* pl = rack->find (uid)) pl->setMix ((float) (v / 100.0));         // (ara mateix; el pla nou diu el mateix)
+            changed();
+        };
+        rack->host.where = [this] (const std::string& uid)
+        {
+            int id; std::string p;
+            if (! findPlugin (uid, id, p)) return U ("(ja no és a l'escena)");
+            const juce::String at = p.rfind ("ins/", 0) == 0 ? U ("insert ") + juce::String (std::stoi (p.substr (4)) + 1)
+                                  : p.rfind ("gate", 0) == 0 ? U ("al lloc del GATE") : U ("al lloc de la DINÀMICA");
+            return S (model.name (id)) + U ("  ·  ") + at;
+        };
 
         // Fils per a les tires: els nuclis menys dos (un per a l'àudio, un per a la resta), fins a 8. Quants hi
         // treballen depèn de l'escena (updateThreads). Cada fil: temps real amb el període de la targeta, i al
@@ -487,6 +507,17 @@ public:
     juce::String sceneName() const { return currentFile.existsAsFile() ? currentFile.getFileNameWithoutExtension() : U ("xou sense desar"); }
 
     void changed() { if (onChanged) onChanged(); }
+    // On és un plugin a l'escena, pel uid: la tira i el camí ("ins/2", "gate/plugin", "dyn/plugin")
+    bool findPlugin (const std::string& uid, int& id, std::string& path) const
+    {
+        if (uid.empty()) return false;
+        for (int s : model.stripIds())
+            for (const std::string& p : model.pluginPaths (s))
+                if (model.getText (s, p + "/uid") == uid) { id = s; path = p; return true; }
+        return false;
+    }
+    // L'ON / OFF d'un plugin: el de l'insert, o el del lloc GATE / COMP
+    static std::string pluginOnPath (const std::string& p) { return p.rfind ("ins/", 0) == 0 ? p + "/on" : p.substr (0, p.find ('/')) + "/on"; }
     void select (int id) { selected = id; changed(); }
 
     // ---- Arxiu --------------------------------------------------------------------------------------------
@@ -4393,6 +4424,33 @@ private:
             juce::FileOutputStream out (f);
             juce::PNGImageFormat().writeImageToStream (pd.createComponentSnapshot (pd.getLocalBounds(), true, 1.0f), out);
         }
+        {
+            // La finestra d'un plugin: la barra (ON / OFF, MIX) sobre l'editor (aquí, el de JUCE de l'AUPeakLimiter d'Apple)
+            juce::OwnedArray<juce::PluginDescription> found;
+            for (auto* fmt : s.rack->formats.getFormats())
+                if (fmt->getName() == "AudioUnit")
+                    for (const auto& pid : fmt->searchPathsForPlugins ({}, true, false))
+                        if (pid.contains ("appl") && pid.contains ("lmtr")) fmt->findAllTypesForFile (found, pid);
+            if (! found.isEmpty())
+            {
+                m.addInsert (ids[1], PluginRack::fieldsFor (*found[0]));
+                const int k = m.insertCount (ids[1]) - 1;
+                const std::string uid = m.getText (ids[1], "ins/" + std::to_string (k) + "/uid");
+                m.setNum (ids[1], "ins/" + std::to_string (k) + "/mix", 65);
+                s.publishNow();
+                s.rack->openEditor (uid, true);
+                if (auto* c = s.rack->editorContent (uid))
+                {
+                    juce::File f = dir.getChildFile ("mixer_plugin_finestra.png");
+                    f.deleteFile();
+                    juce::FileOutputStream out (f);
+                    juce::PNGImageFormat().writeImageToStream (c->createComponentSnapshot (c->getLocalBounds(), true, 1.0f), out);
+                }
+                s.rack->closeEditors();
+                m.removeInsert (ids[1], k);
+                s.publishNow();
+            }
+        }
         // La finestra d'un efecte (fxkit): uns quants models, un de cada mena de pantalla
         for (const char* code : { "HALL", "ST-DL", "C5-CMB", "GEQ", "*EVEN*", "RACKAMP", "PSA1-C", "LA2A-C", "1176-C", "SPLTD-C", "CHORUS" })
         {
@@ -4443,8 +4501,16 @@ private:
         PluginRack rack (tmp);
         if (auto xml = app.getXmlValue ("knownPlugins")) rack.known.recreateFromXml (*xml);
         rack.setRate (fs);
+        // "Nom [AU]" o "Nom [VST3]": d'aquest format (si no, el primer que hi hagi)
+        juce::String want = name, format;
+        if (name.endsWith ("]") && name.containsChar ('['))
+        {
+            format = name.fromLastOccurrenceOf ("[", false, false).dropLastCharacters (1).trim();
+            want = name.upToLastOccurrenceOf ("[", false, false).trim();
+        }
         juce::PluginDescription d;                                           // (getTypes() torna una còpia: es copia)
-        for (const auto& t : rack.known.getTypes()) if (t.name == name) { d = t; break; }
+        for (const auto& t : rack.known.getTypes())
+            if (t.name == want && (format.isEmpty() || t.pluginFormatName == format)) { d = t; break; }
         if (d.name.isEmpty()) { std::printf ("No hi ha \"%s\" a la llista de plugins de l'app\n", name.toRawUTF8()); return nullptr; }
         juce::String err, note;
         juce::PluginDescription used;
@@ -4476,12 +4542,16 @@ private:
         std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (new juce::FileOutputStream (out), fs, 2, 32, {}, 0));
         return w != nullptr && w->writeFromAudioSampleBuffer (buf, 0, buf.getNumSamples());
     }
-    static void renderThrough (PluginInsert& p, juce::AudioBuffer<float>& buf)
+    // mono: com en una tira mono (R = nullptr); la sortida, als dos canals del fitxer
+    static void renderThrough (PluginInsert& p, juce::AudioBuffer<float>& buf, bool mono = false)
     {
         const int n = buf.getNumSamples();
         for (int off = 0; off < n; off += mixer::Engine::kChunk)
-            p.process (buf.getWritePointer (0, off), buf.getWritePointer (1, off), std::min (mixer::Engine::kChunk, n - off));
+            p.process (buf.getWritePointer (0, off), mono ? nullptr : buf.getWritePointer (1, off), std::min (mixer::Engine::kChunk, n - off));
+        if (mono) buf.copyFrom (1, 0, buf, 0, 0, n);
     }
+    // Un fitxer mono fa sonar el plugin com en una tira mono (inputMono)
+    bool inputMono = false;
     bool readInput (const juce::String& inPath, juce::AudioBuffer<float>& buf, double& fs)
     {
         juce::AudioFormatManager fm; fm.registerBasicFormats();
@@ -4492,6 +4562,7 @@ private:
         buf.setSize (2, n);
         rd->read (&buf, 0, n, 0, true, true);
         if (rd->numChannels == 1) buf.copyFrom (1, 0, buf, 0, 0, n);
+        inputMono = rd->numChannels == 1;
         return true;
     }
 
@@ -4503,10 +4574,12 @@ private:
         if (inst == nullptr || ! applySets (*inst, sets, true)) return false;
         const juce::String used = inst->getName();
         PluginInsert p (std::move (inst), fs);
-        renderThrough (p, buf);
+        renderThrough (p, buf, inputMono);
         const juce::File out = juce::File::getCurrentWorkingDirectory().getChildFile (outPath);
         if (! writeWav (out, buf, fs)) return false;
-        std::printf ("%s: %d mostres a %.0f Hz, latència %d mostres -> %s\n", used.toRawUTF8(), buf.getNumSamples(), fs, p.latency(), out.getFullPathName().toRawUTF8());
+        std::printf ("%s (%s; el plugin: %d entrades, %d sortides): %d mostres a %.0f Hz, latència %d mostres -> %s\n", used.toRawUTF8(),
+                     inputMono ? "tira mono" : U ("tira estèreo").toRawUTF8(), p.inst->getMainBusNumInputChannels(), p.inst->getMainBusNumOutputChannels(),
+                     buf.getNumSamples(), fs, p.latency(), out.getFullPathName().toRawUTF8());
         return true;
     }
     // Moltes sortides d'una vegada: cada línia de feines.txt és "sortida.wav<TAB>Nom=valor<TAB>..." (la sortida, al costat
@@ -4534,7 +4607,7 @@ private:
             if (! applySets (*raw, parts, false)) return false;
             raw->reset();
             juce::AudioBuffer<float> buf (in);
-            renderThrough (p, buf);
+            renderThrough (p, buf, inputMono);
             if (! writeWav (jobs.getSiblingFile (out), buf, fs)) return false;
             ++done;
         }
@@ -4903,6 +4976,45 @@ private:
         check (s.engine.latency() == lat, U ("latència del pla = la del plugin (") + juce::String (lat) + " mostres)");
         check (std::abs (L[(size_t) pl]) > 0.2f && pl == 10 + lat, "el so passa pel plugin i el main arriba alineat (pic a " + juce::String (pl) + ", " + juce::String (L[(size_t) pl], 3) + ")");
         check (pd == pl, "la sortida directa del canal 2 (sense plugin) s'alinea amb el main (pic a " + juce::String (pd) + ")");
+        // La barra de la finestra del plugin: MIX i ON / OFF (PluginRack::Host). Un impuls només a l'entrada 1: al 0 %,
+        // el sec, retardat la latència del plugin; al 50 %, la meitat de cada un, sense cap pic al lloc del sec sense retard.
+        {
+            auto pulse = [&] (double pct)
+            {
+                s.rack->host.setMix (uid, pct);
+                s.publishNow();
+                std::vector<float> out;
+                for (int b = 0; b < 40; ++b)
+                {
+                    std::fill (in1.begin(), in1.end(), 0.0f); std::fill (in2.begin(), in2.end(), 0.0f);
+                    if (b == 20) in1[10] = 0.25f;                                // (abans, temps perquè el MIX arribi: 20 ms)
+                    s.engine.process (ip, 2, op, 3, N);
+                    if (b >= 20) out.insert (out.end(), o1.begin(), o1.end());
+                }
+                return out;
+            };
+            const auto w100 = pulse (100), w0 = pulse (0), w50 = pulse (50);
+            float errDry = 0.0f, errHalf = 0.0f;
+            const float dryPk = w0[(size_t) (10 + lat)];                         // (al main: 0,25 amb el pan del centre, -3 dB)
+            for (size_t i = 0; i < w0.size(); ++i)
+            {
+                errDry = std::max (errDry, std::abs (w0[i] - (i == (size_t) (10 + lat) ? 0.25f * 0.70710678f : 0.0f)));
+                errHalf = std::max (errHalf, std::abs (w50[i] - 0.5f * (w0[i] + w100[i])));
+            }
+            check (errDry < 1e-6f, U ("MIX 0 %: només el sec, alineat amb el plugin (pic a ") + juce::String (peakAt (w0)) + ", " + juce::String (dryPk, 4) + U (", error ")
+                                   + juce::String (errDry, 7) + ")");
+            check (errHalf < 1e-4f && std::abs (w50[10]) < 1e-6f && peakAt (w50) == 10 + lat,
+                   U ("MIX 50 %: la meitat del sec i la del processat, al mateix lloc (error ") + juce::String (errHalf, 6) + ")");
+            check (m.getNum (ch1, "ins/0/mix", -1) == 50.0 && std::abs (p->mix() - 0.5f) < 1e-6f, U ("el MIX es desa a l'escena (ins/0/mix = 50)"));
+            const juce::String where = s.rack->host.where (uid);
+            s.rack->host.setOn (uid, false);
+            const bool off = ! m.getFlag (ch1, "ins/0/on") && s.rack->host.on (uid) == 0;
+            s.rack->host.setOn (uid, true);
+            check (off && m.getFlag (ch1, "ins/0/on") && s.rack->host.on (uid) == 1 && s.rack->host.on ("no-hi-es") == -1 && where.contains ("insert 1"),
+                   U ("l'ON / OFF de la finestra és el de l'insert (") + where + ")");
+            s.rack->host.setMix (uid, 100);
+            s.publishNow();
+        }
         // la latència es recorda per al cercador; i se'n pot mesurar un sense posar-lo al canal
         check (std::abs (s.rack->latencyMs (limiter) - 1000.0 * lat / 48000.0) < 1e-6 && s.engine.stripLatency (ch1) == lat,
                U ("la latència es recorda (cercador: ") + latui::text (s.rack->latencyMs (limiter)) + U ("; canal 1: ") + juce::String (s.engine.stripLatency (ch1)) + " mostres)");
@@ -4989,6 +5101,13 @@ private:
             PluginInsert* g = s.rack->find (gu);
             check (g != nullptr && s.engine.stripLatency (ch) == g->latency() && s.engine.latency() >= g->latency(),
                    U ("AUPeakLimiter al GATE del canal 1: obert, amb la latència compensada (") + juce::String (g != nullptr ? g->latency() : -1) + U (" mostres)"));
+            s.rack->host.setOn (gu, false);
+            const bool gOff = ! m.getFlag (ch, "gate/on") && s.rack->host.on (gu) == 0;
+            s.rack->host.setOn (gu, true);
+            s.rack->host.setMix (gu, 30);
+            check (gOff && m.getFlag (ch, "gate/on") && m.getNum (ch, "gate/plugin/mix", -1) == 30.0 && s.rack->host.where (gu).contains ("GATE"),
+                   U ("la finestra del plugin del GATE: l'ON és el del lloc (gate/on) i el MIX, gate/plugin/mix"));
+            s.rack->host.setMix (gu, 100);
             if (g != nullptr && g->inst->getParameters().size() > 0)
             {
                 g->inst->getParameters()[0]->setValueNotifyingHost (0.3f);

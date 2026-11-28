@@ -14,6 +14,9 @@ els circuits del LA-2A i el 1176).
   la DINÀMICA, Compressor; a tots dos, els circuits i el Wave Designer; a + EFECTE, les reverbs, els circuits i el
   RACKAMP. Els noms van sense "WING" al davant. Els altres models de la WING hi continuen sent: un xou que en té un
   sona igual i el desplegable l'ensenya a "Del xou" (`core/mixer/Shown.h`).
+- **Plugins mono i estèreo en tires mono i estèreo:** un plugin mono en una tira estèreo rep (L + R) / 2 i surt pels
+  dos costats; un d'estèreo en una tira mono rep el mateix pels dos canals i se'n fa la mitjana. (Abans, un plugin
+  mono en una tira mono sonava 6 dB més fluix en VST3, i en AU, meitat processat i meitat sec.)
 - **Un plugin al GATE o a la DINÀMICA:** al desplegable del model, "Plugin (VST3 / AU)..." obre la finestra de plugins
   i el posa en aquell lloc, en lloc del model de dinàmica. Al GATE sona **abans de l'EQ** (per als plugins que hi
   interessa: un de-esser, un gate extern, un preamp...); a la DINÀMICA, on hi ha el compressor. Clic al nom: la seva
@@ -115,6 +118,11 @@ els circuits del LA-2A i el 1176).
     Afegeix: el posa al canal. Amb el teclat: escriu, ↑ ↓ i Retorn; Esc tanca. Si tens VST3 i AU, es pot triar el
     format. Recorda el fabricant, el format i els últims plugins fets servir. Clic al nom d'un insert: la finestra del
     plugin. L'estat de cada plugin es desa al xou.
+  - **La finestra del plugin** porta una barra a dalt: **ON / OFF** (el mateix ON de l'insert, o el del GATE / COMP si
+    el plugin és en aquell lloc; apagar-lo fon cap al sec, sense clic), **MIX** (sec / processat, 0–100 %; doble clic:
+    100 %) i on és (el canal, l'insert o el lloc, i la latència). El sec del MIX va retardat la latència del plugin,
+    perquè arribi alineat amb el processat (sense filtre de pinta). El MIX es desa al xou (`"mix"`), el criden les
+    escenes i es copia amb l'insert.
   - **Waves:** el primer plugin de Waves que s'obre (amb la WaveShell encara sense carregar) sovint surt un altre (en
     demanar el CLA-2A, el Berzerk Distortion...). El mesclador comprova el nom del que s'ha obert i, si no és el bo,
     el torna a obrir (amb el primer encara obert, el segon ja és el bo); si no, prova el mateix plugin en l'altre
@@ -279,12 +287,13 @@ L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre 
 - El plugin generador d'LTC: el so (`LtcWriter`) és a les proves de `mixer_tests` (les sis freqüències a 44,1, 48 i
   96 kHz, salts, polaritat, flancs). El plugin passa `auval -v aufx Ltcg Dvsd`.
 - `"Console Lab Mixer" --plugin-selftest`: obre plugins AU d'Apple com a inserts (so, latència, estat, enganxar-los a un
-  altre canal amb els mateixos paràmetres, una escena que en torna el paràmetre).
+  altre canal amb els mateixos paràmetres, una escena que en torna el paràmetre, el MIX i l'ON / OFF de la finestra:
+  al 0 % només el sec, alineat amb el plugin; al 50 %, la meitat de cada un).
 - `"Console Lab Mixer" --scene-test`: les escenes pel camí de l'app, com si arribessin el MIDI i l'LTC: Program Change
   (i el canal), MSC GO, l'LTC (salta, torna enrere, a mà mana, SEGUEIX apagat), l'MTC, SAFE (també d'un sol paràmetre), GO / ANTERIOR, desfer i
   desar. Sense targeta ni dispositius MIDI, amb una configuració a part.
-- `"Console Lab Mixer" --shot carpeta`: captures de les pàgines i dels diàlegs de targetes, de gravació i d'escenes (no
-  obre la targeta ni desa res).
+- `"Console Lab Mixer" --shot carpeta`: captures de les pàgines i dels diàlegs de targetes, de gravació i d'escenes, i
+  la finestra d'un plugin amb la barra (no obre la targeta ni desa res).
 - `"Console Lab Mixer" --record-test`: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, pel mateix camí
   que el botó GRAVA, i llegeix els WAV (canals, mostres, format, nivell).
 - `"Console Lab Mixer" --multicard-test`: fa un agregat amb les dues primeres targetes del Mac, l'obre (sense tocar la
@@ -295,7 +304,9 @@ L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre 
   deixa oberts, com els inserts) i diu de cada un si s'ha obert el bo, si s'ha arreglat (Waves) o si és un altre.
 - `"Console Lab Mixer" --render "plugin" entrada.wav sortida.wav ["Nom=valor" ...]`: fa passar un fitxer per un plugin
   de la llista de l'app, com un insert, amb els paràmetres que es diguin (el text del plugin o `n:0.5`), i en desa la
-  sortida. Serveix per mesurar plugins amb senyals propis (el Smack Attack: `fxkit/dyn/wave/`).
+  sortida. Serveix per mesurar plugins amb senyals propis (el Smack Attack: `fxkit/dyn/wave/`). Un WAV mono el fa
+  sonar com en una tira mono. `"Nom [AU]"` o `"Nom [VST3]"` tria el format (si no, el primer de la llista). Diu
+  quants canals té el plugin.
 - `"Console Lab Mixer" --render-batch "plugin" entrada.wav feines.txt`: el mateix per a moltes sortides, amb el plugin
   obert una sola vegada. Cada línia de feines.txt és `sortida.wav<TAB>Nom=valor<TAB>...`; abans de cada una, els
   paràmetres tornen als d'en obrir-lo. Així s'ha mesurat la Pro-Q 3, també les bandes dinàmiques (`tools/proq3/`).
@@ -321,7 +332,7 @@ i després compilar i passar les proves. `ui/Graphs.*`, `ui/WingLook.h`, `ui/M32
 src/MixerMain.cpp    l'app: sessió (xou, motor, fils, targeta, MIDI i LTC), pàgines CANALS / CANAL / E/S, menús,
                      --shot, --plugin-selftest, --scene-test
 src/ScenesWindow.h   la finestra de les escenes (menú Escenes) i l'indicador ESCENA / TC de la barra
-src/PluginRack.h     els plugins VST3 / AU dels inserts (obrir, estat, latència, finestres)
+src/PluginRack.h     els plugins VST3 / AU dels inserts (obrir, estat, latència, MIX, finestres amb ON / OFF i MIX)
 src/PluginScan.h     la cerca de plugins (al fil principal, dient per on va)
 src/PluginBrowser.h  "+ PLUGIN": la finestra per triar-ne un (cerca, fabricants, plugins, recents)
 src/MultiCard.*      diverses targetes a la vegada: l'agregat de CoreAudio (Mac)

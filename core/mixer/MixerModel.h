@@ -13,7 +13,8 @@
 //                          ±30; 0 o sense: estàtica), "dyn" (encesa; per defecte no), "auto" (el llindar Auto; per
 //                          defecte sí) i "thr" (dBFS, -90..0, si no és Auto)
 //                   "dyn": { "mdl": "COMP", "on": false, ... },
-//                   "ins": [ { "on": true, "type": "plugin", ... } ],    (l'app els omple; vegeu InsertResolver)
+//                   "ins": [ { "on": true, "type": "plugin", "mix": 100, ... } ],    (l'app els omple; vegeu InsertResolver;
+//                          "mix": sec / processat 0..100 %, el fa l'app; sense: 100)
 //                          o { "on": true, "uid": ..., "type": "fx", "name": "Hall Reverb", "mdl": "HALL", "fxmix": 100, ...claus }
 //                   "mute": false, "fdr": 0, "pan": 0,
 //                   "sends": [ { "to": 9, "on": true, "lvl": 0, "tap": "in" | "pre" | "post", "pan": 0 } ],

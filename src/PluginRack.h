@@ -6,11 +6,15 @@
 // el mateix estat (l'antic acaba de sonar amb el pla vell i s'esborra quan es retira).
 //
 // Al fil d'àudio: process() d'un plugin el crida una sola tira (la seva), des del fil que li toca (TaskPool).
-// Les tires mono passen la mateixa senyal als dos canals del plugin i en prenen la mitjana.
+// Els canals: vegeu PluginInsert::process (tires i plugins mono o estèreo, en totes les combinacions).
+//
+// La finestra d'un plugin porta una barra a dalt: ON / OFF (el mateix "on" de l'insert o del lloc GATE / COMP) i MIX
+// (sec / processat, "mix" 0..100 dins l'objecte del plugin a l'escena; el fa PluginInsert, amb el sec alineat).
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <map>
 #include <set>
+#include "M32LookAndFeel.h"
 #include "mixer/MixerModel.h"
 #include "mixer/MixerEngine.h"
 
@@ -25,6 +29,8 @@ public:
         for (int i = 0; i < lay.outputBuses.size(); ++i) lay.outputBuses.getReference (i) = i == 0 ? juce::AudioChannelSet::stereo() : juce::AudioChannelSet::disabled();
         if (inst->checkBusesLayoutSupported (lay)) inst->setBusesLayout (lay);
         inst->prepareToPlay (fs, mixer::Engine::kChunk);
+        ins = inst->getMainBusNumInputChannels();
+        outs = inst->getMainBusNumOutputChannels();
         nch = std::max (2, std::max (inst->getTotalNumInputChannels(), inst->getTotalNumOutputChannels()));
         buf.setSize (nch, mixer::Engine::kChunk);
         midi.ensureSize (256);
@@ -33,20 +39,53 @@ public:
         for (int k = 0; k < 8; ++k) { buf.clear(); midi.clear(); inst->processBlock (buf, midi); }
         buf.clear();
         lat = inst->getLatencySamples();
+        // el sec del MIX: un anell prou llarg per a la latència (i, si després creix, de sobres: 4 vegades)
+        const int want = std::max (1 << 14, 4 * lat.load() + mixer::Engine::kChunk);
+        int size = 1;
+        while (size < want) size <<= 1;
+        dry[0].assign ((size_t) size, 0.0f);
+        dry[1].assign ((size_t) size, 0.0f);
+        mask = size - 1;
+        mixStep = (float) (1.0 / (0.02 * fs));                    // (el MIX es mou en 20 ms)
     }
     ~PluginInsert() override { inst->releaseResources(); }
 
+    // Només es llegeixen els canals que el plugin escriu: un plugin mono (1 sortida) no toca el canal 2, i el VST3 de
+    // JUCE l'esborra però l'AU el deixa com era (el so sec). Abans es feia la mitjana dels dos: en una tira mono, un
+    // plugin mono sonava 6 dB més fluix (VST3) o meitat processat i meitat sec (AU).
+    //   entrada: plugin estèreo, L i R (tira mono: L als dos); plugin mono, L (tira estèreo: (L + R) / 2)
+    //   sortida: plugin estèreo, L i R (tira mono: la mitjana); plugin mono, el seu canal (tira estèreo: als dos)
+    // MIX: el sec es guarda sempre (a l'anell) i es retarda la latència del plugin, perquè arribi alineat amb el
+    // processat (sense filtre de pinta); per sota del 100 %, sortida = sec + (processat - sec) * mix.
     void process (float* L, float* R, int n) override
     {
-        buf.setSize (nch, n, false, false, true);                 // (sense memòria nova: n <= kChunk)
-        buf.copyFrom (0, 0, L, n);
-        buf.copyFrom (1, 0, R != nullptr ? R : L, n);
-        for (int c = 2; c < nch; ++c) buf.clear (c, 0, n);
-        midi.clear();
-        inst->processBlock (buf, midi);
-        if (R != nullptr) { std::copy (buf.getReadPointer (0), buf.getReadPointer (0) + n, L); std::copy (buf.getReadPointer (1), buf.getReadPointer (1) + n, R); }
-        else { const float* a = buf.getReadPointer (0); const float* b = buf.getReadPointer (1); for (int i = 0; i < n; ++i) L[i] = 0.5f * (a[i] + b[i]); }
+        for (int i = 0; i < n; ++i) dry[0][(size_t) ((w + i) & mask)] = L[i];
+        if (R != nullptr) for (int i = 0; i < n; ++i) dry[1][(size_t) ((w + i) & mask)] = R[i];
+        wet (L, R, n);
+        const float target = mixTarget.load (std::memory_order_relaxed);
+        if (mixNow != target || target < 1.0f)
+        {
+            const int d = std::min (lat.load (std::memory_order_relaxed), mask + 1 - mixer::Engine::kChunk);
+            float m = mixNow;
+            for (int i = 0; i < n; ++i)
+            {
+                m = target > m ? std::min (target, m + mixStep) : std::max (target, m - mixStep);
+                const size_t k = (size_t) ((w + i - d) & mask);
+                L[i] = dry[0][k] + (L[i] - dry[0][k]) * m;
+                if (R != nullptr) R[i] = dry[1][k] + (R[i] - dry[1][k]) * m;
+            }
+            mixNow = m;
+        }
+        w = (w + n) & mask;
     }
+    // MIX 0..1 (fil de missatges). now: sense rampa (un plugin nou, abans que soni)
+    void setMix (float m, bool now = false)
+    {
+        m = juce::jlimit (0.0f, 1.0f, m);
+        mixTarget.store (m);
+        if (now) mixNow = m;
+    }
+    float mix() const { return mixTarget.load(); }
     int latency() const override { return lat.load(); }
     // (fil de missatges) torna true si la latència ha canviat
     bool pollLatency() { const int l = inst->getLatencySamples(); return lat.exchange (l) != l; }
@@ -56,10 +95,40 @@ public:
     juce::String ident;                                           // PluginDescription::createIdentifierString
 
 private:
-    int nch = 2;
+    void wet (float* L, float* R, int n)
+    {
+        buf.setSize (nch, n, false, false, true);                 // (sense memòria nova: n <= kChunk)
+        buf.clear();
+        if (ins >= 2) { buf.copyFrom (0, 0, L, n); buf.copyFrom (1, 0, R != nullptr ? R : L, n); }
+        else if (ins == 1)
+        {
+            buf.copyFrom (0, 0, L, n);
+            if (R != nullptr) { buf.addFrom (0, 0, R, n); buf.applyGain (0, 0, n, 0.5f); }
+        }
+        midi.clear();
+        inst->processBlock (buf, midi);
+        const float* a = buf.getReadPointer (0);
+        if (outs >= 2)
+        {
+            const float* b = buf.getReadPointer (1);
+            if (R != nullptr) { std::copy (a, a + n, L); std::copy (b, b + n, R); }
+            else for (int i = 0; i < n; ++i) L[i] = 0.5f * (a[i] + b[i]);
+        }
+        else if (outs == 1)
+        {
+            std::copy (a, a + n, L);
+            if (R != nullptr) std::copy (a, a + n, R);
+        }
+    }
+
+    int nch = 2, ins = 2, outs = 2;                               // (ins, outs: els canals del bus principal)
     juce::AudioBuffer<float> buf;
     juce::MidiBuffer midi;
     std::atomic<int> lat { 0 };
+    std::vector<float> dry[2];                                    // (el sec del MIX: anell de mask + 1 mostres)
+    int mask = 0, w = 0;
+    float mixNow = 1.0f, mixStep = 0.001f;
+    std::atomic<float> mixTarget { 1.0f };
 };
 
 class PluginRack : private juce::ChangeListener
@@ -168,7 +237,8 @@ public:
         if (uid.empty()) return nullptr;
         alive.insert (uid);
         auto it = plugins.find (uid);
-        if (it != plugins.end() && it->second->rate == rate) return it->second;
+        const float mix = (float) (mixer::Model::num (&ins, "mix", 100.0) / 100.0);
+        if (it != plugins.end() && it->second->rate == rate) { it->second->setMix (mix); return it->second; }
         // nou, o a una freqüència nova: l'estat del vell (si n'hi ha) o el de l'escena
         juce::MemoryBlock state;
         if (it != plugins.end()) it->second->inst->getStateInformation (state);
@@ -192,6 +262,7 @@ public:
         const bool hadEditor = editors.count (uid) > 0;
         editors.erase (uid);                                         // (la finestra era del plugin vell)
         auto p = std::make_shared<PluginInsert> (std::move (inst), rate);
+        p->setMix (mix, true);
         p->ident = used.createIdentifierString();
         noteLatency (p->ident, p->latency());
         plugins[uid] = p;
@@ -272,15 +343,30 @@ public:
                  { "desc", d.createXml()->toString (juce::XmlElement::TextFormat().singleLine().withoutHeader()).toStdString() } };
     }
 
-    void openEditor (const std::string& uid)
+    // La barra de la finestra d'un plugin: l'app diu on és cada plugin a l'escena (pel uid; l'ordre pot canviar)
+    struct Host
+    {
+        std::function<int (const std::string& uid)> on;                     // 1 encès, 0 apagat, -1 ja no hi és
+        std::function<void (const std::string& uid, bool)> setOn;
+        std::function<double (const std::string& uid)> mix;                 // 0..100 %
+        std::function<void (const std::string& uid, double)> setMix;
+        std::function<juce::String (const std::string& uid)> where;         // "CH 1  ·  insert 2"
+    };
+    Host host;
+
+    // generic: l'editor de JUCE (els controls en llista), no el del plugin (per a les captures)
+    void openEditor (const std::string& uid, bool generic = false)
     {
         if (auto it = editors.find (uid); it != editors.end()) { it->second->toFront (true); return; }
         PluginInsert* p = find (uid);
         if (p == nullptr) return;
-        auto* ed = p->inst->createEditorIfNeeded();
+        auto* ed = generic ? nullptr : p->inst->createEditorIfNeeded();
         if (ed == nullptr) ed = new juce::GenericAudioProcessorEditor (*p->inst);
-        editors[uid] = std::make_unique<EditorWindow> (p->inst->getName(), ed, [this, uid] { juce::MessageManager::callAsync ([this, uid] { editors.erase (uid); }); });
+        editors[uid] = std::make_unique<EditorWindow> (p->inst->getName(), new EditorFrame (*this, uid, ed), ed->isResizable(),
+                                                       [this, uid] { juce::MessageManager::callAsync ([this, uid] { editors.erase (uid); }); });
     }
+    // el contingut d'una finestra oberta (la barra i l'editor; per a les captures)
+    juce::Component* editorContent (const std::string& uid) { auto it = editors.find (uid); return it != editors.end() ? it->second->getContentComponent() : nullptr; }
     void closeEditors() { editors.clear(); }
     void forgetClosed() { closedStates.clear(); }               // (escena nova o oberta: ja no es pot desfer)
 
@@ -293,15 +379,118 @@ private:
         settings.saveIfNeeded();
     }
 
+    // El contingut de la finestra: la barra (ON / OFF, MIX, on és) i, a sota, l'editor del plugin (que mana la mida,
+    // si no és redimensionable; si ho és, el de la finestra)
+    class EditorFrame : public juce::Component, private juce::Timer
+    {
+    public:
+        static constexpr int kBar = 38, kMinW = 540;
+        EditorFrame (PluginRack& r, std::string u, juce::AudioProcessorEditor* e) : rack (r), uid (std::move (u)), ed (e)
+        {
+            bar.setLookAndFeel (&rack.laf);
+            on.setButtonText ("ON");
+            on.setClickingTogglesState (true);
+            on.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff9b7be0));
+            on.setTooltip (U ("Encén o apaga el plugin (apagat: el so passa sec; el canvi es fon, sense clic)"));
+            on.onClick = [this] { if (rack.host.setOn) rack.host.setOn (uid, on.getToggleState()); };
+            caption.setText ("MIX", juce::dontSendNotification);
+            caption.setFont (m32ui::font (11.0f, true));
+            caption.setColour (juce::Label::textColourId, m32ui::dimText);
+            caption.setJustificationType (juce::Justification::centredRight);
+            mix.setSliderStyle (juce::Slider::LinearHorizontal);
+            mix.setTextBoxStyle (juce::Slider::TextBoxRight, false, 52, 20);
+            mix.setRange (0.0, 100.0, 1.0);
+            mix.setTextValueSuffix (" %");
+            mix.setDoubleClickReturnValue (true, 100.0);
+            mix.setColour (juce::Slider::trackColourId, juce::Colour (0xff9b7be0));
+            mix.setTooltip (U ("Sec / processat (0 %: sec, 100 %: tot processat). El sec va alineat amb el plugin (la seva latència)."
+                               " Doble clic: 100 %"));
+            mix.onValueChange = [this] { if (! updating && rack.host.setMix) rack.host.setMix (uid, mix.getValue()); };
+            where.setFont (m32ui::font (12.0f));
+            where.setColour (juce::Label::textColourId, m32ui::dimText);
+            where.setMinimumHorizontalScale (0.7f);
+            for (juce::Component* c : { (juce::Component*) &on, (juce::Component*) &caption, (juce::Component*) &mix, (juce::Component*) &where })
+                bar.addAndMakeVisible (c);
+            addAndMakeVisible (bar);
+            addAndMakeVisible (*ed);
+            refresh();
+            fit();
+            startTimerHz (10);
+        }
+        ~EditorFrame() override { stopTimer(); ed.reset(); bar.setLookAndFeel (nullptr); }
+
+        void paint (juce::Graphics& g) override
+        {
+            g.fillAll (m32ui::bg);
+            g.setColour (m32ui::panel);
+            g.fillRect (0, 0, getWidth(), kBar);
+            g.setColour (m32ui::panelEdge);
+            g.fillRect (0, kBar - 1, getWidth(), 1);
+        }
+        void resized() override
+        {
+            auto r = getLocalBounds();
+            bar.setBounds (r.removeFromTop (kBar));
+            auto b = bar.getLocalBounds().reduced (8, 6);
+            on.setBounds (b.removeFromLeft (52));
+            b.removeFromLeft (14);
+            caption.setBounds (b.removeFromLeft (32));
+            b.removeFromLeft (4);
+            mix.setBounds (b.removeFromLeft (190));
+            b.removeFromLeft (12);
+            where.setBounds (b.withSizeKeepingCentre (b.getWidth(), 16));          // (una sola línia)
+            const juce::ScopedValueSetter<bool> busy (laying, true);
+            if (ed->isResizable()) ed->setBounds (r);
+            else ed->setTopLeftPosition (std::max (0, (r.getWidth() - ed->getWidth()) / 2), kBar);
+        }
+        // l'editor ha canviat de mida tot sol (n'hi ha que ho fan en obrir-se o amb un botó de zoom)
+        void childBoundsChanged (juce::Component* c) override { if (c == ed.get() && ! laying) fit(); }
+
+    private:
+        void fit()
+        {
+            const int w = std::max (kMinW, ed->getWidth()), h = ed->getHeight() + kBar;
+            if (w != getWidth() || h != getHeight()) setSize (w, h); else resized();
+        }
+        void timerCallback() override { refresh(); }
+        void refresh()
+        {
+            const int st = rack.host.on ? rack.host.on (uid) : -1;
+            on.setEnabled (st >= 0);
+            mix.setEnabled (st >= 0);
+            on.setToggleState (st == 1, juce::dontSendNotification);
+            on.setButtonText (st == 1 ? "ON" : "OFF");
+            if (! mix.isMouseButtonDown() && rack.host.mix)
+            {
+                const juce::ScopedValueSetter<bool> u (updating, true);
+                mix.setValue (rack.host.mix (uid), juce::dontSendNotification);
+            }
+            juce::String w = rack.host.where ? rack.host.where (uid) : juce::String();
+            if (const auto* p = rack.find (uid); p != nullptr && p->rate > 0 && p->latency() > 0)
+                w << U ("  ·  ") << juce::String (1000.0 * p->latency() / p->rate, 2) << " ms";
+            if (w != where.getText()) where.setText (w, juce::dontSendNotification);
+        }
+
+        PluginRack& rack;
+        std::string uid;
+        std::unique_ptr<juce::AudioProcessorEditor> ed;
+        juce::Component bar;
+        juce::TextButton on;
+        juce::Label caption, where;
+        juce::Slider mix;
+        bool updating = false, laying = false;
+    };
+
     class EditorWindow : public juce::DocumentWindow
     {
     public:
-        EditorWindow (const juce::String& name, juce::AudioProcessorEditor* ed, std::function<void()> onClose)
-            : juce::DocumentWindow (name, juce::Colour (0xff22252a), juce::DocumentWindow::closeButton), closed (std::move (onClose))
+        EditorWindow (const juce::String& name, EditorFrame* frame, bool resizable, std::function<void()> onClose)
+            : juce::DocumentWindow (name, m32ui::bg, juce::DocumentWindow::closeButton), closed (std::move (onClose))
         {
             setUsingNativeTitleBar (true);
-            setContentOwned (ed, true);
-            setResizable (ed->isResizable(), false);
+            setContentOwned (frame, true);
+            setResizable (resizable, false);
+            if (resizable) setResizeLimits (EditorFrame::kMinW, EditorFrame::kBar + 120, 8000, 8000);
             centreWithSize (getWidth(), getHeight());
             setVisible (true);
         }
@@ -327,6 +516,7 @@ private:
     juce::PropertiesFile& settings;
     double rate = 48000.0;
     std::map<std::string, std::shared_ptr<PluginInsert>> plugins;
+    m32ui::LookAndFeel laf;                                      // (la barra de les finestres; abans que editors)
     std::map<std::string, std::unique_ptr<EditorWindow>> editors;
     std::map<std::string, juce::String> failed, notes;
     std::map<std::string, juce::PluginDescription> swapped;      // uid -> el format que s'ha obert de veritat
