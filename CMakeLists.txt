@@ -40,7 +40,11 @@ target_compile_definitions (ConsoleLabMixer PRIVATE
     JUCE_PLUGINHOST_VST3=1
     JUCE_PLUGINHOST_AU=1
     JUCE_APPLICATION_NAME_STRING="Console Lab Mixer"
-    JUCE_APPLICATION_VERSION_STRING="0.1.0")
+    JUCE_APPLICATION_VERSION_STRING="0.1.0"
+    _USE_MATH_DEFINES)                                  # (M_PI a MSVC)
+if (WIN32)
+    target_compile_definitions (ConsoleLabMixer PRIVATE JUCE_ASIO=1)    # (JUCE 8 porta l'SDK d'ASIO)
+endif()
 target_link_libraries (ConsoleLabMixer
     PRIVATE
         juce::juce_audio_utils
@@ -55,6 +59,10 @@ target_link_libraries (ConsoleLabMixer
 # En compilar-lo es copia a ~/Library/Audio/Plug-Ins (VST3 i Components). L'app autònoma: ConsoleLabMixer_artefacts/.../Standalone
 option (CLMIXER_BUILD_PLUGINS "Compila el plugin generador d'LTC" ON)
 if (CLMIXER_BUILD_PLUGINS)
+    set (CLMIXER_COPY_PLUGIN FALSE)                     # (a Windows la carpeta de VST3 demana administrador)
+    if (APPLE)
+        set (CLMIXER_COPY_PLUGIN TRUE)
+    endif()
     juce_add_plugin (CLMLtcGen
         PRODUCT_NAME              "CLM Generador LTC"
         COMPANY_NAME              "DavidsSound"
@@ -70,7 +78,7 @@ if (CLMIXER_BUILD_PLUGINS)
         AU_MAIN_TYPE              kAudioUnitType_Effect
         MICROPHONE_PERMISSION_ENABLED TRUE
         MICROPHONE_PERMISSION_TEXT "El Generador LTC obre la targeta de so (no fa servir el que hi entra)."
-        COPY_PLUGIN_AFTER_BUILD   TRUE)
+        COPY_PLUGIN_AFTER_BUILD   ${CLMIXER_COPY_PLUGIN})
     target_sources (CLMLtcGen PRIVATE plugins/ltcgen/LtcGen.cpp)
     target_include_directories (CLMLtcGen PRIVATE core ui)
     target_compile_definitions (CLMLtcGen PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
@@ -92,6 +100,15 @@ if (CLMIXER_BUILD_TESTS)
     target_compile_definitions (mixer_tests PRIVATE _USE_MATH_DEFINES)
     enable_testing()
     add_test (NAME mixer_tests COMMAND mixer_tests WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+endif()
+
+# ---- MSVC: les fonts són UTF-8 (sense /utf-8, U ("...") rep els accents malmesos) i MixerMain.cpp és gran (/bigobj)
+if (MSVC)
+    foreach (t ConsoleLabMixer CLMLtcGen mixer_tests)
+        if (TARGET ${t})
+            target_compile_options (${t} PRIVATE /utf-8 /bigobj)
+        endif()
+    endforeach()
 endif()
 
 # ---- El nostre codi, optimitzat també en Debug --------------------------------

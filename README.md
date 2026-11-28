@@ -200,8 +200,9 @@ els circuits del LA-2A i el 1176).
   xou o fer-ne un de nou esborra la història.
 - **El xou** `.clmix` (JSON): Arxiu → Xou nou (⌘N), Obre (⌘O), Desa (⌘S), Desa com a (⇧⌘S) (si el xou encara no té
   fitxer, Desa pregunta on, com Desa com a). És tota la taula i, a dins, les escenes. El xou actual es desa sol i es
-  torna a obrir en engegar. Si el xou té canvis sense desar, Xou nou i Obre pregunten abans: Desa, No desis o
-  Cancel·la. (Abans, el fitxer es deia "escena"; els d'abans s'obren igual.)
+  torna a obrir en engegar. **Arxiu → Obre'n un de recent**: els 10 últims xous oberts o desats (el més nou a dalt;
+  el que tens obert, marcat; els que ja no hi són, apagats; també surten als recents del Mac); Esborra la llista. Si
+  el xou té canvis sense desar, Xou nou, Obre i Obre'n un de recent pregunten abans: Desa, No desis o Cancel·la. (Abans, el fitxer es deia "escena"; els d'abans s'obren igual.)
 - **Escenes** (menú **Escenes**, ⌘E; o clic a l'indicador ESCENA / TC de la barra de dalt). El xou té **escenes** (les
   cançons) i cada escena, **parts** (les sub-escenes: les parts de la cançó). Cada part és una foto de la taula amb:
   - el seu **abast** (què crida): una graella de tires × paràmetres (ENTRADA: trim, fase, LC / HC; GATE; EQ; DINÀMICA;
@@ -316,6 +317,18 @@ cmake --build build                       # les vegades següents
 ```
 
 L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre codi va optimitzat també en Debug).
+
+**Windows** (per provar; no s'hi ha compilat mai encara): Visual Studio 2022 amb "Desenvolupament per a l'escriptori amb
+C++" (porta CMake) i Git. Compileu en **Release**: a MSVC el Debug no optimitza el nostre codi i no arriba a temps.
+
+```
+cmake -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release --target ConsoleLabMixer
+```
+
+L'app: `build\ConsoleLabMixer_artefacts\Release\Console Lab Mixer.exe`. Targetes: ASIO (recomanat), WASAPI o DirectSound.
+A Windows no hi ha: diverses targetes a la vegada (és un agregat de CoreAudio), plugins AU, els fils de les tires en temps
+real (van a prioritat normal) ni la mesura INTERF. del CPU. El plugin LTC no es copia sol a la carpeta de VST3.
 
 ## Proves
 

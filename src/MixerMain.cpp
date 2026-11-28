@@ -585,13 +585,31 @@ public:
         }
         mixer::scenes::sortByTc (model);                                   // (els xous d'abans)
         currentFile = f; selected = -1; cueSong = cueSub = -1; copyToken.clear(); savedVer = model.version(); unsaved = false; resetHistory(); changed();
+        addRecent (f);
         return true;
     }
+    // RECENTS (Arxiu -> Obre'n un de recent): els últims xous oberts o desats, el primer el més nou (a la configuració
+    // de l'app, "recentShows"; també als recents del Mac)
+    juce::StringArray recentShows() const { return juce::StringArray::fromTokens (settings->getValue ("recentShows"), "\n", ""); }
+    void addRecent (const juce::File& f)
+    {
+        if (shot) return;
+        auto list = recentShows();
+        list.removeString (f.getFullPathName());
+        list.insert (0, f.getFullPathName());
+        list.removeEmptyStrings();
+        while (list.size() > kRecentMax) list.remove (kRecentMax);
+        settings->setValue ("recentShows", list.joinIntoString ("\n"));
+        juce::RecentlyOpenedFilesList::registerRecentFileNatively (f);
+    }
+    void clearRecent() { settings->removeValue ("recentShows"); juce::RecentlyOpenedFilesList::clearRecentFilesNatively(); }
+    static constexpr int kRecentMax = 10;
     bool saveTo (const juce::File& f)
     {
         rack->captureStates (model);
         if (! f.replaceWithText (S (model.save()), false, false, "\n")) return false;
         currentFile = f; unsaved = false; savedVer = model.version();
+        addRecent (f);
         changed();
         return true;
     }
@@ -4853,6 +4871,21 @@ public:
         {
             m.addCommandItem (&commands, cmdNew);
             m.addCommandItem (&commands, cmdOpen);
+            {
+                // els últims xous (els que ja no hi són surten apagats)
+                juce::PopupMenu rec;
+                const auto list = ses->recentShows();
+                for (int k = 0; k < list.size(); ++k)
+                {
+                    const juce::File f (list[k]);
+                    rec.addItem (200 + k, f.getFileNameWithoutExtension() + U ("   —   ") + f.getParentDirectory().getFullPathName().replace (
+                                     juce::File::getSpecialLocation (juce::File::userHomeDirectory).getFullPathName(), "~"),
+                                 f.existsAsFile(), f == ses->currentFile);
+                }
+                if (! list.isEmpty()) rec.addSeparator();
+                rec.addItem (199, U ("Esborra la llista"), ! list.isEmpty());
+                m.addSubMenu (U ("Obre'n un de recent"), rec, ! list.isEmpty());
+            }
             m.addSeparator();
             m.addCommandItem (&commands, cmdSave);                   // (sense fitxer: com "Desa com a...")
             m.addCommandItem (&commands, cmdSaveAs);
@@ -4916,6 +4949,12 @@ public:
     void menuItemSelected (int id, int) override
     {
         Session& s = *ses;
+        if (id >= 200 && id < 200 + Session::kRecentMax)
+        {
+            const juce::File f (s.recentShows()[id - 200]);
+            if (f.existsAsFile()) askToSave ([this, f] { ses->open (f); });
+            return;
+        }
         switch (id)
         {
             case 1: askToSave ([this] { ses->newScene(); }); break;
@@ -4929,6 +4968,7 @@ public:
                                       });
                 break;
             case 3: if (s.currentFile.existsAsFile()) s.saveTo (s.currentFile); else saveAs(); break;   // (xou nou o fitxer esborrat)
+            case 199: s.clearRecent(); break;
             case 4: saveAs(); break;
             case 5: openRecordDialog (s); break;
             case 10: s.selected = s.model.addStrip (Kind::Channel, false); revealNew(); s.changed(); break;
