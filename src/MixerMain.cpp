@@ -2083,7 +2083,13 @@ private:
                 dynGr = std::max (takePeak (m->dynGr), dynGr * 0.85f);
                 gateGr = m->gateGr.load (std::memory_order_relaxed);      // (la d'ara: segueix els temps de la porta)
             }
-            repaint (meterArea.getUnion (flagArea));
+            // només el que ha canviat, cada zona per separat (la unió és gairebé tota la tira: l'escala del fader, el nom i
+            // els botons es tornarien a pintar 30 vegades per segon, i el text és el que més costa)
+            auto moved = [] (float now, float& shown, float step) { if (std::abs (now - shown) < step) return false; shown = now; return true; };
+            const bool m1 = moved (hold, shownHold, 1.0e-5f), m2 = moved (holdR, shownHoldR, 1.0e-5f);
+            if (m1 || m2) repaint (meterArea);
+            const bool f1 = moved (gateGr, shownGateGr, 0.05f), f2 = moved (dynGr, shownDynGr, 0.05f);
+            if (f1 || f2) repaint (flagArea);
         }
         void paint (juce::Graphics& g) override
         {
@@ -2158,8 +2164,14 @@ private:
                 g.drawText (dbText (posToDb (fader.getValue())), dbArea, juce::Justification::centred);
             }
         }
-        // La tira en petit: la corba d'EQ (amb els filtres) i GATE / COMP / INS
+        // La tira en petit: la corba d'EQ (amb els filtres) i GATE / COMP / INS (cada part, només si s'ha de pintar: tick hi
+        // repinta el mesurador o les caixetes, i la corba és cara de calcular)
         void paintMini (juce::Graphics& g)
+        {
+            if (g.clipRegionIntersects (eqArea)) paintMiniEq (g);
+            if (g.clipRegionIntersects (flagArea)) paintFlags (g);
+        }
+        void paintMiniEq (juce::Graphics& g)
         {
             auto& m = ses.model;
             // l'EQ (la Pro-Q 3), en biquads a 48 kHz (per dibuixar-la)
@@ -2197,6 +2209,10 @@ private:
             }
             g.setColour (any ? m32ui::eq : dimText.withAlpha (0.5f));
             g.strokePath (p, juce::PathStrokeType (1.3f));
+        }
+        void paintFlags (juce::Graphics& g)
+        {
+            auto& m = ses.model;
             auto f = flagArea.toFloat();
             const float hh = f.getHeight() / 3.0f;
             bool insOn = false;
@@ -2287,6 +2303,7 @@ private:
         std::string faderPath = "fdr";                            // buit: la tira no hi envia (fader apagat)
         juce::Rectangle<int> header, info, eqArea, flagArea, meterArea, dbArea;
         float hold = 0, holdR = 0, dynGr = 0, gateGr = 0;
+        float shownHold = 0, shownHoldR = 0, shownDynGr = 0, shownGateGr = 0;   // (els de l'últim repaint: tick)
         bool updating = false, pressed = false, dragging = false;
     };
 
@@ -2556,8 +2573,11 @@ public:
         moveBtn[0].setBounds (top.removeFromLeft (30).reduced (0, 2));
         moveBtn[1].setBounds (top.removeFromLeft (30).reduced (0, 2));
         top.removeFromLeft (14);
-        title.setBounds (top.removeFromLeft (160));
-        nameEd.setBounds (top.removeFromLeft (260).reduced (0, 3));
+        // el títol i el nom s'estrenyen si no hi cap tot (la resta de la línia fa 946 px; a 1400, sobra)
+        const int spare = std::max (0, top.getWidth() - 648);              // (el que hi ha després del nom: 308 + 340)
+        const int titleW = std::clamp (spare * 160 / 420, 70, 160), nameW = std::clamp (spare - titleW, 100, 260);
+        title.setBounds (top.removeFromLeft (titleW));
+        nameEd.setBounds (top.removeFromLeft (nameW).reduced (0, 3));
         top.removeFromLeft (6);
         colourBtn.setBounds (top.removeFromLeft (76).reduced (0, 2));
         top.removeFromLeft (4);
@@ -4196,6 +4216,29 @@ private:
 #include "ScenesWindow.h"                        // les escenes: la finestra i l'indicador de la barra (fa servir Session)
 
 // ============================================================================================================
+// Encongeix el contingut (l'escala) si la finestra és més petita que el mínim que necessita: tot hi cap, en petit (una
+// segona pantalla de 1024 x 768, o d'una altra proporció, a pantalla completa). Més gran: s'hi estira com sempre.
+// ============================================================================================================
+class FitView : public juce::Component
+{
+public:
+    FitView (juce::Component& c, int minW, int minH) : content (c), least (minW, minH) { addAndMakeVisible (c); }
+    FitView (std::unique_ptr<juce::Component> c, int minW, int minH) : FitView (*c, minW, minH) { owned = std::move (c); }
+    ~FitView() override { removeChildComponent (&content); content.setTransform ({}); }
+    juce::Component& inner() { return content; }
+    void resized() override
+    {
+        const float s = std::min ({ 1.0f, (float) getWidth() / (float) least.x, (float) getHeight() / (float) least.y });
+        content.setTransform (s < 1.0f ? juce::AffineTransform::scale (s) : juce::AffineTransform());
+        content.setBounds (0, 0, juce::roundToInt ((float) getWidth() / s), juce::roundToInt ((float) getHeight() / s));
+    }
+private:
+    juce::Component& content;
+    std::unique_ptr<juce::Component> owned;
+    juce::Point<int> least;
+};
+
+// ============================================================================================================
 // La finestra: barra (nom, xou, escena, CPU), pestanyes, botons per crear tires, i la pàgina. Cada pàgina (CANALS,
 // CANAL, E/S) pot anar en una finestra a part (clic dret a la pestanya, o Visualització): s'hi mou tal com és, i en
 // tancar-la torna aquí. Les que són a part (i on són) es recorden d'una vegada per l'altra.
@@ -4286,10 +4329,10 @@ public:
         if (on)
         {
             removeChildComponent (&p);
-            wins[k] = std::make_unique<PageWindow> (kNames[k], p, laf, [sp = juce::Component::SafePointer<MixerView> (this), k]
-                                                    { juce::MessageManager::callAsync ([sp, k] { if (sp != nullptr) sp->setApart (k, false); }); });
+            // (el mínim de cada pàgina: si la finestra és més petita, s'encongeix)
             const juce::Point<int> least[3] = { { 500, 400 }, { 1200, 650 }, { 700, 400 } };
-            wins[k]->setResizeLimits (least[k].x, least[k].y, 10000, 10000);
+            wins[k] = std::make_unique<PageWindow> (kNames[k], p, least[k], laf, [sp = juce::Component::SafePointer<MixerView> (this), k]
+                                                    { juce::MessageManager::callAsync ([sp, k] { if (sp != nullptr) sp->setApart (k, false); }); });
             if (state.isEmpty() || ! wins[k]->restoreWindowStateFromString (state))
                 wins[k]->centreWithSize (std::max (least[k].x, getWidth()), std::max (least[k].y, getHeight() - 68));
             if (keys != nullptr) wins[k]->addKeyListener (keys);
@@ -4305,7 +4348,7 @@ public:
         }
         else
         {
-            wins[k] = nullptr;                               // (la treu de la finestra, sense esborrar-la)
+            wins[k] = nullptr;                               // (la treu de la finestra, sense esborrar-la: FitView)
             addChildComponent (p);
             resized();
             setPage (k);
@@ -4378,17 +4421,18 @@ private:
             g.drawRect (w, 1.0f);
         }
     };
-    // Una pàgina en una finestra seva (la pàgina no és seva: en tancar-se, torna a MixerView)
+    // Una pàgina en una finestra seva (la pàgina no és seva: en tancar-se, torna a MixerView; FitView la hi deixa anar)
     class PageWindow : public juce::DocumentWindow
     {
     public:
-        PageWindow (const juce::String& name, Page& p, juce::LookAndFeel& lf, std::function<void()> onClose)
+        PageWindow (const juce::String& name, Page& p, juce::Point<int> least, juce::LookAndFeel& lf, std::function<void()> onClose)
             : juce::DocumentWindow (U ("Console Lab Mixer  ·  ") + name, bg, juce::DocumentWindow::allButtons), closed (std::move (onClose))
         {
             setLookAndFeel (&lf);
             setUsingNativeTitleBar (true);
-            setContentNonOwned (&p, false);
+            setContentOwned (new FitView (p, least.x, least.y), false);     // (més petita que el mínim: la pàgina, encongida)
             setResizable (true, true);
+            setResizeLimits (400, 300, 10000, 10000);
         }
         ~PageWindow() override { clearContentComponent(); setLookAndFeel (nullptr); }
         void closeButtonPressed() override { if (closed) closed(); }
@@ -5492,7 +5536,11 @@ private:
                 else saveAs (then);                                      // (xou nou: tria on)
             });
     }
-    MixerView* view() const { return window != nullptr ? dynamic_cast<MixerView*> (window->getContentComponent()) : nullptr; }
+    MixerView* view() const
+    {
+        if (auto* f = window != nullptr ? dynamic_cast<FitView*> (window->getContentComponent()) : nullptr) return dynamic_cast<MixerView*> (&f->inner());
+        return nullptr;
+    }
     void revealNew() { if (auto* v = view()) v->revealNew(); }
     // La finestra de les escenes (una sola; tab: la pestanya, -1 la que hi havia)
     void openScenes (int tab = -1)
@@ -5631,6 +5679,16 @@ private:
             v.setApart (1, false);                                          // (torna aquí, i es veu)
             snap ("mixer_a_part_tornada");
         }
+        {   // una pantalla de 1024 x 768 (a pantalla completa): la finestra, encongida perquè hi càpiga tot
+            FitView fv (v, 1200, 720);
+            fv.setSize (1024, 768);
+            v.step();
+            juce::File f = dir.getChildFile ("mixer_1024.png");
+            f.deleteFile();
+            juce::FileOutputStream out (f);
+            juce::PNGImageFormat().writeImageToStream (fv.createComponentSnapshot (fv.getLocalBounds(), true, 1.0f), out);
+        }
+        v.setSize (1400, 820);
         {
             // Escenes...: les tres pestanyes (a ESCENES, una part amb timecode i una amb un abast de tres tires)
             ScenesPanel sp (s);
@@ -6607,9 +6665,9 @@ private:
         explicit Window (Session& s) : juce::DocumentWindow ("Console Lab Mixer", m32ui::bg, juce::DocumentWindow::allButtons)
         {
             setUsingNativeTitleBar (true);
-            setContentOwned (new MixerView (s), false);
+            setContentOwned (new FitView (std::make_unique<MixerView> (s), 1200, 720), false);   // (més petita: encongida)
             setResizable (true, true);
-            setResizeLimits (1200, 720, 10000, 10000);
+            setResizeLimits (640, 400, 10000, 10000);
             centreWithSize (1400, 820);
             setVisible (true);
         }

@@ -187,6 +187,8 @@ els circuits del LA-2A i el 1176).
   finestra i, en clicar-la, la porta al davant. Si CANAL és a part, el clic al nom d'un canal a CANALS el mostra en aquella
   finestra (sense treure-li el teclat a CANALS). Tancar la finestra la torna a la principal. Les que són a part, i on són
   (també en una altra pantalla), es recorden en tornar a obrir l'app. Les dreceres de teclat hi funcionen igual.
+- **Pantalles petites:** si una finestra és més petita del que necessita (la principal i CANAL, 1200 x 720 i 1200 x 650),
+  el contingut s'encongeix perquè hi càpiga tot: una pantalla de 1024 x 768 a pantalla completa ho mostra sencer, al 85 %.
 - **L'ordre dels canals:** encén **ORDENA** a CANALS i arrossega el nom d'un canal (una línia taronja diu on anirà).
   Amb ORDENA apagat, el nom només obre el canal (no es pot desordenar per error).
   - A **TOTS**, l'ordre és lliure: pots barrejar canals, busos, mains i matrius com vulguis. Es desa amb el xou. Un
