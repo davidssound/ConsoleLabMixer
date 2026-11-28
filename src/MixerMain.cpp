@@ -153,7 +153,7 @@ public:
         };
 
         // Fils per a les tires: els nuclis menys dos (un per a l'àudio, un per a la resta), fins a 8. Quants hi
-        // treballen depèn de l'escena (updateThreads). Cada fil: temps real amb el període de la targeta, i al
+        // treballen depèn de la feina (updateThreads). Cada fil: temps real amb el període de la targeta, i al
         // workgroup d'àudio del Mac (perquè el sistema el tracti com el fil de la targeta: nuclis ràpids, a temps).
         const int hw = (int) std::thread::hardware_concurrency();
         pool = std::make_unique<mixer::TaskPool> (juce::jlimit (1, 8, hw - 2), [this] (int)
@@ -570,6 +570,8 @@ public:
     void select (int id) { selected = id; changed(); }
 
     // ---- Arxiu --------------------------------------------------------------------------------------------
+    // Hi ha canvis sense desar? (`unsaved` el posa el temporitzador: la versió compta pel canvi d'ara mateix)
+    bool hasUnsaved() const { return unsaved || model.version() != savedVer; }
     void newScene() { rack->closeEditors(); model.newScene (8); currentFile = juce::File(); selected = -1; cueSong = cueSub = -1; copyToken.clear(); savedVer = model.version(); unsaved = false; resetHistory(); changed(); }
     bool open (const juce::File& f)
     {
@@ -709,20 +711,29 @@ public:
 
     // Fils de les tires: -1 = automàtic (segons l'escena), 0 = cap (tot al fil de la targeta), n = n fils
     int threadSetting() const { return settings->getIntValue ("audioThreads", -1); }
-    void setThreadSetting (int n) { settings->setValue ("audioThreads", n); updateThreads(); }
+    void setThreadSetting (int n) { settings->setValue ("audioThreads", n); downFor = 0; updateThreads (true); }
     int maxThreads() const { return pool->workers(); }
     int activeThreads() const { return pool->active(); }
-    void updateThreads()
+    // Els fils que hi treballen (a part del de la targeta). Automàtic: segons el que costa de debò cada tira
+    // (Engine::bestThreads, amb el que s'ha mesurat); si encara no s'ha mesurat res (la targeta no sona), un fil per
+    // cada 8 unitats de feina del nivell més ample (una tira = 1, un plugin = 4 més). Per pujar, de seguida; per
+    // baixar, quan fa ~2 s que en sobren (now: sense esperar, en triar-ho al menú). Sense reiniciar res.
+    void updateThreads (bool now = false)
     {
         const int set = threadSetting();
-        // automàtic: un fil (amb el de la targeta) per cada 8 unitats de feina del nivell més ample (una tira = 1,
-        // un plugin = 4 més). Amb poques tires, menys fils van més regulars (cada nivell espera el més lent).
-        int k = set >= 0 ? set : (engine.parallelWork() + 7) / 8 - 1;
+        int cap = pool->workers(), block = 512;
         {
             const std::lock_guard<std::mutex> l (threadMutex);
-            if (workgroup) if (const auto mx = (int) workgroup.getMaxParallelThreadCount(); mx > 1) k = std::min (k, mx - 1);
+            if (workgroup) if (const auto mx = (int) workgroup.getMaxParallelThreadCount(); mx > 1) cap = std::min (cap, mx - 1);
+            if (periodMs > 0) block = (int) std::lround (periodMs * engine.sampleRate() / 1000.0);
         }
-        pool->setActive (juce::jlimit (0, pool->workers(), k));
+        if (set >= 0) { pool->setActive (juce::jlimit (0, cap, set)); return; }
+        const auto costs = engine.levelCosts();
+        const int want = juce::jlimit (0, cap, costs.empty() ? (engine.parallelWork() + 7) / 8 - 1 : mixer::Engine::bestThreads (costs, block, cap));
+        const int cur = pool->active();
+        if (want >= cur || now) { downFor = 0; downMax = 0; pool->setActive (want); return; }
+        downMax = downFor == 0 ? want : std::max (downMax, want);          // (el màxim que ha calgut mentre en sobren)
+        if (++downFor >= 4) { downFor = 0; pool->setActive (downMax); }
     }
 
 private:
@@ -794,11 +805,13 @@ private:
         }
         watchHistory();
         pollCues();
+        if (++threadTick % 15 == 0) updateThreads();                    // (cada ~0,5 s: la feina pot canviar sense pla nou)
         engine.collect();
         if (dirty && ++tick % 300 == 0) { dirty = false; saveState(); }   // (l'escena actual es desa cada ~10 s si hi ha canvis)
     }
 
     bool shot = false;
+    int threadTick = 0, downFor = 0, downMax = 0;   // (updateThreads: cada quan, i quantes vegades seguides en sobren)
     std::mutex threadMutex;                          // (workgroup i periodMs: el fil de la targeta els escriu, els fils els llegeixen)
     juce::AudioWorkgroup workgroup;
     double periodMs = 0.0;
@@ -4477,7 +4490,7 @@ public:
             m.addItem (21, U ("Llista de plugins..."));
             juce::PopupMenu th;
             const int set = ses->threadSetting();
-            th.addItem (30, U ("Automàtic (segons el xou: ara ") + juce::String (ses->activeThreads()) + ")", true, set < 0);
+            th.addItem (30, U ("Automàtic (segons la feina: ara ") + juce::String (ses->activeThreads()) + ")", true, set < 0);
             th.addItem (31, U ("Cap (tot al fil de la targeta)"), true, set == 0);
             for (int n : { 1, 2, 4, 6, 8 })
                 if (n <= ses->maxThreads()) th.addItem (31 + n, juce::String (n), true, set == n);
@@ -4490,11 +4503,15 @@ public:
         Session& s = *ses;
         switch (id)
         {
-            case 1: s.newScene(); break;
+            case 1: askToSave ([this] { ses->newScene(); }); break;
             case 2:
                 chooser = std::make_unique<juce::FileChooser> (U ("Obre un xou"), s.currentFile.existsAsFile() ? s.currentFile.getParentDirectory() : juce::File(), "*.clmix;*.json");
                 chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                                      [this] (const juce::FileChooser& fc) { if (fc.getResult().existsAsFile()) ses->open (fc.getResult()); });
+                                      [this] (const juce::FileChooser& fc)
+                                      {
+                                          const auto f = fc.getResult();
+                                          if (f.existsAsFile()) askToSave ([this, f] { ses->open (f); });
+                                      });
                 break;
             case 3: if (s.currentFile.existsAsFile()) s.saveTo (s.currentFile); else saveAs(); break;   // (xou nou o fitxer esborrat)
             case 4: saveAs(); break;
@@ -4551,12 +4568,38 @@ public:
     }
 
 private:
-    void saveAs()
+    // then: el que es fa si es desa bé (si es cancel·la el diàleg, res)
+    void saveAs (std::function<void()> then = {})
     {
         Session& s = *ses;
         chooser = std::make_unique<juce::FileChooser> (U ("Desa el xou"), s.currentFile.existsAsFile() ? s.currentFile : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("xou.clmix"), "*.clmix");
         chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
-                              [this] (const juce::FileChooser& fc) { auto f = fc.getResult(); if (f != juce::File()) ses->saveTo (f.withFileExtension (".clmix")); });
+                              [this, then] (const juce::FileChooser& fc)
+                              {
+                                  auto f = fc.getResult();
+                                  if (f != juce::File() && ses->saveTo (f.withFileExtension (".clmix")) && then) then();
+                              });
+    }
+    // Abans de canviar de xou (nou o obrir-ne un): si hi ha canvis sense desar, pregunta què se'n fa.
+    void askToSave (std::function<void()> then)
+    {
+        Session& s = *ses;
+        if (! s.hasUnsaved()) { then(); return; }
+        const auto name = s.currentFile.existsAsFile() ? U ("\"") + s.currentFile.getFileNameWithoutExtension() + U ("\"") : U ("El xou d'ara");
+        juce::AlertWindow::showAsync (juce::MessageBoxOptions::makeOptionsYesNoCancel (juce::MessageBoxIconType::QuestionIcon, U ("Canvis sense desar"),
+                                          name + U (" té canvis sense desar. Els vols desar abans de continuar?"),
+                                          U ("Desa"), U ("No desis"), U ("Cancel·la")),
+            [this, then] (int r)
+            {
+                if (r == 2) { then(); return; }                          // no desis: es perden
+                if (r != 1) return;                                      // cancel·la: no es fa res
+                if (ses->currentFile.existsAsFile())
+                {
+                    if (ses->saveTo (ses->currentFile)) then();
+                    else juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("Desa"), U ("No s'ha pogut desar el xou."));
+                }
+                else saveAs (then);                                      // (xou nou: tria on)
+            });
     }
     void revealNew() { if (window != nullptr) if (auto* v = dynamic_cast<MixerView*> (window->getContentComponent())) v->revealNew(); }
     // La finestra de les escenes (una sola; tab: la pestanya, -1 la que hi havia)

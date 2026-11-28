@@ -155,9 +155,11 @@ els circuits del LA-2A i el 1176).
 - **Tots els nuclis:** els canals que no depenen l'un de l'altre es calculen alhora en diversos fils. 128 canals amb
   GATE i COMP a 96 kHz: ~12 % amb 8 fils (en un sol fil serien ~50 %). Els fils van en temps real, amb el període de
   la targeta, i units al *workgroup* d'àudio del Mac (el sistema els tracta com el fil de la targeta). Quants hi
-  treballen depèn del xou (**Configuració → Fils de càlcul**: Automàtic, cap o un nombre fix): amb poques tires i
-  buffers petits, menys fils van més regulars (amb 96 kHz / 64 mostres, el BUFFER passa de saltar entre el 30 i el
-  150 % a quedar-se al voltant del 30 %).
+  treballen ho diu **Configuració → Fils de càlcul**: Automàtic, cap o un nombre fix (s'aplica a l'acte, sense
+  reiniciar). En **Automàtic** es mesura el que costa de debò cada tira (un plugin pesat compta més que un de
+  lleuger) i es posa el mínim de fils que dona gairebé el millor temps: puja de seguida si cal i baixa quan fa ~2 s que
+  en sobren. Amb poques tires i buffers petits, menys fils van més regulars (amb 96 kHz / 64 mostres, el BUFFER passa
+  de saltar entre el 30 i el 150 % a quedar-se al voltant del 30 %).
 - L'aspecte és el de la WING: pàgines **CANALS** (mini-EQ, GATE / COMP / INS amb la reducció, pan, mute, fader i
   mesuradors; clic al nom: el canal), **CANAL** (ENTRADA, GATE i DINÀMICA amb la corba, EQ amb el gràfic, ENVIAMENTS,
   INSERTS i el fader) i **E/S**. La barra de reducció del GATE ensenya la reducció d'ara (segueix l'atac, el hold i
@@ -181,7 +183,8 @@ els circuits del LA-2A i el 1176).
   xou o fer-ne un de nou esborra la història.
 - **El xou** `.clmix` (JSON): Arxiu → Xou nou (⌘N), Obre (⌘O), Desa (⌘S), Desa com a (⇧⌘S) (si el xou encara no té
   fitxer, Desa pregunta on, com Desa com a). És tota la taula i, a dins, les escenes. El xou actual es desa sol i es
-  torna a obrir en engegar. (Abans, el fitxer es deia "escena"; els d'abans s'obren igual.)
+  torna a obrir en engegar. Si el xou té canvis sense desar, Xou nou i Obre pregunten abans: Desa, No desis o
+  Cancel·la. (Abans, el fitxer es deia "escena"; els d'abans s'obren igual.)
 - **Escenes** (menú **Escenes**, ⌘E; o clic a l'indicador ESCENA / TC de la barra de dalt). El xou té **escenes** (les
   cançons) i cada escena, **parts** (les sub-escenes: les parts de la cançó). Cada part és una foto de la taula amb:
   - el seu **abast** (què crida): una graella de tires × paràmetres (ENTRADA: trim, fase, LC / HC; GATE; EQ; DINÀMICA;

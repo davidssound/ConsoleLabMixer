@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <map>
 #include <memory>
@@ -58,6 +59,7 @@ public:
         std::atomic<float> inL { 0 }, inR { 0 };       // després del guany d'entrada (el nivell que veuen GATE i COMP)
         std::atomic<float> preL { 0 }, preR { 0 }, postL { 0 }, postR { 0 }, gateGr { 0 }, dynGr { 0 };   // GR en dB (positiu)
         std::array<std::atomic<float>, pq::kMaxBands> eqDyn {};   // la variació d'ara (dB) de cada banda dinàmica de l'EQ
+        std::atomic<float> cost { -1 };               // el que costa la tira: ns per mostra, mitjana (-1: encara no)
     };
     static constexpr int kGateMeter = 32;
 
@@ -173,6 +175,9 @@ public:
         p->levels.assign ((size_t) maxLevel + 1, {});
         for (int i : order) p->levels[(size_t) level[(size_t) i]].push_back (i);
         int widest = 0;
+        levelIds.assign (p->levels.size(), {});
+        for (size_t l = 0; l < p->levels.size(); ++l)
+            for (int i : p->levels[l]) levelIds[l].push_back (st.strips[(size_t) i].id);
         for (const auto& lv : p->levels)
         {
             int u = 0;
@@ -325,6 +330,57 @@ public:
     // (fil de missatges) La feina del nivell més ample del graf de l'últim pla: una tira = 1, un plugin = 4 més.
     // L'app en treu quants fils hi posa (TaskPool::setActive).
     int parallelWork() const { return work; }
+
+    // ---- Quants fils, segons el que costa cada tira de debò -----------------------------------------------------
+    // Cada tira es mesura al fil d'àudio (Meters::cost: el temps de runStrip, sense la reconfiguració). Amb això, la
+    // feina de cada nivell: el que costa cada tira (ns per mostra). Les que encara no s'han mesurat (acaben d'entrar)
+    // compten com la mitjana de les mesurades; si no n'hi ha cap de mesurada, torna buit.
+    std::vector<std::vector<float>> levelCosts() const
+    {
+        std::vector<std::vector<float>> c (levelIds.size());
+        double sum = 0; int n = 0;
+        for (size_t l = 0; l < levelIds.size(); ++l)
+            for (int id : levelIds[l])
+            {
+                auto it = reg.strips.find (id);
+                const float v = it != reg.strips.end() && it->second.meters != nullptr ? it->second.meters->cost.load (std::memory_order_relaxed) : -1.0f;
+                c[l].push_back (v);
+                if (v >= 0) { sum += v; ++n; }
+            }
+        if (n == 0) return {};
+        for (auto& lv : c) for (auto& v : lv) if (v < 0) v = (float) (sum / n);
+        return c;
+    }
+    // Els fils de més (a part del que crida) que convenen per a aquesta feina, de 0 a maxExtra. block: mostres per bloc.
+    // Cada nivell es reparteix com ho fa TaskPool (cada fil agafa la tira següent quan acaba l'anterior) i cada fil de
+    // més hi suma kThreadNs (despertar-lo, esperar-lo i el risc que el sistema el desperti tard): un fil de més només
+    // val la pena si li toca prou feina. (4 us: amb 96 kHz / 64 i 22 tires amb 4 plugins surten 4 fils de més, els
+    // que hi anaven millor a la mesura.) Es tria el mínim de fils que queda a menys d'un kSlack del millor temps.
+    static constexpr double kThreadNs = 4000.0, kSlack = 0.10;
+    static int bestThreads (const std::vector<std::vector<float>>& costs, int block, int maxExtra)
+    {
+        if (costs.empty() || maxExtra <= 0) return 0;
+        const int len = std::clamp (block, 1, kChunk);
+        auto timeWith = [&] (int extra)
+        {
+            double t = 0;
+            std::array<double, 64> busy {};
+            const int w = std::min (extra + 1, (int) busy.size());
+            for (const auto& lv : costs)
+            {
+                if (lv.size() <= 1 || extra == 0) { for (float v : lv) t += (double) v * len; continue; }   // (sèrie)
+                std::fill (busy.begin(), busy.begin() + w, 0.0);
+                for (float v : lv) *std::min_element (busy.begin(), busy.begin() + w) += (double) v * len;
+                t += *std::max_element (busy.begin(), busy.begin() + w) + kThreadNs * extra;
+            }
+            return t;
+        };
+        std::vector<double> t ((size_t) maxExtra + 1);
+        for (int k = 0; k <= maxExtra; ++k) t[(size_t) k] = timeWith (k);
+        const double best = *std::min_element (t.begin(), t.end());
+        for (int k = 0; k <= maxExtra; ++k) if (t[(size_t) k] <= best * (1.0 + kSlack)) return k;
+        return maxExtra;
+    }
     const Meters& monitorMeters() const { return monMeter; }  // el monitor: postL / postR (fil de missatges: takePeak)
     Meters& monitorMeters() { return monMeter; }
 
@@ -781,6 +837,7 @@ private:
         StripDsp& d = *ps.dsp;
         const StripCfg& c = *ps.cfg;
         if (d.applied != ps.ver) { d.apply (c, p.fs); d.applied = ps.ver; }
+        const auto t0 = std::chrono::steady_clock::now();
         const int len = x.len;
         float* L = d.inL.data();
         float* R = d.stereo ? d.inR.data() : nullptr;
@@ -800,6 +857,10 @@ private:
         const bool rt = c.id == x.rtaId;
         d.run (c, len, *ps.meters, p.fade, rt ? &rta : nullptr, x.rtaPost);
         if (rt) rtaBlocks.fetch_add (1, std::memory_order_release);
+        // el que ha costat (ns per mostra): una mitjana d'uns 50 trossos (la tira la fa un sol fil cada vegada)
+        const float v = (float) std::chrono::duration<double, std::nano> (std::chrono::steady_clock::now() - t0).count() / (float) len;
+        const float old = ps.meters->cost.load (std::memory_order_relaxed);
+        ps.meters->cost.store (old < 0 ? v : old + 0.02f * (v - old), std::memory_order_relaxed);
     }
 
     // Suma a L / R (R = nullptr: mono) el que arriba per aquestes arestes (retardat i amb rampa)
@@ -867,6 +928,7 @@ private:
     std::atomic<bool> sinkBusy { false };              // (el fil d'àudio hi escriu ara)
     MonDsp mon;                                        // (fil d'àudio)
     int work = 0;                                      // (fil de missatges)
+    std::vector<std::vector<int>> levelIds;            // (fil de missatges) els nivells de l'últim pla, amb els ids
     Meters monMeter;
 
     std::atomic<double> fs { 48000.0 };

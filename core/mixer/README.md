@@ -204,8 +204,14 @@ tira, apagat).
   constant de temps: al cap de l'ATTACK queda la reducció · e^-1). No és el temps d'obrir-se del tot (que és unes 4
   vegades més). Prova: "GATE / EXP ATTACK ... recupera dos terços" (el processador és del nucli, `GateProc`).
 - Rendiment (Apple Silicon, 128 canals amb GATE i COMP, 16 busos, 96 kHz, buffer 512): ~50 % en un fil, ~12 % amb 8.
-- **Fils actius** (`TaskPool::setActive`): l'app en posa segons la feina del nivell més ample (`Engine::parallelWork`:
-  una tira = 1, un plugin = 4 més; un fil per cada 8). Amb buffers petits, cada nivell del graf espera el fil més lent:
+- **Fils actius** (`TaskPool::setActive`): en automàtic, l'app en posa segons el que costa de debò cada tira. El fil
+  d'àudio mesura cada `runStrip` (sense la reconfiguració) i en guarda la mitjana a `Meters::cost` (ns per mostra;
+  cada tira l'escriu només ella). `Engine::levelCosts()` ho dona per nivells i `Engine::bestThreads` simula cada
+  nivell repartit com ho fa `TaskPool` (cada fil agafa la tira següent) amb 0, 1, 2… fils de més, sumant-hi
+  `kThreadNs` (4 us) per fil de més i nivell, i tria el mínim que queda a menys d'un 10 % del millor temps. Una tira
+  molt cara va sola en un fil (no serveix de res posar-n'hi més). Sense res mesurat (la targeta no sona), com abans:
+  `parallelWork` (una tira = 1, un plugin = 4 més; un fil per cada 8). L'app ho recalcula cada ~0,5 s i a cada pla:
+  puja de seguida, baixa quan fa ~2 s que en sobren. Amb buffers petits, cada nivell del graf espera el fil més lent:
   un fil de més és una ocasió més que el sistema el desperti tard. Els fils giren esperant feina el 35 % del període
   (`setSpin`, fins a 300 us) i després dormen. `refreshThreads` torna a cridar `onSetup` a cada fil: l'app hi posa
   el temps real (`THREAD_TIME_CONSTRAINT_POLICY` amb el període de la targeta) i l'uneix al workgroup de la targeta.

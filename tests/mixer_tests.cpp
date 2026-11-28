@@ -1513,6 +1513,20 @@ int main()
         CHECK (diff2 == 0.0 && setups.load() > 4 && pool2.active() == 4 && m.state().strips.size() > 0 && q.parallelWork() == 48,
                "canviar quants fils hi treballen (0-4) mentre sona: igual bit a bit; refreshThreads torna a preparar els fils (%d vegades); feina del nivell més ample = %d",
                setups.load(), q.parallelWork());
+        // el que costa cada tira, mesurat mentre sona, i els fils que en surten (automàtic)
+        const auto costs = q.levelCosts();
+        size_t nc = 0; bool measured = true;
+        for (const auto& lv : costs) for (float v : lv) { ++nc; measured = measured && v > 0; }
+        CHECK (nc == m.state().strips.size() && measured,
+               "el cost de cada tira es mesura mentre sona (%d tires en %d nivells)", (int) nc, (int) costs.size());
+        const std::vector<std::vector<float>> cheap (1, std::vector<float> (48, 100.0f));
+        std::vector<std::vector<float>> heavy (1, std::vector<float> (48, 100.0f));
+        heavy[0][0] = 10000.0f;                                        // (un plugin que costa com 100 canals)
+        const std::vector<std::vector<float>> few (1, std::vector<float> (8, 10.0f));
+        const int kc = Engine::bestThreads (cheap, 512, 7), kh = Engine::bestThreads (heavy, 512, 7), kf = Engine::bestThreads (few, 64, 7);
+        CHECK (kc == 7 && kh == 1 && kf == 0 && Engine::bestThreads ({}, 512, 7) == 0,
+               "fils automàtics: 48 tires iguals, %d de més; una tira molt cara i 47 de barates, %d (la cara va sola, la resta en un altre); 8 tires lleugeres, %d",
+               kc, kh, kf);
     }
 
     std::printf ("--- Canvis mentre sona (fils) ---\n");
