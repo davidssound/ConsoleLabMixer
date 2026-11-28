@@ -8,6 +8,7 @@
 #include "proq3_dyn_refs.h"                 // i amb bandes dinàmiques (tools/proq3/dinamica.py)
 #include "mixer/FxInsert.h"
 #include "mixer/Scenes.h"
+#include "../ui/AudioBlockLoad.h"      // els talls que se senten (el mesurador de CPU)
 #include "../fxkit/dyn/spltd/spl_transient_designer.cpp"   // l'original del David (per comparar SplTdCircuit)
 #include <chrono>
 #include <cmath>
@@ -1928,6 +1929,32 @@ int main()
         // moure i esborrar
         CHECK (scenes::moveSong (m, 0, 1) && scenes::songName (m, 1) == "Cançó 1" && scenes::moveSub (m, 0, 0, 1) && scenes::subName (m, 0, 0) == "Pont"
                && scenes::removeSub (m, 0, 0) && scenes::subCount (m, 0) == 1 && scenes::removeSong (m, 2) && scenes::count (m) == 2, "moure i esborrar escenes i sub-escenes");
+    }
+
+    std::printf ("--- Els talls que se senten (AudioBlockLoad) ---\n");
+    {
+        // 48 kHz, blocs de 64: l'hora de cada bloc (ns) avança el que duren les seves mostres
+        const double fs = 48000.0;
+        auto ns = [&] (double samples) { return (uint64_t) std::llround (1.0e12 + samples * 1.0e9 / fs); };
+        AudioBlockLoad b;
+        double pos = 0.0;
+        auto block = [&] (int n) { const uint64_t t = ns (pos); b.timeline (&t, n, fs); pos += n; };
+        for (int k = 0; k < 1000; ++k) block (64);
+        CHECK (b.audible == 0 && b.small == 0, "seguit (1000 blocs): cap tall");
+        pos += 64; block (64);
+        CHECK (b.audible == 1 && b.lastLost == 64 && b.small == 0, "un bloc que no ha sonat: un tall de 64 mostres");
+        pos += 1; block (64); pos -= 2; block (64);
+        CHECK (b.audible == 1 && b.small == 2, "salts d'una i dues mostres: no compten (small: %d)", b.small.load());
+        pos += 3; block (64);
+        CHECK (b.audible == 2 && b.lastLost == 3 && b.maxLost == 64, "tres mostres: ja compta");
+        // un buffer de la targeta en dos trossos (JUCE només dona l'hora al primer)
+        for (int k = 0; k < 10; ++k) { block (32); b.timeline (nullptr, 32, fs); pos += 32; }
+        CHECK (b.audible == 2, "en trossos: cap tall");
+        // la targeta torna a començar (una altra hora): no es compara
+        b.fresh = true; pos += 100000; block (64); block (64);
+        CHECK (b.audible == 2, "en tornar a començar no és un tall");
+        b.clearTalls();
+        CHECK (b.audible == 0 && b.small == 0 && b.maxLost == 0, "clic: a zero");
     }
 
     std::printf ("--- Rendiment (informatiu) ---\n");

@@ -86,17 +86,31 @@ std::vector<Device> list()
 
 bool exists() { return find (kUid) != kAudioObjectUnknown; }
 
-void destroy()
+std::vector<std::string> order (const char* aggUid)
 {
-    const AudioObjectID id = find (kUid);
+    const AudioObjectID agg = find (aggUid);
+    if (agg == kAudioObjectUnknown) return {};
+    const auto a = addr (kAudioAggregateDevicePropertyActiveSubDeviceList);
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize (agg, &a, 0, nullptr, &size) != noErr || size == 0) return {};
+    std::vector<AudioObjectID> ids (size / sizeof (AudioObjectID));
+    if (AudioObjectGetPropertyData (agg, &a, 0, nullptr, &size, ids.data()) != noErr) return {};
+    std::vector<std::string> out;
+    for (auto id : ids) out.push_back (stringProp (id, kAudioDevicePropertyDeviceUID));
+    return out;
+}
+
+void destroy (const char* aggUid)
+{
+    const AudioObjectID id = find (aggUid);
     if (id != kAudioObjectUnknown) { AudioHardwareDestroyAggregateDevice (id); settle (0.1); }
 }
 
-bool create (const std::vector<std::string>& uids, const std::string& clock, std::string& err)
+bool create (const std::vector<std::string>& uids, const std::string& clock, std::string& err, const char* aggUid)
 {
     if (uids.size() < 2) { err = "Calen dues targetes o més."; return false; }
     for (const auto& u : uids) if (find (u) == kAudioObjectUnknown) { err = "No hi ha la targeta " + u + "."; return false; }
-    destroy();
+    destroy (aggUid);
     const std::string main = std::find (uids.begin(), uids.end(), clock) != uids.end() ? clock : uids.front();
 
     CFMutableArrayRef subs = CFArrayCreateMutable (kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
@@ -112,7 +126,7 @@ bool create (const std::vector<std::string>& uids, const std::string& clock, std
         CFRelease (dn); CFRelease (su); CFRelease (sd);
     }
     CFMutableDictionaryRef desc = CFDictionaryCreateMutable (kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFStringRef name = cf (kName), uid = cf (kUid), mainUid = cf (main);
+    CFStringRef name = cf (aggUid == std::string (kUid) ? kName : kTestName), uid = cf (aggUid), mainUid = cf (main);
     const int one = 1, zero = 0;
     CFNumberRef yes = CFNumberCreate (kCFAllocatorDefault, kCFNumberIntType, &one), no = CFNumberCreate (kCFAllocatorDefault, kCFNumberIntType, &zero);
     CFDictionarySetValue (desc, CFSTR (kAudioAggregateDeviceNameKey), name);
@@ -129,7 +143,7 @@ bool create (const std::vector<std::string>& uids, const std::string& clock, std
     for (int i = 0; i < 20 && channels (agg, kAudioObjectPropertyScopeInput) + channels (agg, kAudioObjectPropertyScopeOutput) == 0; ++i) settle (0.05);
     if (channels (agg, kAudioObjectPropertyScopeInput) + channels (agg, kAudioObjectPropertyScopeOutput) == 0)
     {
-        destroy();
+        destroy (aggUid);
         err = "L'agregat ha sortit sense canals.";
         return false;
     }
@@ -142,9 +156,10 @@ bool create (const std::vector<std::string>& uids, const std::string& clock, std
 
 namespace multicard {
 std::vector<Device> list() { return {}; }
-bool create (const std::vector<std::string>&, const std::string&, std::string& err) { err = "Només al Mac."; return false; }
-void destroy() {}
+bool create (const std::vector<std::string>&, const std::string&, std::string& err, const char*) { err = "Només al Mac."; return false; }
+void destroy (const char*) {}
 bool exists() { return false; }
+std::vector<std::string> order (const char*) { return {}; }
 } // namespace multicard
 
 #endif

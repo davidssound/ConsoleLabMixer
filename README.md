@@ -239,8 +239,10 @@ els circuits del LA-2A i el 1176).
 - **Diverses targetes de so a la vegada:** Configuració → Targetes de so... A dalt, marca les que han de sonar juntes
   i tria quina fa de **rellotge**; **FES-LES SONAR JUNTES**. L'app en fa un dispositiu agregat de CoreAudio (privat:
   només el veu ella; com els d'Audio MIDI Setup), on les altres corregeixen la deriva respecte al rellotge (millor si
-  van sincronitzades per word clock o ADAT). Les entrades i les sortides van seguides, en l'ordre de la llista (el
-  diàleg diu quines són de cada targeta: "BlackHole: IN 1-64", "Micròfon: IN 65"...). Es recorda: en engegar, es torna
+  van sincronitzades per word clock o ADAT). Les entrades i les sortides van seguides, en l'**ordre en què les marques**
+  (cada marcada porta el número davant; per canviar l'ordre, desmarca-les i torna-les a marcar). El rellotge no hi
+  compta: BlackHole i després la UMC, amb la UMC de rellotge, dona BlackHole a IN 1-64 i la UMC a IN 65-68. El diàleg
+  diu quines són de cada targeta abans de fer-ho ("BlackHole: IN 1-64", "UMC: IN 65-68"...). Es recorda: en engegar, es torna
   a fer. **UNA SOLA TARGETA** hi torna (la del rellotge). A sota, el selector de sempre (buffer, freqüència, canals).
   Només al Mac.
 - **Gravar:** el botó **● GRAVA** de la barra de dalt (o Arxiu → Grava, ⌘R) comença i para; gravant, és vermell i diu
@@ -263,7 +265,17 @@ els circuits del LA-2A i el 1176).
   veu des d'aquí.
   `"Console Lab Mixer" --latency-info` diu la de la targeta de la configuració.
 - **CPU** a la barra de dalt: ÀUDIO (de mitjana), BUFFER (el bloc més lent: al 100 % hi ha un tall), INTERF. (la
-  interfície) i els talls.
+  interfície) i els **talls que se senten**. Cada bloc porta l'hora de la targeta: si entre dos blocs avança més del
+  que duren les mostres, n'hi ha que no han sonat. Compten els de 3 mostres o més (quan la targeta arriba tard, és un
+  buffer sencer o més); els salts d'una o dues mostres (la targeta que ajusta el rellotge, sobretot en un agregat) no
+  se senten i no compten. Deixant-hi el ratolí a sobre: l'últim tall i el més llarg (en mostres), els salts petits i
+  els avisos del controlador (xruns). Clic: a zero (`ui/AudioBlockLoad.h`).
+  - **Entrada i sortida a targetes diferents** (p. ex. BlackHole d'entrada i una UMC de sortida): JUCE les uneix amb un
+    coixí d'un sol buffer, i cada una va amb el seu rellotge. Patina molt abans del 100 %: amb 64 mostres, un sol bloc
+    al 50 % (en cridar una escena, o el DAW que treballa) ja fa talls, i al 70 % s'hi pot quedar enganxat (milers en
+    10 s). Aquests talls no surten a l'hora dels blocs: el mesurador compta els avisos del controlador, i el text
+    d'ajuda (i Configuració → Targetes de so) diu com treure'ls: fer-ne un agregat (**Diverses targetes a la
+    vegada**), amb la de sortida de rellotge. Amb l'agregat, la mateixa punta del 50 % no fa cap tall.
 - Els textos d'ajuda (deixant el ratolí sobre un botó) ara surten: abans l'app no en mostrava cap.
 
 ## Compilar
@@ -296,8 +308,16 @@ L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre 
   la finestra d'un plugin amb la barra (no obre la targeta ni desa res).
 - `"Console Lab Mixer" --record-test`: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, pel mateix camí
   que el botó GRAVA, i llegeix els WAV (canals, mostres, format, nivell).
-- `"Console Lab Mixer" --multicard-test`: fa un agregat amb les dues primeres targetes del Mac, l'obre (sense tocar la
-  configuració), mira que hi hagi tots els canals i que soni, i el treu.
+- `"Console Lab Mixer" --multicard-test`: fa un agregat amb la primera targeta del Mac i una altra a la mateixa
+  freqüència, l'obre (sense tocar la configuració), mira que hi hagi tots els canals i que soni, i el treu. També mira
+  que l'ordre dels canals sigui el de la llista i no el del rellotge (la segona primer, amb la primera de rellotge).
+  L'agregat de les proves té un altre nom (`multicard::kTestUid`): es poden passar amb l'app oberta.
+- `"Console Lab Mixer" --talls-test [segons] [carrega=%] [punta=%] [agregat]`: obre la targeta de la configuració (sense
+  el mesclador: surt silenci) i compta els talls: els avisos del controlador i els que se senten (com el mesurador).
+  `carrega`: cada bloc gasta aquest tant del buffer; `punta`: un bloc cada segon en gasta aquest altre (com en cridar
+  una escena); `agregat`: si l'entrada i la sortida són targetes diferents, ho torna a provar amb un agregat de les dues
+  (la de sortida, de rellotge). P. ex. `--talls-test 10 carrega=30 punta=50 agregat`. Si l'app és oberta i fa servir
+  les mateixes targetes, totes dues hi treballen alhora: per a una mesura neta, tanca-la.
 - `"Console Lab Mixer" --scan-test [VST3|AU]`: la cerca de plugins sencera, amb una llista nova en una carpeta temporal
   (no toca la de l'app); escriu el registre i surt.
 - `"Console Lab Mixer" --check-open [text] [quants]`: obre els plugins de la llista de l'app que contenen el text (els
@@ -324,7 +344,7 @@ tools/actualitza_nucli.sh ../M32Emu       # copia els fitxers de tools/nucli.txt
 ```
 
 i després compilar i passar les proves. `ui/Graphs.*`, `ui/WingLook.h`, `ui/M32LookAndFeel.h` i
-`ui/CpuMeter.h` també vénen de M32Emu, però ja són del projecte (no les actualitza l'script).
+`ui/CpuMeter.h` (amb `ui/AudioBlockLoad.h`) també vénen de M32Emu, però ja són del projecte (no les actualitza l'script).
 
 ## Estructura
 

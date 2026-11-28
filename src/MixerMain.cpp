@@ -423,13 +423,13 @@ public:
         for (const auto& t : juce::StringArray::fromLines (s)) if (t.trim().isNotEmpty()) v.push_back (t.trim().toStdString());
         return v;
     }
-    // Obre a dm l'agregat (ja fet). Torna l'error ("": bé)
-    static juce::String openAggregate (juce::AudioDeviceManager& d)
+    // Obre a dm l'agregat (ja fet; name: el de les proves, multicard::kTestName). Torna l'error ("": bé)
+    static juce::String openAggregate (juce::AudioDeviceManager& d, const char* name = multicard::kName)
     {
         if (d.getCurrentAudioDeviceType() != "CoreAudio") d.setCurrentAudioDeviceType ("CoreAudio", true);
         for (auto* t : d.getAvailableDeviceTypes()) if (t->getTypeName() == "CoreAudio") t->scanForDevices();
         auto setup = d.getAudioDeviceSetup();
-        setup.inputDeviceName = setup.outputDeviceName = multicard::kName;
+        setup.inputDeviceName = setup.outputDeviceName = name;
         setup.useDefaultInputChannels = setup.useDefaultOutputChannels = true;
         return d.setAudioDeviceSetup (setup, true);
     }
@@ -599,6 +599,7 @@ public:
         physIns = nIn; physOuts = nOut;
         newRate = dev->getCurrentSampleRate() > 0 ? dev->getCurrentSampleRate() : 48000.0;
         ltc.prepare (newRate.load());
+        blockLoad.fresh = true;                       // (l'hora dels blocs torna a començar)
         needPrepare = true;                           // (el pla nou es fa al fil de missatges)
         // els fils de les tires: el període d'aquesta targeta, el seu workgroup, i quanta estona giren (un 35 % del
         // període, fins a 300 us: si giren més, se'ls acaba el temps de temps real i el sistema els fa esperar)
@@ -613,9 +614,10 @@ public:
     }
     void audioDeviceStopped() override {}
     void audioDeviceIOCallbackWithContext (const float* const* input, int numInputChannels, float* const* output, int numOutputChannels,
-                                           int numSamples, const juce::AudioIODeviceCallbackContext&) override
+                                           int numSamples, const juce::AudioIODeviceCallbackContext& context) override
     {
         const juce::int64 t0 = juce::Time::getHighResolutionTicks();
+        blockLoad.timeline (context.hostTimeNs, numSamples, newRate.load (std::memory_order_relaxed));   // (els talls que se senten)
         juce::ScopedNoDenormals noDenormals;
         std::fill (inPtr.begin(), inPtr.end(), nullptr);
         std::fill (outPtr.begin(), outPtr.end(), nullptr);
@@ -3794,8 +3796,9 @@ public:
         title.setFont (font (14.0f, true));
         title.setColour (juce::Label::textColourId, text);
         addAndMakeVisible (title);
-        help.setText (U ("Marca les targetes que han de sonar juntes. Les entrades i les sortides van seguides, en aquest ordre. "
-                         "Una fa de rellotge; les altres hi corregeixen la deriva (millor si van sincronitzades per word clock o ADAT)."),
+        help.setText (U ("Marca les targetes que han de sonar juntes. Les entrades i les sortides van seguides, en l'ordre en què les "
+                         "marques (el número; per canviar-lo, desmarca-les i torna-les a marcar). Una fa de rellotge; les altres hi "
+                         "corregeixen la deriva (millor si van sincronitzades per word clock o ADAT)."),
                       juce::dontSendNotification);
         help.setFont (font (11.0f));
         help.setColour (juce::Label::textColourId, dimText);
@@ -3837,7 +3840,7 @@ public:
     {
         auto a = getLocalBounds().reduced (12, 10);
         title.setBounds (a.removeFromTop (20));
-        help.setBounds (a.removeFromTop (30));
+        help.setBounds (a.removeFromTop (44));
         a.removeFromTop (4);
         for (auto& t : toggles) t->setBounds (a.removeFromTop (22));
         a.removeFromTop (6);
@@ -3852,25 +3855,45 @@ public:
         row.removeFromLeft (8);
         singleBtn.setBounds (row.removeFromLeft (150).reduced (0, 1));
         a.removeFromTop (4);
-        info.setBounds (a.removeFromTop (64));
+        info.setBounds (a.removeFromTop (100));
         a.removeFromTop (12);
         selector.setBounds (a);
     }
-    int idealHeight() const { return 10 + 20 + 30 + 4 + 22 * (int) toggles.size() + 6 + 26 + 6 + 28 + 4 + 64 + 12 + 440 + 10; }
+    int idealHeight() const { return 10 + 20 + 44 + 4 + 22 * (int) toggles.size() + 6 + 26 + 6 + 28 + 4 + 100 + 12 + 440 + 10; }
 
 private:
     void changeListenerCallback (juce::ChangeBroadcaster*) override { updateInfo(); }
-    std::vector<std::string> checked() const
+    // Les marcades, en l'ordre en què s'han marcat (el de l'agregat: les entrades i les sortides van seguides així)
+    std::vector<std::string> checked() const { return order; }
+    // (clic a una targeta) entra al final de l'ordre, o en surt
+    void toggled (size_t k)
     {
-        std::vector<std::string> v;
-        for (size_t k = 0; k < toggles.size(); ++k) if (toggles[k]->getToggleState()) v.push_back (devs[k].uid);
-        return v;
+        const std::string& uid = devs[k].uid;
+        order.erase (std::remove (order.begin(), order.end(), uid), order.end());
+        if (toggles[k]->getToggleState()) order.push_back (uid);
+        relabel();
+        fillClock();
+        updateInfo();
+    }
+    // El número de cada marcada davant del nom
+    void relabel()
+    {
+        for (size_t k = 0; k < toggles.size(); ++k)
+        {
+            const auto it = std::find (order.begin(), order.end(), devs[k].uid);
+            toggles[k]->setButtonText (it != order.end() ? juce::String ((int) (it - order.begin()) + 1) + U ("  ·  ") + lines[k] : lines[k]);
+        }
     }
     void rebuild()
     {
         for (auto& t : toggles) removeChildComponent (t.get());
         toggles.clear();
+        lines.clear();
         devs = multicard::list();
+        // l'ordre: el de l'agregat d'ara (les que encara hi són)
+        order.clear();
+        for (const auto& c : ses.cards)
+            if (std::any_of (devs.begin(), devs.end(), [&] (const multicard::Device& d) { return d.uid == c; })) order.push_back (c);
         for (const auto& d : devs)
         {
             juce::String line = S (d.name) + "   ";
@@ -3878,11 +3901,13 @@ private:
             if (d.outs > 0) line << "OUT " << d.outs << "  ";
             if (d.rate > 0) line << juce::String (d.rate / 1000.0, d.rate == std::round (d.rate / 1000.0) * 1000.0 ? 0 : 1) << " kHz";
             auto t = std::make_unique<juce::ToggleButton> (line);
-            t->setToggleState (std::find (ses.cards.begin(), ses.cards.end(), d.uid) != ses.cards.end(), juce::dontSendNotification);
-            t->onClick = [this] { fillClock(); updateInfo(); };
+            t->setToggleState (std::find (order.begin(), order.end(), d.uid) != order.end(), juce::dontSendNotification);
+            t->onClick = [this, k = toggles.size()] { toggled (k); };
             addAndMakeVisible (*t);
             toggles.push_back (std::move (t));
+            lines.add (line);
         }
+        relabel();
         fillClock();
         updateInfo();
         if (auto* w = findParentComponentOfClass<juce::DialogWindow>()) w->setSize (w->getWidth(), idealHeight() + w->getHeight() - getHeight());
@@ -3895,12 +3920,13 @@ private:
         clockBox.clear (juce::dontSendNotification);
         const auto ch = checked();
         int sel = 0;
-        for (size_t k = 0; k < devs.size(); ++k)
-            if (std::find (ch.begin(), ch.end(), devs[k].uid) != ch.end())
-            {
-                clockBox.addItem (S (devs[k].name), (int) k + 1);
-                if (devs[k].uid == ses.clockCard || S (devs[k].name) == was) sel = (int) k + 1;
-            }
+        for (const auto& uid : ch)
+            for (size_t k = 0; k < devs.size(); ++k)
+                if (devs[k].uid == uid)
+                {
+                    clockBox.addItem (S (devs[k].name), (int) k + 1);
+                    if (devs[k].uid == ses.clockCard || S (devs[k].name) == was) sel = (int) k + 1;
+                }
         if (sel == 0 && clockBox.getNumItems() > 0) sel = clockBox.getItemId (0);
         clockBox.setSelectedId (sel, juce::dontSendNotification);
     }
@@ -3915,9 +3941,11 @@ private:
         // com quedarien: IN / OUT de cada una, seguides
         int in = 0, out = 0;
         std::set<long> rates;
-        for (const auto& d : devs)
+        for (const auto& uid : ch)
         {
-            if (std::find (ch.begin(), ch.end(), d.uid) == ch.end()) continue;
+            const auto di = std::find_if (devs.begin(), devs.end(), [&] (const multicard::Device& x) { return x.uid == uid; });
+            if (di == devs.end()) continue;
+            const auto& d = *di;
             juce::String l = S (d.name) + ": ";
             if (d.ins > 0) l << "IN " << in + 1 << (d.ins > 1 ? "-" + juce::String (in + d.ins) : juce::String()) << "  ";
             if (d.outs > 0) l << "OUT " << out + 1 << (d.outs > 1 ? "-" + juce::String (out + d.outs) : juce::String());
@@ -3928,6 +3956,13 @@ private:
         if (ch.size() >= 2 && rates.size() > 1) t << U ("Compte: no van a la mateixa freqüència; es posaran a la del rellotge (si poden).\n");
         if (ch.size() < 2) t << U ("(marca'n dues o més)\n");
         t << (active ? U ("Ara sonen juntes (") + juce::String ((int) ses.cards.size()) + U (" targetes).") : U ("Ara: una sola targeta."));
+        // l'entrada i la sortida, targetes diferents (a sota): JUCE les uneix amb un coixí d'un sol buffer, i fa talls
+        // amb poca CPU (--talls-test: una punta d'un bloc al 50 % ja en fa). Un agregat d'aquí no en fa.
+        const auto st = ses.dm.getAudioDeviceSetup();
+        if (! active && st.inputDeviceName.isNotEmpty() && st.outputDeviceName.isNotEmpty() && st.inputDeviceName != st.outputDeviceName)
+            t << U ("\nCompte: l'entrada (") << st.inputDeviceName << U (") i la sortida (") << st.outputDeviceName
+              << U (") són targetes diferents. Així fan talls encara que la CPU vagi baixa. Marca-les totes dues aquí, amb ")
+              << st.outputDeviceName << U (" de rellotge.");
         info.setText (t, juce::dontSendNotification);
     }
     void join()
@@ -3948,6 +3983,8 @@ private:
     juce::TextButton joinBtn, singleBtn, rescanBtn;
     std::vector<multicard::Device> devs;
     std::vector<std::unique_ptr<juce::ToggleButton>> toggles;
+    juce::StringArray lines;                         // el text de cada targeta (sense el número)
+    std::vector<std::string> order;                  // les marcades, en l'ordre en què s'han marcat
     juce::AudioDeviceSelectorComponent selector;
 };
 
@@ -3963,7 +4000,7 @@ public:
     bool moreThanOneInstanceAllowed() override
     {
         const auto p = getCommandLineParameters();
-        return p.contains ("--shot") || p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info") || p.contains ("--multicard-test") || p.contains ("--record-test") || p.contains ("--scene-test") || p.contains ("--check-open") || p.contains ("--render") || p.contains ("--params");
+        return p.contains ("--shot") || p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info") || p.contains ("--multicard-test") || p.contains ("--talls-test") || p.contains ("--record-test") || p.contains ("--scene-test") || p.contains ("--check-open") || p.contains ("--render") || p.contains ("--params");
     }
 
     void initialise (const juce::String& cmd) override
@@ -3982,6 +4019,12 @@ public:
         // --multicard-test: fa un agregat amb dues targetes del Mac, l'obre (sense tocar la configuració), mira que hi
         // hagi tots els canals i que soni, i el treu (MultiCard.h)
         if (args.contains ("--multicard-test")) { setApplicationReturnValue (multiCardTest() ? 0 : 1); quit(); return; }
+        // --talls-test [segons] [carrega=%] [punta=%] [agregat]: obre la targeta de la configuració (sense el mesclador:
+        // surt silenci) i compta els talls: els avisos del controlador i els que se senten (l'hora dels blocs, com el
+        // mesurador). carrega: cada bloc gasta aquest tant del buffer; punta: un bloc cada segon en gasta aquest altre (com
+        // en cridar una escena). agregat: si l'entrada i la sortida són targetes diferents, en fa un agregat (MultiCard.h;
+        // la de sortida fa de rellotge) i ho prova també així.
+        if (const int tt = args.indexOf ("--talls-test"); tt >= 0) { setApplicationReturnValue (tallsTest (args, tt) ? 0 : 1); quit(); return; }
         // --record-test: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, sense targeta, i llegeix els WAV
         if (args.contains ("--record-test")) { setApplicationReturnValue (recordTest() ? 0 : 1); quit(); return; }
         // --scene-test: les escenes amb el MIDI (Program Change, MSC, MTC) i l'LTC, com si arribessin (sense targeta ni
@@ -4834,20 +4877,44 @@ private:
         auto check = [&] (bool ok, const juce::String& what) { std::printf ("%s  %s\n", ok ? "ok   " : "FALLA", what.toRawUTF8()); if (! ok) ++fails; };
         const auto devs = multicard::list();
         for (const auto& d : devs) std::printf ("       %s: IN %d, OUT %d, %.0f Hz\n", d.name.c_str(), d.ins, d.outs, d.rate);
-        // dues targetes: les dues primeres que tenen sortides o entrades (la primera, el rellotge)
+        // dues targetes: la primera (el rellotge) i una altra
         if (devs.size() < 2) { std::printf ("Calen dues targetes per provar-ho\n"); return false; }
+        // la primera i una altra a la mateixa freqüència (amb freqüències diferents, el Mac pot no voler-ne fer l'agregat)
         const auto& a = devs[0];
-        const auto& b = devs[1];
+        size_t bi = 1;
+        for (size_t k = 1; k < devs.size(); ++k) if (devs[k].rate == a.rate) { bi = k; break; }
+        const auto& b = devs[bi];
         std::string err;
-        const bool made = multicard::create ({ a.uid, b.uid }, a.uid, err);
-        check (made && multicard::exists(), "l'agregat amb " + S (a.name) + " i " + S (b.name) + (made ? juce::String() : ": " + S (err)));
+        // l'ordre és el de la llista, no el del sistema ni el del rellotge: primer la segona, amb la primera de rellotge
+        {
+            const bool madeRev = multicard::create ({ b.uid, a.uid }, a.uid, err, multicard::kTestUid);
+            const auto ord = multicard::order (multicard::kTestUid);
+            check (madeRev && ord == std::vector<std::string> { b.uid, a.uid },
+                   "l'ordre de la llista: " + S (b.name) + U (" primer (el rellotge, ") + S (a.name) + U (", segon)") + (madeRev ? juce::String() : ": " + S (err)));
+            if (madeRev)
+            {
+                juce::AudioDeviceManager dr;
+                dr.initialise (mixer::Engine::kMaxPhys, mixer::Engine::kMaxPhys, nullptr, false);
+                Session::openAggregate (dr, multicard::kTestName);
+                if (auto* dev = dr.getCurrentAudioDevice())
+                {
+                    const auto in = dev->getInputChannelNames(), out = dev->getOutputChannelNames();
+                    std::printf ("       canals: IN 1 \"%s\", IN %d \"%s\"; OUT 1 \"%s\", OUT %d \"%s\"\n",
+                                 in[0].toRawUTF8(), b.ins + 1, in[b.ins].toRawUTF8(), out[0].toRawUTF8(), b.outs + 1, out[b.outs].toRawUTF8());
+                }
+                dr.closeAudioDevice();
+            }
+        }
+        const bool made = multicard::create ({ a.uid, b.uid }, a.uid, err, multicard::kTestUid);
+        check (made && multicard::order (multicard::kTestUid) == std::vector<std::string> { a.uid, b.uid },
+               "l'agregat amb " + S (a.name) + " i " + S (b.name) + (made ? juce::String() : ": " + S (err)));
         if (! made) return false;
         juce::AudioDeviceManager dm;
         dm.initialise (mixer::Engine::kMaxPhys, mixer::Engine::kMaxPhys, nullptr, false);
-        const juce::String e = Session::openAggregate (dm);
+        const juce::String e = Session::openAggregate (dm, multicard::kTestName);
         auto* dev = dm.getCurrentAudioDevice();
         const int ins = dev ? dev->getActiveInputChannels().countNumberOfSetBits() : -1, outs = dev ? dev->getActiveOutputChannels().countNumberOfSetBits() : -1;
-        check (e.isEmpty() && dev != nullptr && dev->getName() == multicard::kName && ins == a.ins + b.ins && outs == a.outs + b.outs,
+        check (e.isEmpty() && dev != nullptr && dev->getName() == multicard::kTestName && ins == a.ins + b.ins && outs == a.outs + b.outs,
                "JUCE l'obre: " + (dev ? dev->getName() : juce::String ("cap")) + ", IN " + juce::String (ins) + " (" + juce::String (a.ins + b.ins)
                    + "), OUT " + juce::String (outs) + " (" + juce::String (a.outs + b.outs) + ")" + (e.isEmpty() ? juce::String() : ": " + e));
         struct Count : juce::AudioIODeviceCallback
@@ -4866,10 +4933,134 @@ private:
         dm.removeAudioCallback (&count);
         check (count.blocks.load() > 10, "sona: " + juce::String (count.blocks.load()) + " blocs en 0,6 s");
         dm.closeAudioDevice();
-        multicard::destroy();
-        check (! multicard::exists(), "treure l'agregat");
+        multicard::destroy (multicard::kTestUid);
+        check (multicard::order (multicard::kTestUid).empty(), "treure l'agregat");
         std::printf ("%s\n", fails == 0 ? "TOT CORRECTE" : "HI HA ERRORS");
         return fails == 0;
+    }
+
+    // --talls-test: vegeu initialise
+    bool tallsTest (const juce::StringArray& args, int at)
+    {
+        double secs = 20.0, load = 0.0, peak = 0.0;
+        bool aggregate = false;
+        for (int i = at + 1; i < args.size() && ! args[i].startsWith ("--"); ++i)
+        {
+            const auto a = args[i].unquoted();
+            if (a.startsWith ("carrega=")) load = a.fromFirstOccurrenceOf ("=", false, false).getDoubleValue() / 100.0;
+            else if (a.startsWith ("punta=")) peak = a.fromFirstOccurrenceOf ("=", false, false).getDoubleValue() / 100.0;
+            else if (a == "agregat") aggregate = true;
+            else if (a.getDoubleValue() > 0.0) secs = a.getDoubleValue();
+        }
+        juce::PropertiesFile::Options po;
+        po.applicationName = "Console Lab Mixer"; po.folderName = "Console Lab Mixer"; po.filenameSuffix = "settings";
+        po.osxLibrarySubFolder = "Application Support";
+        juce::PropertiesFile props (po);
+        const auto cards = Session::splitCards (props.getValue ("multiCards"));
+        bool testAgg = false;
+        // diverses targetes: un agregat igual, amb un altre nom (el de l'app, si és oberta, és d'ella)
+        if (cards.size() >= 2)
+        {
+            std::string err;
+            if (! multicard::create (cards, props.getValue ("multiClock").toStdString(), err, multicard::kTestUid)) { std::printf ("Diverses targetes: %s\n", err.c_str()); return false; }
+            testAgg = true;
+        }
+        juce::AudioDeviceManager dm;
+        auto xml = props.getXmlValue ("audioDevice");
+        auto err = dm.initialise (mixer::Engine::kMaxPhys, mixer::Engine::kMaxPhys, xml.get(), true);
+        if (testAgg)
+        {
+            const double rate = xml != nullptr ? xml->getDoubleAttribute ("audioDeviceRate") : 0.0;
+            const int buf = xml != nullptr ? xml->getIntAttribute ("audioDeviceBufferSize") : 0;
+            err = Session::openAggregate (dm, multicard::kTestName);
+            auto s2 = dm.getAudioDeviceSetup();
+            if (rate > 0.0) s2.sampleRate = rate;
+            if (buf > 0) s2.bufferSize = buf;
+            dm.setAudioDeviceSetup (s2, true);
+        }
+        if (dm.getCurrentAudioDevice() == nullptr) { std::printf ("Sense targeta: %s\n", err.toRawUTF8()); if (testAgg) multicard::destroy (multicard::kTestUid); return false; }
+
+        struct Probe : juce::AudioIODeviceCallback
+        {
+            AudioBlockLoad blocks;
+            double fs = 48000.0, load = 0.0, peak = 0.0;
+            std::atomic<int> nBlocks { 0 }, peakEvery { 0 };
+            std::atomic<float> worst { 0.0f };
+            void audioDeviceIOCallbackWithContext (const float* const*, int, float* const* out, int nOut, int n, const juce::AudioIODeviceCallbackContext& ctx) override
+            {
+                const juce::int64 t0 = juce::Time::getHighResolutionTicks();
+                blocks.timeline (ctx.hostTimeNs, n, fs);
+                for (int c = 0; c < nOut; ++c) if (out[c] != nullptr) std::fill (out[c], out[c] + n, 0.0f);
+                const int k = nBlocks.fetch_add (1);
+                const double busy = (peakEvery > 0 && k % peakEvery == peakEvery - 1 ? peak : load) * n / fs;
+                while (juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0) < busy) {}
+                const float w = (float) (juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0) * fs / n);
+                if (w > worst.load()) worst = w;
+            }
+            void audioDeviceAboutToStart (juce::AudioIODevice* d) override
+            {
+                fs = d->getCurrentSampleRate();
+                const int buf = juce::jmax (1, d->getCurrentBufferSizeSamples());
+                peakEvery = peak > 0.0 ? juce::jmax (1, (int) std::lround (fs / buf)) : 0;     // (una punta cada segon)
+                blocks.fresh = true;
+            }
+            void audioDeviceStopped() override {}
+        };
+
+        auto run = [&] (const juce::String& what)
+        {
+            auto* d = dm.getCurrentAudioDevice();
+            const auto st = dm.getAudioDeviceSetup();
+            const bool comb = st.inputDeviceName.isNotEmpty() && st.outputDeviceName.isNotEmpty() && st.inputDeviceName != st.outputDeviceName;
+            std::printf ("%s: %s  (entrada %s, sortida %s%s)  %.0f Hz, buffer %d\n", what.toRawUTF8(), d->getName().toRawUTF8(),
+                         st.inputDeviceName.toRawUTF8(), st.outputDeviceName.toRawUTF8(), comb ? U (": dues targetes, unides per JUCE").toRawUTF8() : "",
+                         d->getCurrentSampleRate(), d->getCurrentBufferSizeSamples());
+            Probe p; p.load = load; p.peak = peak;
+            const int x0 = juce::jmax (0, d->getXRunCount());
+            dm.addAudioCallback (&p);
+            juce::Thread::sleep (500);                                    // (que s'assenti)
+            const int x1 = juce::jmax (0, d->getXRunCount());
+            p.blocks.clearTalls(); p.worst = 0.0f;
+            const int b0 = p.nBlocks.load();
+            for (int s = 0; s < (int) std::ceil (secs); ++s) juce::Thread::sleep (1000);
+            const int xr = juce::jmax (0, d->getXRunCount()) - x1;
+            const int blocksRun = p.nBlocks.load() - b0;
+            dm.removeAudioCallback (&p);
+            std::printf ("       %.0f s, %d blocs, carrega %.0f %%%s; el bloc mes lent %.0f %%\n", secs, blocksRun, 100.0 * load,
+                         peak > 0.0 ? (U (", una punta del ") + juce::String (juce::roundToInt (100.0 * peak)) + U (" % cada segon")).toRawUTF8() : "",
+                         100.0 * p.worst.load());
+            std::printf ("       avisos del controlador: %d (en obrir: %d)\n", xr, x1 - x0);
+            std::printf ("       talls que se senten: %d (l'ultim %d mostres, el mes llarg %d); d'una o dues mostres: %d\n",
+                         p.blocks.audible.load(), p.blocks.lastLost.load(), p.blocks.maxLost.load(), p.blocks.small.load());
+            return std::pair<int, int> { xr, p.blocks.audible.load() };
+        };
+        run ("Targeta");
+
+        // agregat: la de sortida fa de rellotge
+        const auto st = dm.getAudioDeviceSetup();
+        if (aggregate && ! testAgg && st.inputDeviceName.isNotEmpty() && st.outputDeviceName.isNotEmpty() && st.inputDeviceName != st.outputDeviceName)
+        {
+            std::string inUid, outUid;
+            for (const auto& c : multicard::list())
+            {
+                if (S (c.name) == st.inputDeviceName) inUid = c.uid;
+                if (S (c.name) == st.outputDeviceName) outUid = c.uid;
+            }
+            std::string e;
+            if (inUid.empty() || outUid.empty() || ! multicard::create ({ inUid, outUid }, outUid, e, multicard::kTestUid)) { std::printf ("No surt l'agregat: %s\n", e.c_str()); return false; }
+            testAgg = true;
+            const double rate = st.sampleRate;
+            const int buf = st.bufferSize;
+            const juce::String ae = Session::openAggregate (dm, multicard::kTestName);
+            auto s2 = dm.getAudioDeviceSetup();
+            s2.sampleRate = rate; s2.bufferSize = buf;
+            dm.setAudioDeviceSetup (s2, true);
+            if (ae.isNotEmpty() || dm.getCurrentAudioDevice() == nullptr) std::printf ("No s'obre l'agregat: %s\n", ae.toRawUTF8());
+            else run ("Agregat (rellotge: " + st.outputDeviceName + ")");
+        }
+        dm.closeAudioDevice();
+        if (testAgg) multicard::destroy (multicard::kTestUid);
+        return true;
     }
 
     void latencyInfo()

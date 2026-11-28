@@ -10,6 +10,8 @@ namespace multicard {
 
 inline constexpr const char* kName = "Console Lab Mixer (diverses targetes)";
 inline constexpr const char* kUid = "com.davidssound.consolelabmixer.agregat";
+inline constexpr const char* kTestName = "Console Lab Mixer (prova)";      // (les proves: no topen amb el de l'app oberta)
+inline constexpr const char* kTestUid = "com.davidssound.consolelabmixer.agregat.prova";
 
 struct Device { std::string uid, name; int ins = 0, outs = 0; double rate = 0; };
 
@@ -17,10 +19,13 @@ struct Device { std::string uid, name; int ins = 0, outs = 0; double rate = 0; }
 std::vector<Device> list();
 // Fa (o refà) l'agregat amb aquestes targetes (UID, en aquest ordre; com a mínim dues); clock: la del rellotge (si no
 // hi és, la primera). Torna false i el motiu si no surt.
-bool create (const std::vector<std::string>& uids, const std::string& clock, std::string& err);
+// uid: el de l'agregat (les proves en fan servir un altre, kTestUid, per no topar amb el de l'app oberta).
+bool create (const std::vector<std::string>& uids, const std::string& clock, std::string& err, const char* uid = kUid);
 // El treu (si hi és)
-void destroy();
+void destroy (const char* uid = kUid);
 // Ara hi és?
 bool exists();
+// L'ordre de les targetes a l'agregat d'ara (UID), el dels canals: les entrades i les sortides de la primera van primer
+std::vector<std::string> order (const char* uid = kUid);
 
 } // namespace multicard

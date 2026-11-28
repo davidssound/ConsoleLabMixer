@@ -3,6 +3,7 @@
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <atomic>
+#include "AudioBlockLoad.h"
 
 // ------------------------------------------------------------------------------------------------------------
 // CPU, tres mesures:
@@ -15,7 +16,8 @@
 //           treu CPU...): és aquí on pujar el buffer ajuda.
 //   INTERF. el temps de CPU que fa servir el fil de la interfície (dibuixar, mesuradors...), mesurat amb el
 //           rellotge de CPU del mateix fil. Si va al 100 %, la interfície no dona l'abast i pot treure CPU a l'àudio.
-// Els talls (xruns) els dona el controlador, si ho sap. Clic = posa a zero.
+// Els talls: els que se senten (AudioBlockLoad::timeline), o els avisos del controlador si l'entrada i la sortida són
+// targetes diferents. Clic = posa a zero.
 // ------------------------------------------------------------------------------------------------------------
 #if JUCE_MAC || JUCE_IOS
  #include <mach/mach.h>
@@ -44,36 +46,51 @@ inline double currentThreadCpuSeconds()
 #endif
 }
 
-// El bloc d'àudio més lent: el callback hi apunta cada bloc (temps que ha trigat / temps que dona el buffer) i el
-// mesurador s'emporta el màxim
-struct AudioBlockLoad
-{
-    std::atomic<float> worst { 0.0f };
-    void report (float v)
-    {
-        float cur = worst.load (std::memory_order_relaxed);
-        while (v > cur && ! worst.compare_exchange_weak (cur, v, std::memory_order_relaxed)) {}
-    }
-    float take() { return worst.exchange (0.0f, std::memory_order_relaxed); }
-};
-
-class CpuMeter : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
+class CpuMeter : public juce::Component, public juce::TooltipClient, private juce::Timer
 {
 public:
     CpuMeter (juce::AudioDeviceManager& d, AudioBlockLoad& b) : dm (d), blocks (b)
     {
-        juce::SettableTooltipClient::setTooltip (juce::String::fromUTF8 (
-            "ÀUDIO: el temps que fa servir l'àudio respecte al que té (el buffer), de mitjana. Pujar el buffer no el baixa: "
-            "un buffer més gran té més temps però també més mostres per fer.\n"
-            "BUFFER: com de ple va el buffer en el pitjor moment (el bloc d'àudio més lent). Al 100 % hi ha un tall; "
-            "si va alt i ÀUDIO no, pujar el buffer hi ajuda.\n"
-            "INTERF.: la CPU que fa servir la interfície (dibuixar). Si s'acosta al 100 %, la pantalla no dona l'abast.\n"
-            "Talls = xruns. Clic: posa a zero."));
         startTimerHz (6);
     }
     ~CpuMeter() override { stopTimer(); }
 
-    void mouseDown (const juce::MouseEvent&) override { base = dm.getXRunCount(); audio.peak = ui.peak = buffer.peak = 0.0f; flash = 0; repaint(); }
+    juce::String getTooltip() override
+    {
+        juce::String t = juce::String::fromUTF8 (
+            "ÀUDIO: el temps que fa servir l'àudio respecte al que té (el buffer), de mitjana. Pujar el buffer no el baixa: "
+            "un buffer més gran té més temps però també més mostres per fer.\n"
+            "BUFFER: com de ple va el buffer en el pitjor moment (el bloc d'àudio més lent). Al 100 % hi ha un tall; "
+            "si va alt i ÀUDIO no, pujar el buffer hi ajuda.\n"
+            "INTERF.: la CPU que fa servir la interfície (dibuixar). Si s'acosta al 100 %, la pantalla no dona l'abast.\n");
+        if (combined())
+            t << juce::String::fromUTF8 (
+                "\nTALLS: l'entrada i la sortida són targetes diferents. JUCE les uneix amb un coixí d'un sol buffer i, com que "
+                "cada una va amb el seu rellotge, de tant en tant patina (un tall), encara que la CPU vagi baixa; i un bloc "
+                "una mica més lent del normal (en cridar una escena, per exemple) ja no hi cap. Aquí es compten tots els "
+                "avisos del controlador. Per treure'ls: Configuració -> Targetes de so... -> Diverses targetes a la vegada "
+                "(un agregat, amb una de rellotge i l'altra corregint la deriva).");
+        else
+        {
+            t << juce::String::fromUTF8 ("\nTALLS: els que se senten (")
+              << juce::String (AudioBlockLoad::kAudible) << juce::String::fromUTF8 (" mostres o més que no han sonat).");
+            if (const int lost = blocks.lastLost.load(); lost > 0)
+                t << juce::String::fromUTF8 (" L'últim: ") << lost << juce::String::fromUTF8 (" mostres; el més llarg: ")
+                  << blocks.maxLost.load() << ".";
+            const int sm = blocks.small.load(), drv = driverXruns();
+            if (sm > 0) t << "\n" << juce::String::fromUTF8 ("Salts d'una o dues mostres a l'hora de la targeta: ") << sm
+                          << juce::String::fromUTF8 (" (no se senten; sovint és la targeta que ajusta el rellotge).");
+            if (drv > 0) t << juce::String::fromUTF8 ("\nAvisos del controlador (xruns): ") << drv << ".";
+        }
+        t << juce::String::fromUTF8 ("\nClic: posa a zero.");
+        return t;
+    }
+
+    void mouseDown (const juce::MouseEvent&) override
+    {
+        base = dm.getXRunCount(); blocks.clearTalls();
+        audio.peak = ui.peak = buffer.peak = 0.0f; flash = 0; lastX = 0; repaint();
+    }
 
     void paint (juce::Graphics& g) override
     {
@@ -128,14 +145,28 @@ private:
         l.smooth = l.smooth * 0.6f + v * 0.4f;
         l.peak = juce::jmax (v, l.peak - 0.01f);                         // el màxim baixa a poc a poc
     }
-    int xruns() const
+    // L'entrada i la sortida, targetes diferents (JUCE hi posa el seu AudioIODeviceCombiner)
+    bool combined() const
+    {
+        const auto st = dm.getAudioDeviceSetup();
+        return st.inputDeviceName.isNotEmpty() && st.outputDeviceName.isNotEmpty() && st.inputDeviceName != st.outputDeviceName;
+    }
+    int driverXruns() const
     {
         const int x = dm.getXRunCount();
-        return x < 0 || base < 0 ? -1 : juce::jmax (0, x - base);
+        return x < 0 || base < 0 ? 0 : juce::jmax (0, x - base);
+    }
+    // Els talls que es mostren: els que se senten (l'hora dels blocs) o, amb dues targetes unides per JUCE, els avisos
+    // del controlador (els del seu coixí no surten a l'hora dels blocs). -1: no se sap.
+    int xruns() const
+    {
+        if (isCombined) return dm.getXRunCount() < 0 || base < 0 ? -1 : driverXruns();
+        return blocks.audible.load (std::memory_order_relaxed);
     }
     void timerCallback() override
     {
         if (base < 0) base = dm.getXRunCount();                         // comença a comptar en obrir l'app
+        isCombined = combined();
         feed (audio, (float) dm.getCpuUsage());
         // Bloc més lent: sense mitjana (és el pitjor cas); baixa a poc a poc perquè es pugui llegir
         const float w = blocks.take();
@@ -158,5 +189,6 @@ private:
     Load audio, ui, buffer;
     double lastCpu = -1.0, lastWall = 0.0;
     int base = -1, lastX = 0, flash = 0;
+    bool isCombined = false;
 };
 
