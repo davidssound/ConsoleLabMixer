@@ -280,7 +280,9 @@ taula, amb l'estat dels plugins). Canviar-les compta com a canvi (`touchShow`: e
 
 - **L'abast** (`Model::Scope`): `mods`, els mòduls de totes les tires (també les que es facin després), i `strips`, les
   que en tenen uns altres (`of (id)`). Al JSON només hi van les tires diferents de `mods`. Els abasts d'abans (`"all"`,
-  `"strips": [ 3, 5 ]`, `"mods": 255`) es llegeixen.
+  `"strips": [ 3, 5 ]`, `"mods": 255`) es llegeixen. Una sub-escena nova (`addSub`, i la primera d'`addSong`) neix amb
+  l'abast buit (`emptyScope`: cap mòdul, ni E/S, monitor o gravació); un `Scope` per defecte (`{}`) és tot menys el
+  monitor i la gravació.
 - **Cridar** (`scenes::recall` -> `Model::recall (foto, abast)`): de cada tira de la foto que hi és ara, els mòduls de
   l'abast que no són SAFE (`of (id) & ~safeOf (id)`; els de `pasteStrip`; `ModInput` sense l'entrada física ni `stereo`). Els llocs
   GATE / COMP i els inserts es copien amb el mateix `uid` (és el mateix plugin); torna on són els plugins cridats, i

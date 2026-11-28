@@ -203,8 +203,8 @@ public:
         {
             b.setButtonText (t); b.setTooltip (tip); b.onClick = std::move (f); addChildComponent (b); listButtons.push_back (&b);
         };
-        btn (addSongBtn, U ("+ ESCENA"), U ("Una escena nova al final (una cançó), amb una part: la taula d'ara"), [this] { const int k = ses.addSong(); select (k, 0); });
-        btn (addPartBtn, U ("+ PART"), U ("Una part nova (sub-escena) després de la triada, amb la taula d'ara"), [this] { addPart(); });
+        btn (addSongBtn, U ("+ ESCENA"), U ("Una escena nova al final (una cançó), amb una part: la taula d'ara, sense res a l'abast (tria què crida)"), [this] { const int k = ses.addSong(); select (k, 0); });
+        btn (addPartBtn, U ("+ PART"), U ("Una part nova (sub-escena) després de la triada, amb la taula d'ara i sense res a l'abast (tria què crida)"), [this] { addPart(); });
         btn (storeBtn, U ("DESA AQUÍ"), U ("Desa la taula d'ara a la part triada (substitueix la que hi havia)"), [this] { storeHere(); });
         btn (recallBtn, U ("CRIDA"), U ("Crida la part triada (una escena: la seva primera part). També amb doble clic"), [this] { recallSel(); });
         btn (upBtn, U ("▲"), U ("Puja-la (les que tenen timecode van sempre per l'ordre de l'hora)"), [this] { move (-1); });

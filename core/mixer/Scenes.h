@@ -128,7 +128,16 @@ inline void store (Model& m, int k, int j)
 {
     if (JValue* v = sub (m, k, j)) { *v->make ("snap") = m.picture(); m.touchShow(); }
 }
-// Una sub-escena nova amb la taula d'ara (at: la posició; -1, al final). Torna la posició (-1: l'escena no hi és)
+// L'abast d'una sub-escena nova: res (cap mòdul de cap tira, ni les E/S, el monitor o la gravació). Cridar-la no
+// canvia res fins que se'n tria l'abast.
+inline Model::Scope emptyScope()
+{
+    Model::Scope s;
+    s.mods = 0; s.outs = false; s.mon = false; s.rec = false;
+    return s;
+}
+// Una sub-escena nova amb la taula d'ara i l'abast buit (emptyScope) (at: la posició; -1, al final). Torna la posició
+// (-1: l'escena no hi és)
 inline int addSub (Model& m, int k, const std::string& name, int at = -1)
 {
     JValue* s = song (m, k);
@@ -139,7 +148,7 @@ inline int addSub (Model& m, int k, const std::string& name, int at = -1)
     n.make ("tc")->setString ("");
     at = at < 0 || at > (int) subs.items.size() ? (int) subs.items.size() : at;
     subs.items.insert (subs.items.begin() + at, n);
-    setScope (m, k, at, {});
+    setScope (m, k, at, emptyScope());
     store (m, k, at);
     return at;
 }

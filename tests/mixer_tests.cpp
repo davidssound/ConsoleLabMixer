@@ -1727,6 +1727,17 @@ int main()
         m.setFlag (c, "mute", true);
         scenes::addSub (m, 0, "Tornada");
         CHECK (scenes::subCount (m, 0) == 2, "una sub-escena nova");
+        // una part nova no té res a l'abast: cridar-la no canvia res
+        {
+            const auto e = scenes::scope (m, 0, 1);
+            CHECK (e.mods == 0 && e.strips.empty() && ! e.outs && ! e.mon && ! e.rec && scenes::scope (m, 0, 0).mods == 0,
+                   "una part nova (i la primera d'una escena nova), sense res a l'abast");
+            m.setNum (a, "fdr", -40);
+            scenes::recall (m, 0, 0);
+            CHECK (near (m.getNum (a, "fdr"), -40, 1e-9) && m.name (a) == "Cor" && m.getFlag (c, "mute"), "cridar-la amb l'abast buit no canvia res");
+            m.setNum (a, "fdr", -20);
+        }
+        scenes::setScope (m, 0, 0, {}); scenes::setScope (m, 0, 1, {});    // (a partir d'aquí: tot)
         // es crida la primera: tot torna
         const auto before = m.version();
         scenes::recall (m, 0, 0);
@@ -1849,6 +1860,7 @@ int main()
             n.addInsert (x, { { "uid", "u1" }, { "type", "plugin" }, { "name", "P" }, { "state", "AAAA" } });
             n.setDynPlugin (x, "dyn", { { "uid", "u2" }, { "type", "plugin" }, { "name", "Q" }, { "state", "BBBB" } });
             scenes::addSong (n, "A", "1");
+            scenes::setScope (n, 0, 0, {});
             n.setQuiet (x, "ins/0/state", "CCCC");
             auto plugs = scenes::recall (n, 0, 0);
             CHECK (plugs.size() == 2 && n.getText (x, "ins/0/state") == "AAAA" && n.getText (x, "ins/0/uid") == "u1" && n.getText (x, "dyn/plugin/uid") == "u2",

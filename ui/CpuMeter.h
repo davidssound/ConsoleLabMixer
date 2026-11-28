@@ -68,8 +68,8 @@ public:
                 "\nTALLS: l'entrada i la sortida són targetes diferents. JUCE les uneix amb un coixí d'un sol buffer i, com que "
                 "cada una va amb el seu rellotge, de tant en tant patina (un tall), encara que la CPU vagi baixa; i un bloc "
                 "una mica més lent del normal (en cridar una escena, per exemple) ja no hi cap. Aquí es compten tots els "
-                "avisos del controlador. Per treure'ls: Configuració -> Targetes de so... -> Diverses targetes a la vegada "
-                "(un agregat, amb una de rellotge i l'altra corregint la deriva).");
+                "avisos del controlador. Per treure'ls: Configuració -> Targetes de so..., marca l'una a ENTRADES i l'altra a "
+                "SORTIDES i APLICAR (en fa un agregat, amb una de rellotge i l'altra corregint la deriva).");
         else
         {
             t << juce::String::fromUTF8 ("\nTALLS: els que se senten (")

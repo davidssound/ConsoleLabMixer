@@ -11,6 +11,7 @@ El manual és README.md; el nucli, core/mixer/README.md. Aquí, només com treba
 - Git, branca `main`. **Cap commit si no ho demana.**
 - En acabar: proves en verd, README al dia (el principal i `core/mixer/README.md`), resum curt.
 - La feina pendent és a `Llista de coses a fer.txt`.
+- Fes les proves justes, no cal fer un test de tot si no es estrictement necessari.
 
 ## M32Emu (`../M32Emu`, una altra sessió hi treballa: no toquis el seu codi)
 

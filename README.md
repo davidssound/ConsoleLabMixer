@@ -191,7 +191,8 @@ els circuits del LA-2A i el 1176).
     els MUTE (la columna MUTE a TOTES), només un efecte (INSERTS a la tira del retorn de la reverb) o els MUTE de totes
     i el FADER d'unes quantes. Clic a una casella (arrossegant, les del costat), al nom (la fila sencera) o al títol
     d'una columna (aquell paràmetre a totes). Un punt a TOTES: alguna tira el té diferent; una S taronja: és SAFE i no
-    canviarà. Per defecte, tot menys el monitor i la gravació. Les tires no es creen ni s'esborren: l'entrada física i mono / estèreo no canvien,
+    canviarà. Una part nova (amb **+ PART** o **+ ESCENA**) neix **sense res a l'abast**: cridar-la no canvia res fins
+    que hi triïs què crida (les parts dels xous d'abans es queden com eren). Les tires no es creen ni s'esborren: l'entrada física i mono / estèreo no canvien,
     les tires noves no es toquen i les esborrades no tornen. Un envio que ara faria un bucle no s'hi posa.
   - si vol, una hora de **timecode** (hh:mm:ss:ff; **ARA** hi posa el que arriba). Les parts **s'ordenen soles per
     l'hora** en acabar d'escriure-la; les que no en tenen van darrere de la d'abans. Si el timecode mira tot el xou,
@@ -236,15 +237,22 @@ els circuits del LA-2A i el 1176).
   i hi ha el bit de correcció de polaritat. Es compila amb la resta i es copia sol a `~/Library/Audio/Plug-Ins`
   (VST3 i Components); l'app autònoma és a `build/CLMLtcGen_artefacts/Debug/Standalone/`. Al DAW va com a efecte en
   una pista d'àudio o auxiliar (que no estigui en silenci i que es processi encara que no hi hagi regions).
-- **Diverses targetes de so a la vegada:** Configuració → Targetes de so... A dalt, marca les que han de sonar juntes
-  i tria quina fa de **rellotge**; **FES-LES SONAR JUNTES**. L'app en fa un dispositiu agregat de CoreAudio (privat:
-  només el veu ella; com els d'Audio MIDI Setup), on les altres corregeixen la deriva respecte al rellotge (millor si
-  van sincronitzades per word clock o ADAT). Les entrades i les sortides van seguides, en l'**ordre en què les marques**
-  (cada marcada porta el número davant; per canviar l'ordre, desmarca-les i torna-les a marcar). El rellotge no hi
-  compta: BlackHole i després la UMC, amb la UMC de rellotge, dona BlackHole a IN 1-64 i la UMC a IN 65-68. El diàleg
-  diu quines són de cada targeta abans de fer-ho ("BlackHole: IN 1-64", "UMC: IN 65-68"...). Es recorda: en engegar, es torna
-  a fer. **UNA SOLA TARGETA** hi torna (la del rellotge). A sota, el selector de sempre (buffer, freqüència, canals).
-  Només al Mac.
+- **Targetes de so** (Configuració → Targetes de so...): dues columnes, **ENTRADES** (d'on venen) i **SORTIDES** (per on
+  surten). A cada una, marca les targetes que hi vols i posa-les en ordre amb ▲ ▼ (les marcades van a dalt, amb el
+  número i els canals que els tocaran: "1 · BlackHole 64ch IN 1-64"). Una targeta pot ser a totes dues columnes o
+  només a una: p. ex. BlackHole només a ENTRADES (IN 1-64) i la UMC només a SORTIDES (OUT 1-4). **APLICAR** (s'encén
+  quan hi ha canvis) les fa sonar:
+  - **una sola targeta** (la mateixa a les dues columnes, o només a una): aquella, amb les entrades i les sortides de
+    les columnes on és;
+  - **dues o més**: un dispositiu agregat de CoreAudio (privat: només el veu l'app; com els d'Audio MIDI Setup). Una fa
+    de **rellotge** i les altres hi corregeixen la deriva (millor si van sincronitzades per word clock o ADAT).
+    L'agregat porta totes les marcades, i el Mac hi posa entrades i sortides en un sol ordre; l'app les renumera en
+    obrir la targeta (`multicard::channelMap`), cada columna en el seu ordre, i els canals d'una targeta que no és a la
+    columna no es fan servir (no costa res al fil d'àudio). Es recorda: en engegar, es torna a fer (les configuracions
+    d'abans: entrades i sortides de totes, en l'ordre de l'agregat). Només al Mac.
+
+  En obrir-la, les columnes diuen el que sona ara (sense agregat: la targeta d'entrada i la de sortida). A sota, la
+  **freqüència** i el **buffer** (en mostres i en ms) de la targeta d'ara: s'apliquen en triar-los.
 - **Gravar:** el botó **● GRAVA** de la barra de dalt (o Arxiu → Grava, ⌘R) comença i para; gravant, és vermell i diu
   el temps. **Arxiu → Gravació...** (o clic dret al botó): les **fonts** (qualsevol tira: el main, les matrius, els
   busos, els canals; cadascuna POST fader, PRE fader o ENTRADA, és a dir, multipista), la **carpeta** i el **format**
@@ -274,8 +282,8 @@ els circuits del LA-2A i el 1176).
     coixí d'un sol buffer, i cada una va amb el seu rellotge. Patina molt abans del 100 %: amb 64 mostres, un sol bloc
     al 50 % (en cridar una escena, o el DAW que treballa) ja fa talls, i al 70 % s'hi pot quedar enganxat (milers en
     10 s). Aquests talls no surten a l'hora dels blocs: el mesurador compta els avisos del controlador, i el text
-    d'ajuda (i Configuració → Targetes de so) diu com treure'ls: fer-ne un agregat (**Diverses targetes a la
-    vegada**), amb la de sortida de rellotge. Amb l'agregat, la mateixa punta del 50 % no fa cap tall.
+    d'ajuda (i Configuració → Targetes de so) diu com treure'ls: marcar l'una a ENTRADES i l'altra a SORTIDES i
+    APLICAR (en fa un agregat), amb la de sortida de rellotge. Amb l'agregat, la mateixa punta del 50 % no fa cap tall.
 - Els textos d'ajuda (deixant el ratolí sobre un botó) ara surten: abans l'app no en mostrava cap.
 
 ## Compilar
@@ -310,7 +318,9 @@ L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre 
   que el botó GRAVA, i llegeix els WAV (canals, mostres, format, nivell).
 - `"Console Lab Mixer" --multicard-test`: fa un agregat amb la primera targeta del Mac i una altra a la mateixa
   freqüència, l'obre (sense tocar la configuració), mira que hi hagi tots els canals i que soni, i el treu. També mira
-  que l'ordre dels canals sigui el de la llista i no el del rellotge (la segona primer, amb la primera de rellotge).
+  que l'ordre dels canals sigui el de la llista i no el del rellotge (la segona primer, amb la primera de rellotge), i
+  les entrades i les sortides cadascuna en el seu ordre (`channelMap`, `aggregateOrder` i, de punta a punta, la sessió
+  amb un agregat de debò: les sortides en un altre ordre i les entrades d'una targeta que no és a ENTRADES, fora).
   L'agregat de les proves té un altre nom (`multicard::kTestUid`): es poden passar amb l'app oberta.
 - `"Console Lab Mixer" --talls-test [segons] [carrega=%] [punta=%] [agregat]`: obre la targeta de la configuració (sense
   el mesclador: surt silenci) i compta els talls: els avisos del controlador i els que se senten (com el mesurador).
