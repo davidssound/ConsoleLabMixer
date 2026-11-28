@@ -44,6 +44,8 @@ target_compile_definitions (ConsoleLabMixer PRIVATE
     _USE_MATH_DEFINES)                                  # (M_PI a MSVC)
 if (WIN32)
     target_compile_definitions (ConsoleLabMixer PRIVATE JUCE_ASIO=1)    # (JUCE 8 porta l'SDK d'ASIO)
+    target_sources (ConsoleLabMixer PRIVATE src/WinRealtime.cpp)       # (els fils de les tires: MMCSS)
+    target_link_libraries (ConsoleLabMixer PRIVATE avrt)
 endif()
 target_link_libraries (ConsoleLabMixer
     PRIVATE

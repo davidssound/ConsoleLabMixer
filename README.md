@@ -318,17 +318,21 @@ cmake --build build                       # les vegades següents
 
 L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre codi va optimitzat també en Debug).
 
-**Windows** (per provar; no s'hi ha compilat mai encara): Visual Studio 2022 amb "Desenvolupament per a l'escriptori amb
-C++" (porta CMake) i Git. Compileu en **Release**: a MSVC el Debug no optimitza el nostre codi i no arriba a temps.
+**Windows** (per provar; no s'hi ha compilat mai encara): Visual Studio 2022 o 2026 amb "Desenvolupament per a
+l'escriptori amb C++" (porta CMake; per al 2026 cal CMake 4.2 o més) i Git. Des del "Developer PowerShell for VS". Compileu en **Release**: a MSVC el Debug no optimitza el nostre codi i no arriba a temps.
 
 ```
-cmake -B build -G "Visual Studio 17 2022" -A x64
+cmake -B build -A x64                     # (agafa el Visual Studio més nou)
 cmake --build build --config Release --target ConsoleLabMixer
 ```
 
 L'app: `build\ConsoleLabMixer_artefacts\Release\Console Lab Mixer.exe`. Targetes: ASIO (recomanat), WASAPI o DirectSound.
-A Windows no hi ha: diverses targetes a la vegada (és un agregat de CoreAudio), plugins AU, els fils de les tires en temps
-real (van a prioritat normal) ni la mesura INTERF. del CPU. El plugin LTC no es copia sol a la carpeta de VST3.
+A Windows, Configuració -> Targetes de so és més senzill: el controlador (ASIO, WASAPI o DirectSound), la targeta (o
+l'entrada i la sortida, si el controlador les separa), TAULER DE LA TARGETA (el de l'ASIO: sovint el buffer només es tria
+allà), la freqüència, el buffer i la latència d'anada i tornada. La primera vegada, si hi ha algun controlador ASIO,
+l'obre. Els fils de les tires van en temps real amb MMCSS ("Pro Audio", com els de l'ASIO).
+A Windows no hi ha: diverses targetes a la vegada (és un agregat de CoreAudio), plugins AU ni la mesura INTERF. del CPU.
+El plugin LTC no es copia sol a la carpeta de VST3.
 
 ## Proves
 

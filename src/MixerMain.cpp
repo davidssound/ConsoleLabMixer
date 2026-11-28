@@ -27,6 +27,9 @@
  #include <mach/mach_time.h>
  #include <mach/thread_policy.h>
 #endif
+#if JUCE_WINDOWS
+void winMakeRealtime (double periodMs);                  // (WinRealtime.cpp)
+#endif
 
 using namespace wingui;
 
@@ -112,6 +115,8 @@ void makeRealtime (double periodMs)
     thread_time_constraint_policy_data_t p {};
     p.period = abs (periodMs); p.computation = abs (computation); p.constraint = abs (std::max (constraint, computation)); p.preemptible = 1;
     thread_policy_set (pthread_mach_thread_np (pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t) &p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+   #elif JUCE_WINDOWS
+    winMakeRealtime (periodMs);
    #else
     juce::ignoreUnused (periodMs);
    #endif
@@ -196,6 +201,9 @@ public:
             }
             auto xml = settings->getXmlValue ("audioDevice");
             dm.initialise (mixer::Engine::kMaxPhys, mixer::Engine::kMaxPhys, xml.get(), true);
+           #if JUCE_WINDOWS
+            if (xml == nullptr) preferAsio();                       // (la primera vegada)
+           #endif
             dm.addAudioCallback (this);
             ltcIn = settings->getIntValue ("ltcIn", -1);
             openMidi();
@@ -454,6 +462,20 @@ public:
         std::vector<std::string> v;
         for (const auto& t : juce::StringArray::fromLines (s)) if (t.trim().isNotEmpty()) v.push_back (t.trim().toStdString());
         return v;
+    }
+    // L'ASIO, si n'hi ha cap (Windows: és el que va amb menys latència); si no s'obre, el controlador d'abans
+    void preferAsio()
+    {
+        for (auto* t : dm.getAvailableDeviceTypes())
+            if (t->getTypeName() == "ASIO")
+            {
+                t->scanForDevices();
+                if (t->getDeviceNames().isEmpty()) return;
+                const auto was = dm.getCurrentAudioDeviceType();
+                dm.setCurrentAudioDeviceType ("ASIO", true);
+                if (dm.getCurrentAudioDevice() == nullptr) dm.setCurrentAudioDeviceType (was, true);
+                return;
+            }
     }
     // Obre a dm l'agregat (ja fet; name: el de les proves, multicard::kTestName). Torna l'error ("": bé)
     static juce::String openAggregate (juce::AudioDeviceManager& d, const char* name = multicard::kName)
@@ -4289,6 +4311,48 @@ private:
 
 } // namespace
 
+// La freqüència i el buffer de la targeta d'ara, en dos desplegables (s'apliquen en triar-los; buffer: mostres i ms)
+struct RateBuffer
+{
+    juce::ComboBox rate, buf;
+    juce::Array<double> rates;
+    juce::Array<int> sizes;
+
+    void fill (juce::AudioDeviceManager& dm)
+    {
+        rate.clear (juce::dontSendNotification);
+        buf.clear (juce::dontSendNotification);
+        auto* d = dm.getCurrentAudioDevice();
+        rate.setEnabled (d != nullptr);
+        buf.setEnabled (d != nullptr);
+        if (d == nullptr) { rate.setTextWhenNothingSelected (U ("(cap targeta)")); buf.setTextWhenNothingSelected ({}); return; }
+        rates = d->getAvailableSampleRates();
+        sizes = d->getAvailableBufferSizes();
+        const double now = d->getCurrentSampleRate();
+        for (int k = 0; k < rates.size(); ++k)
+        {
+            const double r = rates[k];
+            rate.addItem (juce::String (r / 1000.0, std::abs (r - std::round (r / 1000.0) * 1000.0) < 0.5 ? 0 : 1).replace (".", ",") + " kHz", k + 1);
+            if (std::abs (r - now) < 0.5) rate.setSelectedId (k + 1, juce::dontSendNotification);
+        }
+        const int cur = d->getCurrentBufferSizeSamples();
+        for (int k = 0; k < sizes.size(); ++k)
+        {
+            const int n = sizes[k];
+            buf.addItem (juce::String (n) + U (" mostres  (") + juce::String (now > 0 ? 1000.0 * n / now : 0.0, 1).replace (".", ",") + " ms)", k + 1);
+            if (n == cur) buf.setSelectedId (k + 1, juce::dontSendNotification);
+        }
+    }
+    // Torna l'error ("": bé)
+    juce::String apply (juce::AudioDeviceManager& dm)
+    {
+        auto setup = dm.getAudioDeviceSetup();
+        if (const int r = rate.getSelectedId(); r > 0 && r <= rates.size()) setup.sampleRate = rates[r - 1];
+        if (const int b = buf.getSelectedId(); b > 0 && b <= sizes.size()) setup.bufferSize = sizes[b - 1];
+        return dm.setAudioDeviceSetup (setup, true);
+    }
+};
+
 // ============================================================================================================
 // Configuració -> Targetes de so: les targetes en dues columnes, ENTRADES i SORTIDES, cadascuna amb les seves i en el
 // seu ordre (dues o més: un agregat, MultiCard.h; una: aquella), APLICAR; i a sota, la freqüència i el buffer
@@ -4339,10 +4403,10 @@ public:
             l->setColour (juce::Label::textColourId, dimText);
             addAndMakeVisible (*l);
         }
-        addAndMakeVisible (rateBox);
-        addAndMakeVisible (bufBox);
-        rateBox.onChange = [this] { setRateOrBuffer(); };
-        bufBox.onChange = [this] { setRateOrBuffer(); };
+        addAndMakeVisible (rb.rate);
+        addAndMakeVisible (rb.buf);
+        rb.rate.onChange = [this] { setRateOrBuffer(); };
+        rb.buf.onChange = [this] { setRateOrBuffer(); };
         rescanBtn.setButtonText (U ("TORNA A MIRAR"));
         rescanBtn.setTooltip (U ("Torna a mirar quines targetes hi ha (si n'has connectat una)"));
         rescanBtn.onClick = [this] { rebuild(); };
@@ -4361,7 +4425,7 @@ public:
         g.fillAll (m32ui::panel);
         g.setColour (grid);
         for (auto& c : cols) g.drawRoundedRectangle (c.box.toFloat().reduced (0.5f), 4.0f, 1.0f);
-        g.drawHorizontalLine (rateBox.getY() - 8, 10.0f, (float) getWidth() - 10.0f);
+        g.drawHorizontalLine (rb.rate.getY() - 8, 10.0f, (float) getWidth() - 10.0f);
     }
     void resized() override
     {
@@ -4403,10 +4467,10 @@ public:
         a.removeFromTop (16);
         row = a.removeFromTop (26);
         rateLabel.setBounds (row.removeFromLeft (76));
-        rateBox.setBounds (row.removeFromLeft (130).reduced (0, 1));
+        rb.rate.setBounds (row.removeFromLeft (130).reduced (0, 1));
         row.removeFromLeft (24);
         bufLabel.setBounds (row.removeFromLeft (52));
-        bufBox.setBounds (row.removeFromLeft (190).reduced (0, 1));
+        rb.buf.setBounds (row.removeFromLeft (190).reduced (0, 1));
         repaint();
     }
     int idealHeight() const { return 10 + 20 + 44 + 4 + colsHeight() + 8 + 26 + 6 + 28 + 4 + 72 + 16 + 26 + 14; }
@@ -4465,39 +4529,10 @@ private:
 
     void changeListenerCallback (juce::ChangeBroadcaster*) override { fillDevice(); updateInfo(); }
 
-    // La freqüència i el buffer: els que deixa la targeta d'ara (buffer: mostres i ms)
-    void fillDevice()
-    {
-        rateBox.clear (juce::dontSendNotification);
-        bufBox.clear (juce::dontSendNotification);
-        auto* d = ses.dm.getCurrentAudioDevice();
-        rateBox.setEnabled (d != nullptr);
-        bufBox.setEnabled (d != nullptr);
-        if (d == nullptr) { rateBox.setTextWhenNothingSelected (U ("(cap targeta)")); bufBox.setTextWhenNothingSelected ({}); return; }
-        rates = d->getAvailableSampleRates();
-        sizes = d->getAvailableBufferSizes();
-        const double rate = d->getCurrentSampleRate();
-        for (int k = 0; k < rates.size(); ++k)
-        {
-            const double r = rates[k];
-            rateBox.addItem (juce::String (r / 1000.0, std::abs (r - std::round (r / 1000.0) * 1000.0) < 0.5 ? 0 : 1).replace (".", ",") + " kHz", k + 1);
-            if (std::abs (r - rate) < 0.5) rateBox.setSelectedId (k + 1, juce::dontSendNotification);
-        }
-        const int cur = d->getCurrentBufferSizeSamples();
-        for (int k = 0; k < sizes.size(); ++k)
-        {
-            const int n = sizes[k];
-            bufBox.addItem (juce::String (n) + U (" mostres  (") + juce::String (rate > 0 ? 1000.0 * n / rate : 0.0, 1).replace (".", ",") + " ms)", k + 1);
-            if (n == cur) bufBox.setSelectedId (k + 1, juce::dontSendNotification);
-        }
-    }
+    void fillDevice() { rb.fill (ses.dm); }
     void setRateOrBuffer()
     {
-        auto setup = ses.dm.getAudioDeviceSetup();
-        if (const int r = rateBox.getSelectedId(); r > 0 && r <= rates.size()) setup.sampleRate = rates[r - 1];
-        if (const int b = bufBox.getSelectedId(); b > 0 && b <= sizes.size()) setup.bufferSize = sizes[b - 1];
-        const auto err = ses.dm.setAudioDeviceSetup (setup, true);
-        report (err);
+        report (rb.apply (ses.dm));
         fillDevice();
         updateInfo();
     }
@@ -4677,15 +4712,252 @@ private:
     Session& ses;
     juce::Label title, help, clockLabel, info;
     Column cols[2];                                  // ENTRADES, SORTIDES
-    juce::ComboBox clockBox, rateBox, bufBox;
+    juce::ComboBox clockBox;
+    RateBuffer rb;
     juce::Label rateLabel, bufLabel;
     juce::TextButton joinBtn, rescanBtn;
     std::vector<multicard::Device> devs;
     std::vector<std::string> appliedIn, appliedOut;  // el que sona ara (APLICAR s'encén si canvia)
     std::string appliedClock;
-    juce::Array<double> rates;                       // (les de rateBox i bufBox)
-    juce::Array<int> sizes;
 };
+
+// ============================================================================================================
+// Configuració -> Targetes de so, a Windows (on no hi ha l'agregat de CoreAudio): el controlador (ASIO, WASAPI,
+// DirectSound), la targeta (o l'entrada i la sortida, si el controlador les separa), el tauler de la targeta (a l'ASIO,
+// el buffer sovint només es tria allà) i, a sota, la freqüència i el buffer. Tots els canals de la targeta, oberts.
+// ============================================================================================================
+class DriverPanel : public juce::Component, private juce::ChangeListener
+{
+public:
+    static constexpr int kWidth = 620;
+
+    explicit DriverPanel (Session& s)
+        : ses (s)
+    {
+        title.setText (U ("Targeta de so"), juce::dontSendNotification);
+        title.setFont (font (14.0f, true));
+        title.setColour (juce::Label::textColourId, text);
+        addAndMakeVisible (title);
+        help.setText (U ("Tria el controlador i la targeta. ASIO és el que va amb menys latència: el de la targeta (o ASIO4ALL, si "
+                         "no en té). Amb ASIO, l'entrada i la sortida són la mateixa targeta i el buffer sovint es tria al tauler "
+                         "de la targeta."),
+                      juce::dontSendNotification);
+        help.setFont (font (11.0f));
+        help.setColour (juce::Label::textColourId, dimText);
+        help.setJustificationType (juce::Justification::topLeft);
+        addAndMakeVisible (help);
+        for (auto* l : { &typeLabel, &outLabel, &inLabel, &rateLabel, &bufLabel })
+        {
+            l->setFont (font (11.0f));
+            l->setColour (juce::Label::textColourId, dimText);
+            addAndMakeVisible (*l);
+        }
+        typeLabel.setText (U ("Controlador"), juce::dontSendNotification);
+        inLabel.setText (U ("Entrada"), juce::dontSendNotification);
+        rateLabel.setText (U ("Freqüència"), juce::dontSendNotification);
+        bufLabel.setText (U ("Buffer"), juce::dontSendNotification);
+        for (auto* b : { &typeBox, &outBox, &inBox, &rb.rate, &rb.buf }) addAndMakeVisible (*b);
+        typeBox.onChange = [this] { setType(); };
+        outBox.onChange = [this] { setDevices(); };
+        inBox.onChange = [this] { setDevices(); };
+        rb.rate.onChange = [this] { report (rb.apply (ses.dm)); done(); };
+        rb.buf.onChange = [this] { report (rb.apply (ses.dm)); done(); };
+        panelBtn.setButtonText (U ("TAULER DE LA TARGETA"));
+        panelBtn.setTooltip (U ("Obre el tauler del controlador de la targeta (buffer, rellotge, entrades...)"));
+        panelBtn.onClick = [this] { openPanel(); };
+        addAndMakeVisible (panelBtn);
+        rescanBtn.setButtonText (U ("TORNA A MIRAR"));
+        rescanBtn.setTooltip (U ("Torna a mirar quines targetes hi ha (si n'has connectat una)"));
+        rescanBtn.onClick = [this] { if (auto* t = ses.dm.getCurrentDeviceTypeObject()) t->scanForDevices(); fill(); };
+        addAndMakeVisible (rescanBtn);
+        info.setFont (font (11.0f));
+        info.setColour (juce::Label::textColourId, text);
+        info.setJustificationType (juce::Justification::topLeft);
+        addAndMakeVisible (info);
+        ses.dm.addChangeListener (this);
+        fill();
+    }
+    ~DriverPanel() override { ses.dm.removeChangeListener (this); }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (m32ui::panel);
+        g.setColour (grid);
+        g.drawHorizontalLine (rb.rate.getY() - 8, 10.0f, (float) getWidth() - 10.0f);
+    }
+    void resized() override
+    {
+        auto a = getLocalBounds().reduced (12, 10);
+        title.setBounds (a.removeFromTop (20));
+        help.setBounds (a.removeFromTop (44));
+        a.removeFromTop (4);
+        auto line = [&] (juce::Label& l, juce::ComboBox& b)
+        {
+            auto r = a.removeFromTop (26);
+            l.setBounds (r.removeFromLeft (90));
+            b.setBounds (r.removeFromLeft (340).reduced (0, 1));
+            a.removeFromTop (6);
+        };
+        line (typeLabel, typeBox);
+        line (outLabel, outBox);
+        inLabel.setVisible (separate);
+        inBox.setVisible (separate);
+        if (separate) line (inLabel, inBox);
+        auto row = a.removeFromTop (28);
+        panelBtn.setBounds (row.removeFromLeft (190).reduced (0, 1));
+        rescanBtn.setBounds (row.removeFromRight (110).reduced (0, 1));
+        a.removeFromTop (6);
+        info.setBounds (a.removeFromTop (58));
+        a.removeFromTop (16);
+        row = a.removeFromTop (26);
+        rateLabel.setBounds (row.removeFromLeft (76));
+        rb.rate.setBounds (row.removeFromLeft (130).reduced (0, 1));
+        row.removeFromLeft (24);
+        bufLabel.setBounds (row.removeFromLeft (52));
+        rb.buf.setBounds (row.removeFromLeft (190).reduced (0, 1));
+        repaint();
+    }
+    int idealHeight() const { return 10 + 20 + 44 + 4 + (separate ? 3 : 2) * 32 + 28 + 6 + 58 + 16 + 26 + 14; }
+
+private:
+    // El nom de cada controlador, com el diu JUCE i com el diem aquí
+    static juce::String typeName (const juce::String& t)
+    {
+        if (t == "Windows Audio") return U ("WASAPI (compartit)");
+        if (t == "Windows Audio (Exclusive Mode)") return U ("WASAPI (exclusiu)");
+        if (t == "Windows Audio (Low Latency Mode)") return U ("WASAPI (baixa latència)");
+        return t;
+    }
+    void changeListenerCallback (juce::ChangeBroadcaster*) override { fill(); }
+
+    // Els desplegables, tal com és ara la targeta
+    void fill()
+    {
+        auto& dm = ses.dm;
+        typeBox.clear (juce::dontSendNotification);
+        const auto& types = dm.getAvailableDeviceTypes();
+        for (int k = 0; k < types.size(); ++k)
+        {
+            typeBox.addItem (typeName (types[k]->getTypeName()), k + 1);
+            if (types[k]->getTypeName() == dm.getCurrentAudioDeviceType()) typeBox.setSelectedId (k + 1, juce::dontSendNotification);
+        }
+        auto* t = dm.getCurrentDeviceTypeObject();
+        const bool wasSeparate = separate;
+        separate = t != nullptr && t->hasSeparateInputsAndOutputs();
+        outLabel.setText (separate ? U ("Sortida") : U ("Targeta"), juce::dontSendNotification);
+        const auto st = dm.getAudioDeviceSetup();
+        // (amb entrada i sortida a part, la primera opció és "cap": només sortides, o només entrades)
+        auto list = [&] (juce::ComboBox& b, juce::StringArray& names, bool inputs, const juce::String& cur)
+        {
+            b.clear (juce::dontSendNotification);
+            names.clear();
+            if (t == nullptr) return;
+            if (separate) names.add ({});
+            names.addArray (t->getDeviceNames (inputs));
+            for (int k = 0; k < names.size(); ++k)
+            {
+                b.addItem (names[k].isEmpty() ? U ("(cap)") : names[k], k + 1);
+                if (names[k] == cur) b.setSelectedId (k + 1, juce::dontSendNotification);
+            }
+            b.setTextWhenNothingSelected (U ("(cap targeta)"));
+            b.setTextWhenNoChoicesAvailable (U ("(no n'hi ha cap)"));
+        };
+        list (outBox, outNames, false, st.outputDeviceName);
+        list (inBox, inNames, true, st.inputDeviceName);
+        auto* d = dm.getCurrentAudioDevice();
+        panelBtn.setEnabled (d != nullptr && d->hasControlPanel());
+        rb.fill (dm);
+        updateInfo();
+        if (separate != wasSeparate)
+        {
+            if (auto* w = findParentComponentOfClass<juce::DialogWindow>()) w->setSize (w->getWidth(), idealHeight() + w->getHeight() - getHeight());
+            else setSize (getWidth() > 0 ? getWidth() : kWidth, idealHeight());
+        }
+        resized();
+    }
+    void updateInfo()
+    {
+        juce::String t;
+        const auto& dm = ses.dm;
+        if (dm.getCurrentAudioDeviceType() == "ASIO" && outNames.isEmpty())
+            t << U ("No hi ha cap controlador ASIO instal·lat: el de la targeta (de la web del fabricant) o ASIO4ALL.\n");
+        if (auto* d = dm.getCurrentAudioDevice())
+        {
+            const auto st = dm.getAudioDeviceSetup();
+            const double rate = d->getCurrentSampleRate();
+            const int lat = d->getInputLatencyInSamples() + d->getOutputLatencyInSamples();
+            t << U ("Ara: ") << (separate && st.inputDeviceName.isNotEmpty() && st.inputDeviceName != st.outputDeviceName
+                                     ? st.inputDeviceName + U (" (entrada) i ") + st.outputDeviceName + U (" (sortida)") : d->getName())
+              << U (", ") << d->getActiveInputChannels().countNumberOfSetBits() << U (" entrades i ")
+              << d->getActiveOutputChannels().countNumberOfSetBits() << U (" sortides");
+            if (rate > 0 && lat > 0) t << U (". Latència d'anada i tornada: ") << juce::String (1000.0 * lat / rate, 1).replace (".", ",") << " ms";
+            t << ".";
+            if (separate && st.inputDeviceName.isNotEmpty() && st.outputDeviceName.isNotEmpty() && st.inputDeviceName != st.outputDeviceName)
+                t << U ("\nCompte: l'entrada i la sortida són targetes diferents. Així fan talls encara que la CPU vagi baixa.");
+            if (rb.sizes.size() == 1 && d->hasControlPanel()) t << U ("\nEl buffer d'aquesta targeta es tria al seu tauler.");
+        }
+        else t << U ("Ara: cap targeta.");
+        info.setText (t, juce::dontSendNotification);
+    }
+    void setType()
+    {
+        const auto& types = ses.dm.getAvailableDeviceTypes();
+        const int id = typeBox.getSelectedId();
+        if (id <= 0 || id > types.size()) return;
+        types[id - 1]->scanForDevices();
+        ses.dm.setCurrentAudioDeviceType (types[id - 1]->getTypeName(), true);     // (obre la targeta de sempre d'aquest)
+        done();
+    }
+    void setDevices()
+    {
+        auto name = [] (const juce::ComboBox& b, const juce::StringArray& names) { const int id = b.getSelectedId(); return id > 0 && id <= names.size() ? names[id - 1] : juce::String(); };
+        auto setup = ses.dm.getAudioDeviceSetup();
+        setup.outputDeviceName = name (outBox, outNames);
+        setup.inputDeviceName = separate ? name (inBox, inNames) : setup.outputDeviceName;
+        setup.useDefaultInputChannels = setup.useDefaultOutputChannels = true;
+        report (ses.dm.setAudioDeviceSetup (setup, true));
+        done();
+    }
+    // El tauler del controlador (és del sistema: mentre és obert, l'app no respon). Si hi ha canviat res, la targeta es
+    // torna a obrir (com fa el selector de JUCE)
+    void openPanel()
+    {
+        auto* d = ses.dm.getCurrentAudioDevice();
+        if (d == nullptr || ! d->hasControlPanel()) return;
+        bool reopen = false;
+        {
+            juce::Component modal;
+            modal.setOpaque (true);
+            modal.addToDesktop (0);
+            modal.enterModalState();
+            reopen = d->showControlPanel();
+        }
+        if (reopen) { ses.dm.closeAudioDevice(); ses.dm.restartLastAudioDevice(); }
+        if (auto* top = getTopLevelComponent()) top->toFront (true);
+        done();
+    }
+    void done() { ses.saveState(); fill(); }
+    void report (const juce::String& err)
+    {
+        if (err.isNotEmpty())
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("Targeta de so"), err);
+    }
+
+    Session& ses;
+    juce::Label title, help, typeLabel, outLabel, inLabel, rateLabel, bufLabel, info;
+    juce::ComboBox typeBox, outBox, inBox;
+    juce::StringArray outNames, inNames;             // (les de outBox i inBox; "" és "cap")
+    RateBuffer rb;
+    juce::TextButton panelBtn, rescanBtn;
+    bool separate = false;                           // el controlador té entrades i sortides a part (WASAPI, DirectSound)
+};
+
+// A Windows (i on no hi ha l'agregat), el panell del controlador
+#if JUCE_MAC
+using SoundCardPanel = CardsPanel;
+#else
+using SoundCardPanel = DriverPanel;
+#endif
 
 // ============================================================================================================
 // L'aplicació: finestra i menús
@@ -4988,8 +5260,8 @@ public:
             case 31: case 32: case 33: case 35: case 37: case 39: s.setThreadSetting (id - 31); break;
             case 20:
             {
-                auto* sel = new CardsPanel (s);
-                sel->setSize (CardsPanel::kWidth, sel->idealHeight());
+                auto* sel = new SoundCardPanel (s);
+                sel->setSize (SoundCardPanel::kWidth, sel->idealHeight());
                 juce::DialogWindow::LaunchOptions o;
                 o.content.setOwned (sel);
                 o.dialogTitle = "Targetes de so";
@@ -5215,6 +5487,15 @@ private:
             f.deleteFile();
             juce::FileOutputStream out (f);
             juce::PNGImageFormat().writeImageToStream (cp.createComponentSnapshot (cp.getLocalBounds(), true, 1.0f), out);
+        }
+        {
+            // el de Windows (el controlador i la targeta; aquí, els controladors d'aquest sistema)
+            DriverPanel dp (s);
+            dp.setSize (DriverPanel::kWidth, dp.idealHeight());
+            juce::File f = dir.getChildFile ("mixer_controlador.png");
+            f.deleteFile();
+            juce::FileOutputStream out (f);
+            juce::PNGImageFormat().writeImageToStream (dp.createComponentSnapshot (dp.getLocalBounds(), true, 1.0f), out);
         }
         {
             // Arxiu -> Gravació... (el main i dos canals)
