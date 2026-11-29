@@ -52,6 +52,34 @@ namespace wingui
         drawMeterBar (g, area.withTrimmedLeft (w + 1.0f), r, muted);
     }
 
+    // Mesurador al costat d'un fader: va del -∞ al 0 dB del fader, amb la mateixa escala (un senyal a -10 dBFS arriba a la
+    // marca de -10; a 0 dBFS, a la de 0). Per sobre del 0, el pilot de saturació: vermell si passa de 0 dBFS.
+    // area: l'amplada (i on és) del mesurador; l'alçada la diu el fader (que ha de ser del mateix component pare).
+    inline void drawFaderMeter (juce::Graphics& g, juce::Rectangle<float> area, const juce::Slider& fader, float l, float r, bool stereo, bool muted)
+    {
+        const float y0 = (float) fader.getY();
+        const float top = y0 + (float) fader.getPositionOfValue (dbToPos (0.0)), bottom = y0 + (float) fader.getPositionOfValue (0.0);
+        if (bottom - top < 4.0f) return;
+        const auto span = area.withTop (top).withBottom (bottom);
+        auto bar = [&] (juce::Rectangle<float> b, float lin)
+        {
+            g.setColour (graphBg);
+            g.fillRect (b);
+            const float db = m32::map::gainToDb (lin);
+            if (db <= -90.0f) return;
+            const float y = y0 + (float) fader.getPositionOfValue (dbToPos (std::min (0.0f, db)));
+            g.setColour (muted ? mute.withAlpha (0.6f) : (db > 0 ? meterClip : db > -9 ? meterHot : meterOk));
+            g.fillRect (b.withTop (juce::jlimit (top, bottom, y)));
+        };
+        const auto led = area.withBottom (top - 3.0f).withTop (top - 9.0f);
+        g.setColour (std::max (l, r) > 1.0f ? meterClip : graphBg);
+        g.fillRect (led);
+        if (! stereo) { bar (span, std::max (l, r)); return; }
+        const float w = (span.getWidth() - 1.0f) * 0.5f;
+        bar (span.withWidth (w), l);
+        bar (span.withTrimmedLeft (w + 1.0f), r);
+    }
+
     // Barra de reducció de guany (de dalt cap avall): 0 a dalt, 'rangeDb' a baix. 'gr' = 1 - guany
     inline void drawGrBar (juce::Graphics& g, juce::Rectangle<float> bar, float gr, juce::Colour col, float rangeDb = 30.0f)
     {

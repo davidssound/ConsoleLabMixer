@@ -30,6 +30,12 @@ void destroy (const char* uid = kUid);
 bool exists();
 // L'ordre de les targetes a l'agregat d'ara (UID), el dels canals: les entrades i les sortides de la primera van primer
 std::vector<std::string> order (const char* uid = kUid);
+// Totes les targetes de l'agregat a la mateixa freqüència: l'agregat només canvia la del rellotge, i les altres es
+// quedarien a la seva (amb la deriva corregida, és a dir, convertida). Posa la freqüència a les que no la tenen; les que
+// no la poden fer van a 'failed' (el nom). Torna quantes ha canviat.
+int syncRates (double rate, std::vector<std::string>& failed, const char* uid = kUid);
+// Una targeta (UID) a una freqüència, si la pot fer (també per tornar-la on era)
+bool setRate (const std::string& deviceUid, double rate);
 
 // Les entrades i les sortides, cadascuna en el seu ordre. L'agregat les posa totes en l'ordre de les targetes (el
 // mateix per a entrades i sortides, i hi són totes); l'app les renumera: map[k] és el número (des de 0) que fa servir el

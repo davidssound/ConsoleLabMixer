@@ -5,6 +5,7 @@
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <algorithm>
+#include <cmath>
 
 namespace multicard {
 namespace {
@@ -100,6 +101,51 @@ std::vector<std::string> order (const char* aggUid)
     return out;
 }
 
+bool setRate (const std::string& deviceUid, double rate)
+{
+    const AudioObjectID id = find (deviceUid);
+    if (id == kAudioObjectUnknown || rate <= 0) return false;
+    const auto ra = addr (kAudioDevicePropertyNominalSampleRate);
+    Float64 now = 0; UInt32 size = sizeof (now);
+    if (AudioObjectGetPropertyData (id, &ra, 0, nullptr, &size, &now) == noErr && std::abs (now - rate) < 0.5) return true;
+    // la pot fer? (les freqüències que diu la targeta: valors o franges)
+    bool can = false;
+    const auto av = addr (kAudioDevicePropertyAvailableNominalSampleRates);
+    if (AudioObjectGetPropertyDataSize (id, &av, 0, nullptr, &size) == noErr && size > 0)
+    {
+        std::vector<AudioValueRange> rs (size / sizeof (AudioValueRange));
+        if (AudioObjectGetPropertyData (id, &av, 0, nullptr, &size, rs.data()) == noErr)
+            for (const auto& r : rs) can = can || (rate >= r.mMinimum - 0.5 && rate <= r.mMaximum + 0.5);
+    }
+    Float64 want = rate;
+    if (! can || AudioObjectSetPropertyData (id, &ra, 0, nullptr, sizeof (want), &want) != noErr) return false;
+    // (el HAL hi arriba una mica després)
+    for (int i = 0; i < 20; ++i)
+    {
+        size = sizeof (now);
+        if (AudioObjectGetPropertyData (id, &ra, 0, nullptr, &size, &now) == noErr && std::abs (now - rate) < 0.5) return true;
+        settle (0.05);
+    }
+    return false;
+}
+
+int syncRates (double rate, std::vector<std::string>& failed, const char* aggUid)
+{
+    if (rate <= 0) return 0;
+    int changed = 0;
+    for (const auto& u : order (aggUid))
+    {
+        const AudioObjectID id = find (u);
+        if (id == kAudioObjectUnknown) continue;
+        const auto ra = addr (kAudioDevicePropertyNominalSampleRate);
+        Float64 now = 0; UInt32 size = sizeof (now);
+        if (AudioObjectGetPropertyData (id, &ra, 0, nullptr, &size, &now) == noErr && std::abs (now - rate) < 0.5) continue;
+        if (setRate (u, rate)) ++changed;
+        else failed.push_back (stringProp (id, kAudioObjectPropertyName));
+    }
+    return changed;
+}
+
 void destroy (const char* aggUid)
 {
     const AudioObjectID id = find (aggUid);
@@ -160,6 +206,8 @@ bool create (const std::vector<std::string>&, const std::string&, std::string& e
 void destroy (const char*) {}
 bool exists() { return false; }
 std::vector<std::string> order (const char*) { return {}; }
+int syncRates (double, std::vector<std::string>&, const char*) { return 0; }
+bool setRate (const std::string&, double) { return false; }
 } // namespace multicard
 
 #endif

@@ -600,6 +600,16 @@ public:
     // L'ON / OFF d'un plugin: el de l'insert, o el del lloc GATE / COMP
     static std::string pluginOnPath (const std::string& p) { return p.rfind ("ins/", 0) == 0 ? p + "/on" : p.substr (0, p.find ('/')) + "/on"; }
     void select (int id) { selected = id; changed(); }
+    // Visualització -> Sense gràfics: la pàgina CANAL sense els gràfics del GATE, la DINÀMICA i l'EQ (i els controls,
+    // més grans). És de l'app, no del xou.
+    bool noGraphs() const { return shot ? shotNoGraphs : settings->getBoolValue ("noGraphs", false); }
+    void setNoGraphs (bool v)
+    {
+        if (shot) shotNoGraphs = v;                               // (les captures: sense tocar la configuració)
+        else { settings->setValue ("noGraphs", v); settings->saveIfNeeded(); }
+        changed();
+    }
+    bool shotNoGraphs = false;
 
     // ---- Arxiu --------------------------------------------------------------------------------------------
     // Hi ha canvis sense desar? (`unsaved` el posa el temporitzador: la versió compta pel canvi d'ara mateix)
@@ -944,6 +954,15 @@ private:
         {
             if (recording && std::abs (newRate.load() - rate) > 0.5) stopRecording();    // (una altra freqüència: la presa s'acaba)
             rate = newRate.load();
+            // l'agregat: les targetes que no fan de rellotge, a la mateixa freqüència (si no, l'agregat les convertiria i,
+            // p. ex., el BlackHole es quedaria a 44,1 kHz amb la taula a 96 kHz). En engegar i si algú la canvia a fora.
+            if (! shot)
+                if (auto* d = dm.getCurrentAudioDevice(); d != nullptr && d->getName() == multicard::kName)
+                {
+                    std::vector<std::string> failed;
+                    if (multicard::syncRates (rate, failed) > 0) std::printf ("Diverses targetes: freqüència igualada a %.0f Hz\n", rate);
+                    for (const auto& n : failed) std::printf ("Diverses targetes: %s no pot anar a %.0f Hz\n", n.c_str(), rate);
+                }
             engine.prepare (rate);
             rack->setRate (rate);
             fxRack.setRate (rate);
@@ -2256,7 +2275,7 @@ private:
             }
             else g.drawText (src, info, juce::Justification::centred);
             paintMini (g);
-            drawMeterPair (g, meterArea.toFloat(), hold, holdR, true, muteBtn.getToggleState());
+            drawFaderMeter (g, meterArea.toFloat(), fader, hold, holdR, true, muteBtn.getToggleState());
             if (sofTarget >= 0)
             {
                 // SOF: el fader és l'envio (el color del bus o la matriu); en un subgrup, el del canal, bloquejat
@@ -2669,7 +2688,7 @@ public:
             g.fillRoundedRectangle (title.getBounds().getUnion (nameEd.getBounds()).expanded (8, 1).toFloat(), 4.0f);
         }
         if (insNote.isNotEmpty()) { g.setColour (dimText); g.setFont (font (11.0f)); g.drawFittedText (insNote, insNoteArea, juce::Justification::topLeft, 3); }
-        drawMeterPair (g, meterArea.toFloat(), hold, holdR, true, ses.model.getFlag (cur(), "mute"));
+        drawFaderMeter (g, meterArea.toFloat(), fader, hold, holdR, true, ses.model.getFlag (cur(), "mute"));
         drawFaderScale (g, fader);
         g.setColour (text); g.setFont (font (10.0f));
         g.drawText (dbText (posToDb (fader.getValue())), dbArea, juce::Justification::centred);
@@ -2824,7 +2843,7 @@ private:
     // (a cada fotograma) Demana l'espectre de la tira al motor i el fa caure a poc a poc (com un mesurador)
     void tickRta()
     {
-        const int want = rtaBtn.getToggleState() && eqGraph.isVisible() && isShowing() ? cur() : -1;
+        const int want = rtaBtn.getToggleState() && eqGraph.isVisible() && eqGraph.getParentComponent() != nullptr && isShowing() ? cur() : -1;
         const bool post = rtaPosBtn.getToggleState();
         if (want != rtaFor || post != rtaPost)
         {
@@ -3114,6 +3133,7 @@ private:
         s += "|eq" + std::to_string (ses.model.eqBandCount (id)) + ":" + std::to_string (eqSel) + ":"
            + (eqSel >= 0 ? ses.model.getText (id, band (eqSel) + "/shape") + (ses.model.getFlag (id, band (eqSel) + "/auto") ? "A" : "M") + (ses.model.getFlag (id, band (eqSel) + "/dyn") ? "D" : "-") : std::string());
         for (int b = 0; b < ses.model.eqBandCount (id); ++b) s += ses.model.getFlag (id, band (b) + "/on") ? "1" : "0";
+        s += ses.noGraphs() ? "|sense" : "|grafics";
         return s;
     }
 
@@ -3261,14 +3281,19 @@ private:
                 busModeBox = own (std::move (mb), gBus);
             }
             // GATE i DINÀMICA (amb un plugin al lloc, sense gràfic)
+            // (Visualització -> Sense gràfics: cap gràfic, i l'RTA tampoc: és el fons del gràfic de l'EQ)
+            const bool graphs = ! ses.noGraphs();
             dynControls ("gate", m32ui::gate, gGateHead, gGate);
-            if (ses.model.getText (id, "gate/mdl") != mixer::kPluginModel) addAndMakeVisible (gateGraph);
+            if (graphs && ses.model.getText (id, "gate/mdl") != mixer::kPluginModel) addAndMakeVisible (gateGraph);
             dynControls ("dyn", m32ui::dyn, gDynHead, gDyn);
-            if (ses.model.getText (id, "dyn/mdl") != mixer::kPluginModel) addAndMakeVisible (dynGraph);
+            if (graphs && ses.model.getText (id, "dyn/mdl") != mixer::kPluginModel) addAndMakeVisible (dynGraph);
             // EQ
             own (std::make_unique<MToggle> (ses, idFn(), "eq/on", "EQ", m32ui::eq), gEqHead);
-            for (auto* b : { &rtaBtn, &rtaPosBtn }) { addAndMakeVisible (*b); gEqHead.push_back (b); }
-            addAndMakeVisible (eqGraph);
+            if (graphs)
+            {
+                for (auto* b : { &rtaBtn, &rtaPosBtn }) { addAndMakeVisible (*b); gEqHead.push_back (b); }
+                addAndMakeVisible (eqGraph);
+            }
             eqControls (id);
             // ENVIAMENTS: una cel·la per envio (destí, nivell, presa, ON, treu) i "+ Envia a..."
             for (int t : ses.model.sendTargets (id))
@@ -3548,6 +3573,23 @@ private:
         grid (cs, g, cols, kh);
         return a;
     }
+    // Sense gràfics: una graella centrada que omple l'espai (cada cel·la, fins a maxH); els potenciòmetres, grans. Els
+    // botons i els desplegables, de la seva alçada, al mig de la cel·la.
+    static void bigGrid (const std::vector<juce::Component*>& cs, juce::Rectangle<int> a, int cols, int maxH)
+    {
+        if (cs.empty() || cols <= 0) return;
+        const int rows = ((int) cs.size() + cols - 1) / cols;
+        const int h = juce::jlimit (40, maxH, a.getHeight() / rows);
+        const int w = std::min (a.getWidth() / cols, maxH);
+        const int x0 = a.getX() + (a.getWidth() - w * cols) / 2;
+        for (size_t k = 0; k < cs.size(); ++k)
+        {
+            const juce::Rectangle<int> cell (x0 + (int) (k % (size_t) cols) * w, a.getY() + (int) (k / (size_t) cols) * h, w, h);
+            if (auto* kn = dynamic_cast<Knob*> (cs[k])) { kn->setBig (h >= 80); kn->setBounds (cell.reduced (4, 3)); }
+            else if (dynamic_cast<juce::Button*> (cs[k]) != nullptr) cs[k]->setBounds (cell.withSizeKeepingCentre (w - 14, 30));
+            else cs[k]->setBounds (cell.withSizeKeepingCentre (w - 10, std::min (h, 44)));
+        }
+    }
     void layoutContent()
     {
         if (cur() < 0) return;
@@ -3568,13 +3610,22 @@ private:
             if (busModeBox != nullptr) busModeBox->setBounds (a.removeFromTop (42));
         }
         // GATE / DINÀMICA: el botó i el model a dalt, el gràfic al mig, els controls a baix
-        auto dynBox = [] (juce::Rectangle<int> box, std::vector<juce::Component*>& head, std::vector<juce::Component*>& knobs, DynGraph& gph, int cols)
+        const bool graphs = ! ses.noGraphs();
+        auto dynBox = [this, graphs] (juce::Rectangle<int> box, std::vector<juce::Component*>& head, std::vector<juce::Component*>& knobs, DynGraph& gph, int cols,
+                                      const char* slot)
         {
             auto a = box.reduced (8).withTrimmedTop (22);
             auto h = a.removeFromTop (26);
             if (head.size() >= 2) { head[0]->setBounds (h.removeFromLeft (70)); h.removeFromLeft (6); head[1]->setBounds (h); }
             a.removeFromTop (6);
-            if (gph.getParentComponent() == nullptr)                  // un plugin al lloc: el nom (obre la finestra), gran
+            const bool plugin = ses.model.getText (cur(), std::string (slot) + "/mdl") == mixer::kPluginModel;
+            if (! graphs && ! plugin)                                 // sense gràfic: els controls ocupen tota la caixa, més grans
+            {
+                a.removeFromTop (4);
+                bigGrid (knobs, a, cols, 120);
+                return;
+            }
+            if (plugin)                                               // un plugin al lloc: el nom (obre la finestra), gran
             {
                 if (! knobs.empty()) knobs[0]->setBounds (a.removeFromTop (40));
                 a.removeFromTop (4);
@@ -3587,41 +3638,75 @@ private:
             gph.setBounds (g.withSizeKeepingCentre (s, s));
             gph.setVisible (s >= 40);
         };
-        dynBox (boxGate, gGateHead, gGate, gateGraph, 3);
-        dynBox (boxDyn, gDynHead, gDyn, dynGraph, 4);
+        dynBox (boxGate, gGateHead, gGate, gateGraph, 3, "gate");
+        dynBox (boxDyn, gDynHead, gDyn, dynGraph, 4, "dyn");
         // EQ: botó, gràfic i una columna per banda (tipus, G, F, Q)
         {
             auto a = boxEq.reduced (8).withTrimmedTop (22);
-            if (gEqHead.size() >= 3)
+            if (! gEqHead.empty())
             {
                 auto h = a.removeFromTop (26);
                 gEqHead[0]->setBounds (h.removeFromLeft (70));
-                gEqHead[2]->setBounds (h.removeFromRight (64));
-                h.removeFromRight (4);
-                gEqHead[1]->setBounds (h.removeFromRight (48));
+                if (gEqHead.size() >= 3)                                       // (RTA i POST EQ: només amb el gràfic)
+                {
+                    gEqHead[2]->setBounds (h.removeFromRight (64));
+                    h.removeFromRight (4);
+                    gEqHead[1]->setBounds (h.removeFromRight (48));
+                }
             }
             a.removeFromTop (6);
-            // a baix: els botons de les bandes i els controls de la triada; la resta, el gràfic
-            auto ctl = a.removeFromBottom (std::min (a.getHeight() / 2, 66));
-            auto chips = a.removeFromBottom (22);
-            eqGraph.setBounds (a.withTrimmedBottom (4));
-            for (auto* c : gEqChips) { c->setBounds (chips.removeFromLeft (26).withTrimmedRight (3)); }
-            ctl.removeFromTop (4);
-            if (gEq.size() == 1) gEq[0]->setBounds (ctl);                       // (sense bandes: el text)
-            else if (! gEq.empty())
+            if (! graphs)
             {
-                // ON, DIN, AUTO i × d'amplada fixa; FORMA i PENDENT, desplegables (3 parts); FREQ, GUANY, Q, RANG i
-                // LLINDAR, potenciòmetres (2 parts)
-                auto btnW = [] (juce::Component* c) { return dynamic_cast<MToggle*> (c) != nullptr ? 44 : dynamic_cast<juce::TextButton*> (c) != nullptr ? 26 : 0; };
-                int units = 0, fixed = 0;
-                for (auto* c : gEq) { fixed += btnW (c); units += btnW (c) > 0 ? 0 : dynamic_cast<MChoice*> (c) != nullptr ? 3 : 2; }
-                const int u = std::max (0, ctl.getWidth() - fixed) / std::max (1, units);
-                for (auto* c : gEq)
+                // sense gràfic: els botons de les bandes, grans; a sota, els botons i desplegables de la triada, i a sota
+                // de tot, els seus potenciòmetres, grans
+                auto chips = a.removeFromTop (34);
+                for (auto* c : gEqChips) c->setBounds (chips.removeFromLeft (44).withTrimmedRight (4));
+                a.removeFromTop (12);
+                if (gEq.size() == 1) gEq[0]->setBounds (a.removeFromTop (40));                         // (sense bandes: el text)
+                else if (! gEq.empty())
                 {
-                    const int bw = btnW (c);
-                    const int w = bw > 0 ? bw : dynamic_cast<MChoice*> (c) != nullptr ? 3 * u : 2 * u;
-                    auto cell = ctl.removeFromLeft (w).reduced (2, 0);
-                    c->setBounds (bw > 0 ? cell.withSizeKeepingCentre (cell.getWidth(), 24) : cell);
+                    std::vector<juce::Component*> small, knobs;
+                    for (auto* c : gEq) (dynamic_cast<Knob*> (c) != nullptr ? knobs : small).push_back (c);
+                    auto row = a.removeFromTop (44);
+                    int units = 0, fixed = 0;
+                    auto btnW = [] (juce::Component* c) { return dynamic_cast<MToggle*> (c) != nullptr ? 60 : dynamic_cast<juce::TextButton*> (c) != nullptr ? 34 : 0; };
+                    for (auto* c : small) { fixed += btnW (c) + 6; units += btnW (c) > 0 ? 0 : 1; }
+                    const int u = std::min (170, std::max (0, row.getWidth() - fixed) / std::max (1, units));
+                    for (auto* c : small)
+                    {
+                        const int bw = btnW (c);
+                        auto cell = row.removeFromLeft (bw > 0 ? bw : u);
+                        row.removeFromLeft (6);
+                        c->setBounds (bw > 0 ? cell.withSizeKeepingCentre (cell.getWidth(), 30) : cell);
+                    }
+                    a.removeFromTop (14);
+                    bigGrid (knobs, a, std::max (1, (int) knobs.size()), 140);
+                }
+            }
+            else
+            {
+                // a baix: els botons de les bandes i els controls de la triada; la resta, el gràfic
+                auto ctl = a.removeFromBottom (std::min (a.getHeight() / 2, 66));
+                auto chips = a.removeFromBottom (22);
+                eqGraph.setBounds (a.withTrimmedBottom (4));
+                for (auto* c : gEqChips) { c->setBounds (chips.removeFromLeft (26).withTrimmedRight (3)); }
+                ctl.removeFromTop (4);
+                if (gEq.size() == 1) gEq[0]->setBounds (ctl);                       // (sense bandes: el text)
+                else if (! gEq.empty())
+                {
+                    // ON, DIN, AUTO i × d'amplada fixa; FORMA i PENDENT, desplegables (3 parts); FREQ, GUANY, Q, RANG i
+                    // LLINDAR, potenciòmetres (2 parts)
+                    auto btnW = [] (juce::Component* c) { return dynamic_cast<MToggle*> (c) != nullptr ? 44 : dynamic_cast<juce::TextButton*> (c) != nullptr ? 26 : 0; };
+                    int units = 0, fixed = 0;
+                    for (auto* c : gEq) { fixed += btnW (c); units += btnW (c) > 0 ? 0 : dynamic_cast<MChoice*> (c) != nullptr ? 3 : 2; }
+                    const int u = std::max (0, ctl.getWidth() - fixed) / std::max (1, units);
+                    for (auto* c : gEq)
+                    {
+                        const int bw = btnW (c);
+                        const int w = bw > 0 ? bw : dynamic_cast<MChoice*> (c) != nullptr ? 3 * u : 2 * u;
+                        auto cell = ctl.removeFromLeft (w).reduced (2, 0);
+                        c->setBounds (bw > 0 ? cell.withSizeKeepingCentre (cell.getWidth(), 24) : cell);
+                    }
                 }
             }
         }
@@ -3697,8 +3782,10 @@ private:
             }
             a.removeFromTop (8);
             dbArea = a.removeFromBottom (16);
+            // el fader (amb l'escala a l'esquerra) i el mesurador enganxat a la dreta, junts i al mig (com a CANALS)
+            a = a.withSizeKeepingCentre (std::min (a.getWidth(), 72), a.getHeight());
             meterArea = a.removeFromRight (12);
-            a.removeFromRight (2);
+            a.removeFromRight (1);
             fader.setBounds (a);
         }
         repaint();
@@ -4673,7 +4760,18 @@ struct RateBuffer
         auto setup = dm.getAudioDeviceSetup();
         if (const int r = rate.getSelectedId(); r > 0 && r <= rates.size()) setup.sampleRate = rates[r - 1];
         if (const int b = buf.getSelectedId(); b > 0 && b <= sizes.size()) setup.bufferSize = sizes[b - 1];
-        return dm.setAudioDeviceSetup (setup, true);
+        // l'agregat (diverses targetes): abans, totes les targetes a la freqüència nova (l'agregat només canviaria la del
+        // rellotge; vegeu multicard::syncRates)
+        juce::String warn;
+        if (auto* d = dm.getCurrentAudioDevice(); d != nullptr && d->getName() == multicard::kName && setup.sampleRate > 0)
+        {
+            std::vector<std::string> failed;
+            multicard::syncRates (setup.sampleRate, failed);
+            for (const auto& n : failed)
+                warn << U ("\n") << juce::String::fromUTF8 (n.c_str()) << U (" no pot anar a ") << juce::String (setup.sampleRate / 1000.0, 1) << U (" kHz: l'agregat la convertirà.");
+        }
+        const auto err = dm.setAudioDeviceSetup (setup, true);
+        return (err + warn).trim();
     }
 };
 
@@ -5789,6 +5887,8 @@ public:
             // les pàgines, cadascuna en una finestra a part (o a la principal)
             for (int k = 0; k < 3; ++k)
                 m.addItem (50 + k, juce::String (MixerView::kNames[k]) + U (" en una finestra a part"), view() != nullptr, view() != nullptr && view()->isApart (k));
+            m.addSeparator();
+            m.addItem (53, U ("Sense gràfics (controls més grans)"), true, ses->noGraphs());
         }
         else if (idx == 3)
         {
@@ -5859,6 +5959,7 @@ public:
             case 298: s.templatesDir().createDirectory(); s.templatesDir().startAsProcess(); break;
             case 6: saveTemplateDialog(); break;
             case 50: case 51: case 52: if (auto* v = view()) v->setApart (id - 50, ! v->isApart (id - 50)); break;
+            case 53: s.setNoGraphs (! s.noGraphs()); break;
             case 1: askToSave ([this] { ses->newScene(); }); break;
             case 2:
                 chooser = std::make_unique<juce::FileChooser> (U ("Obre un xou"), s.currentFile.existsAsFile() ? s.currentFile.getParentDirectory() : juce::File(), "*.clmix;*.json;*.clmtpl");
@@ -6156,6 +6257,7 @@ private:
         v.setBank (2); snap ("mixer_canals_busos");
         v.setBank (0);
         v.setPage (1); snap ("mixer_canal");
+        s.setNoGraphs (true); snap ("mixer_canal_sense_grafics"); s.setNoGraphs (false);
         s.selected = ids[2]; s.changed(); snap ("mixer_canal_la2a");
         s.selected = bus; s.changed(); snap ("mixer_canal_bus");
         {   // el Wave Designer al COMP i el Transient Designer (circuit) al GATE (fxkit/dyn)
@@ -6770,6 +6872,30 @@ private:
                                  in[0].toRawUTF8(), b.ins + 1, in[b.ins].toRawUTF8(), out[0].toRawUTF8(), b.outs + 1, out[b.outs].toRawUTF8());
                 }
                 dr.closeAudioDevice();
+            }
+        }
+        // la freqüència: una targeta a una altra freqüència que la del rellotge s'hi posa (syncRates), i després es torna on era
+        {
+            size_t ci = 0;
+            for (size_t k = 1; k < devs.size(); ++k) if (std::abs (devs[k].rate - a.rate) >= 1.0 && devs[k].rate > 0) { ci = k; break; }
+            if (ci == 0) std::printf ("       (cap targeta a una altra freqüència que %s: no es prova igualar-la)\n", a.name.c_str());
+            else
+            {
+                const auto& c = devs[ci];
+                if (multicard::create ({ a.uid, c.uid }, a.uid, err, multicard::kTestUid))
+                {
+                    std::vector<std::string> failed;
+                    const int n = multicard::syncRates (a.rate, failed, multicard::kTestUid);
+                    double now = 0;
+                    for (const auto& d : multicard::list()) if (d.uid == c.uid) now = d.rate;
+                    check ((n == 1 && std::abs (now - a.rate) < 1.0) || (n == 0 && failed.size() == 1),
+                           U ("igualar la freqüència: ") + S (c.name) + " " + juce::String (c.rate, 0) + U (" Hz -> ") + juce::String (now, 0)
+                           + U (" Hz (la del rellotge, ") + S (a.name) + U (": ") + juce::String (a.rate, 0) + U (" Hz)")
+                           + (failed.empty() ? juce::String() : U (" · no la pot fer")));
+                    multicard::destroy (multicard::kTestUid);
+                    check (multicard::setRate (c.uid, c.rate), U ("i tornar-la on era (") + juce::String (c.rate, 0) + U (" Hz)"));
+                }
+                else check (false, U ("l'agregat per igualar la freqüència: ") + S (err));
             }
         }
         // de punta a punta: la sessió obre l'agregat (a, b) amb les sortides de b primer

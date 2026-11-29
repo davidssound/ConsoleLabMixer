@@ -185,11 +185,19 @@ els circuits del LA-2A i el 1176).
   INSERTS, DELAY i el fader) i **E/S**. La barra de reducció del GATE ensenya la reducció d'ara (segueix l'atac, el hold i
   l'alliberament de la porta); la del COMP, el pic i cau a poc a poc. A CANALS, els bancs **TOTS**, **CANALS**, **BUSOS** i **MAINS · MATRIUS**. Cada banc recorda on el tenies
   (l'scroll de costat), també quan tornes de CANAL o d'E/S i en tornar a obrir l'app.
+- **Els mesuradors del fader** (CANALS i CANAL) fan el llarg del fader del -∞ al 0 dB, amb la seva escala: un senyal a
+  -10 dBFS arriba a la marca de -10, i a 0 dBFS, a la de 0 (fan servir la mateixa corba que el fader, la de la WING).
+  A sobre, a l'altura del 0, el pilot de saturació: vermell quan passa de 0 dBFS.
 - **Finestres a part:** cada pàgina (CANALS, CANAL, E/S) pot anar en una finestra seva, per tenir-les en pantalles
   diferents: clic dret a la pestanya (o **Visualització**) → "En una finestra a part". La pestanya duu un símbol de
   finestra i, en clicar-la, la porta al davant. Si CANAL és a part, el clic al nom d'un canal a CANALS el mostra en aquella
   finestra (sense treure-li el teclat a CANALS). Tancar la finestra la torna a la principal. Les que són a part, i on són
   (també en una altra pantalla), es recorden en tornar a obrir l'app. Les dreceres de teclat hi funcionen igual.
+- **Sense gràfics** (Visualització → Sense gràfics (controls més grans)): la pàgina CANAL sense els gràfics del GATE i
+  de la DINÀMICA (ni la barra de reducció de guany) ni el de l'EQ (ni l'RTA). Els controls ocupen tota la caixa, amb els
+  potenciòmetres més grans (i el títol i el valor); a l'EQ, els botons de les bandes grans, a sota els botons i
+  desplegables de la banda triada i, a sota de tot, els seus potenciòmetres. És de l'app (no del xou): es recorda en
+  tornar-la a obrir.
 - **Pantalles petites:** si una finestra és més petita del que necessita (la principal i CANAL, 1200 x 720 i 1200 x 650),
   el contingut s'encongeix perquè hi càpiga tot: una pantalla de 1024 x 768 a pantalla completa ho mostra sencer, al 85 %.
 - **L'ordre dels canals:** encén **ORDENA** a CANALS i arrossega el nom d'un canal (una línia taronja diu on anirà).
@@ -376,7 +384,7 @@ El plugin LTC no es copia sol a la carpeta de VST3.
 - `"Console Lab Mixer" --scene-test`: les escenes pel camí de l'app, com si arribessin el MIDI i l'LTC: Program Change
   (i el canal), MSC GO, l'LTC (salta, torna enrere, a mà mana, SEGUEIX apagat), l'MTC, SAFE (també d'un sol paràmetre), GO / ANTERIOR, desfer i
   desar. Sense targeta ni dispositius MIDI, amb una configuració a part.
-- `"Console Lab Mixer" --shot carpeta`: captures de les pàgines i dels diàlegs de targetes, de gravació i d'escenes, i
+- `"Console Lab Mixer" --shot carpeta`: captures de les pàgines (CANAL també sense gràfics) i dels diàlegs de targetes, de gravació i d'escenes, i
   la finestra d'un plugin amb la barra, la pantalla de càrrega, i el de GANGS (no obre la targeta ni desa res).
 - `"Console Lab Mixer" --record-test`: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, pel mateix camí
   que el botó GRAVA, i llegeix els WAV (canals, mostres, format, nivell).

@@ -67,12 +67,25 @@ public:
     void resized() override
     {
         auto r = getLocalBounds();
-        caption.setBounds (r.removeFromTop (13));
+        caption.setBounds (r.removeFromTop (big ? 17 : 13));
         slider.setBounds (r);
+    }
+    // Gran (la pàgina CANAL sense gràfics): el títol i el valor, més grans (el potenciòmetre creix amb la mida)
+    void setBig (bool b)
+    {
+        if (b == big) return;
+        big = b;
+        caption.setFont (m32ui::font (b ? 13.0f : 11.0f, true));
+        slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, b ? 86 : 70, b ? 20 : 15);     // (torna a fer el quadre)
+        if (b)
+            for (auto* c : slider.getChildren())
+                if (auto* l = dynamic_cast<juce::Label*> (c)) l->setFont (m32ui::font (15.0f, true));
+        resized();
     }
 
     juce::Slider slider;
     juce::Label caption;
+    bool big = false;
 };
 
 // Gràfic de l'EQ, com el de la Pro-Q 3 (l'EQ és mixer::pq, core/mixer/ProEq.h): la corba total, la de cada banda (la
