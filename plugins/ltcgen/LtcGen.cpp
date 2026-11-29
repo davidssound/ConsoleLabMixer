@@ -8,6 +8,7 @@
 //
 // Freqüències: 23,976, 24, 25, 29,97 DF, 29,97 ND i 30. Sortida: tots els canals, o només l'1 o el 2 (els altres,
 // en silenci). El que entra no surt: el plugin fa de generador.
+#include <limits>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "mixer/Timecode.h"
@@ -98,7 +99,9 @@ public:
     const juce::String getName() const override { return "CLM Generador LTC"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.0; }
+    // Cua infinita: és un generador, i el que entra és silenci. Amb cua 0, Logic (i d'altres) deixa de cridar el plugin
+    // quan l'entrada és en silenci (no hi ha regió a la pista, o la pista no té entrada), i no surt res en cap mode.
+    double getTailLengthSeconds() const override { return std::numeric_limits<double>::infinity(); }
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
     void setCurrentProgram (int) override {}

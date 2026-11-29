@@ -275,7 +275,9 @@ els circuits del LA-2A i el 1176).
   entra no surt. **Nivell** en dBFS (-12 per defecte). Els flancs pugen en 25 µs (el que diu la norma), sense aliàsing,
   i hi ha el bit de correcció de polaritat. Es compila amb la resta i es copia sol a `~/Library/Audio/Plug-Ins`
   (VST3 i Components); l'app autònoma és a `build/CLMLtcGen_artefacts/Debug/Standalone/`. Al DAW va com a efecte en
-  una pista d'àudio o auxiliar (que no estigui en silenci i que es processi encara que no hi hagi regions).
+  un **auxiliar** (a Logic, en una pista d'àudio sense regions no sona: Logic no la processa). Diu que té la **cua infinita**: si no, Logic (i d'altres) deixa de cridar els efectes
+  quan l'entrada és en silenci (una pista sense regions) i no en sortia res. Després de recompilar-lo, cal tancar i
+  tornar a obrir el DAW.
 - **Targetes de so** (Configuració → Targetes de so...): dues columnes, **ENTRADES** (d'on venen) i **SORTIDES** (per on
   surten). A cada una, marca les targetes que hi vols i posa-les en ordre amb ▲ ▼ (les marcades van a dalt, amb el
   número i els canals que els tocaran: "1 · BlackHole 64ch IN 1-64"). Una targeta pot ser a totes dues columnes o
