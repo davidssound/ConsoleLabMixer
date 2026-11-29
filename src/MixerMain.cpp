@@ -6831,6 +6831,18 @@ private:
         auto check = [&] (bool ok, const juce::String& what) { std::printf ("%s  %s\n", ok ? "ok   " : "FALLA", what.toRawUTF8()); if (! ok) ++fails; };
         const auto devs = multicard::list();
         for (const auto& d : devs) std::printf ("       %s: IN %d, OUT %d, %.0f Hz\n", d.name.c_str(), d.ins, d.outs, d.rate);
+        // en acabar (passi el que passi), cada targeta torna a la freqüència que tenia (els agregats de la prova la canvien)
+        struct Restore
+        {
+            std::vector<multicard::Device> was;
+            ~Restore()
+            {
+                for (const auto& now : multicard::list())
+                    for (const auto& w : was)
+                        if (w.uid == now.uid && w.rate > 0 && std::abs (w.rate - now.rate) >= 1.0)
+                            std::printf ("       %s torna a %.0f Hz: %s\n", w.name.c_str(), w.rate, multicard::setRate (w.uid, w.rate) ? "ok" : "NO HA POGUT");
+            }
+        } restore { devs };
         // dues targetes: la primera (el rellotge) i una altra
         if (devs.size() < 2) { std::printf ("Calen dues targetes per provar-ho\n"); return false; }
         // entrades i sortides, cadascuna en el seu ordre (channelMap): BH (4 canals) i UMC (2) a l'agregat
@@ -6878,6 +6890,8 @@ private:
         {
             size_t ci = 0;
             for (size_t k = 1; k < devs.size(); ++k) if (std::abs (devs[k].rate - a.rate) >= 1.0 && devs[k].rate > 0) { ci = k; break; }
+            for (size_t k = 1; k < devs.size(); ++k)                     // (millor una amb entrades i sortides: el BlackHole)
+                if (std::abs (devs[k].rate - a.rate) >= 1.0 && devs[k].rate > 0 && devs[k].ins > 0 && devs[k].outs > 0) { ci = k; break; }
             if (ci == 0) std::printf ("       (cap targeta a una altra freqüència que %s: no es prova igualar-la)\n", a.name.c_str());
             else
             {
@@ -6888,12 +6902,14 @@ private:
                     const int n = multicard::syncRates (a.rate, failed, multicard::kTestUid);
                     double now = 0;
                     for (const auto& d : multicard::list()) if (d.uid == c.uid) now = d.rate;
-                    check ((n == 1 && std::abs (now - a.rate) < 1.0) || (n == 0 && failed.size() == 1),
+                    const bool cantDo = std::find (failed.begin(), failed.end(), c.name) != failed.end();
+                    check (n >= 1 && (std::abs (now - a.rate) < 1.0 || cantDo),
                            U ("igualar la freqüència: ") + S (c.name) + " " + juce::String (c.rate, 0) + U (" Hz -> ") + juce::String (now, 0)
                            + U (" Hz (la del rellotge, ") + S (a.name) + U (": ") + juce::String (a.rate, 0) + U (" Hz)")
-                           + (failed.empty() ? juce::String() : U (" · no la pot fer")));
+                           + (cantDo ? U (" · no la pot fer") : juce::String()));
                     multicard::destroy (multicard::kTestUid);
                     check (multicard::setRate (c.uid, c.rate), U ("i tornar-la on era (") + juce::String (c.rate, 0) + U (" Hz)"));
+                    juce::Thread::sleep (1500);                           // (que el HAL s'assenti abans del següent agregat)
                 }
                 else check (false, U ("l'agregat per igualar la freqüència: ") + S (err));
             }
@@ -6936,6 +6952,12 @@ private:
         dm.initialise (mixer::Engine::kMaxPhys, mixer::Engine::kMaxPhys, nullptr, false);
         const juce::String e = Session::openAggregate (dm, multicard::kTestName);
         auto* dev = dm.getCurrentAudioDevice();
+        if (dev != nullptr)                                               // (com l'app: totes a la freqüència de l'agregat)
+        {
+            std::vector<std::string> failed;
+            multicard::syncRates (dev->getCurrentSampleRate(), failed, multicard::kTestUid);
+            for (const auto& f : failed) std::printf ("       %s no pot anar a %.0f Hz\n", f.c_str(), dev->getCurrentSampleRate());
+        }
         const int ins = dev ? dev->getActiveInputChannels().countNumberOfSetBits() : -1, outs = dev ? dev->getActiveOutputChannels().countNumberOfSetBits() : -1;
         check (e.isEmpty() && dev != nullptr && dev->getName() == multicard::kTestName && ins == a.ins + b.ins && outs == a.outs + b.outs,
                "JUCE l'obre: " + (dev ? dev->getName() : juce::String ("cap")) + ", IN " + juce::String (ins) + " (" + juce::String (a.ins + b.ins)

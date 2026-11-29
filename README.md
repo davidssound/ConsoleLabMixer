@@ -301,6 +301,10 @@ els circuits del LA-2A i el 1176).
     les columnes on és;
   - **dues o més**: un dispositiu agregat de CoreAudio (privat: només el veu l'app; com els d'Audio MIDI Setup). Una fa
     de **rellotge** i les altres hi corregeixen la deriva (millor si van sincronitzades per word clock o ADAT).
+    **Totes van a la mateixa freqüència:** l'agregat només canvia la del rellotge, i les altres es quedarien a la seva
+    (convertides); per això l'app hi posa la de la taula a totes, en canviar-la (Targetes de so) i cada vegada que
+    s'obre la targeta (`multicard::syncRates`). P. ex. el BlackHole passa a 96 kHz amb la taula a 96 kHz. Si una no la
+    pot fer, ho diu (i aquella, l'agregat la converteix).
     L'agregat porta totes les marcades, i el Mac hi posa entrades i sortides en un sol ordre; l'app les renumera en
     obrir la targeta (`multicard::channelMap`), cada columna en el seu ordre, i els canals d'una targeta que no és a la
     columna no es fan servir (no costa res al fil d'àudio). Es recorda: en engegar, es torna a fer (les configuracions
@@ -396,6 +400,8 @@ El plugin LTC no es copia sol a la carpeta de VST3.
   que l'ordre dels canals sigui el de la llista i no el del rellotge (la segona primer, amb la primera de rellotge), i
   les entrades i les sortides cadascuna en el seu ordre (`channelMap`, `aggregateOrder` i, de punta a punta, la sessió
   amb un agregat de debò: les sortides en un altre ordre i les entrades d'una targeta que no és a ENTRADES, fora).
+  També iguala la freqüència: una targeta a una altra freqüència que la del rellotge (millor amb entrades i sortides,
+  com el BlackHole) s'hi posa. En acabar, cada targeta torna a la freqüència que tenia.
   L'agregat de les proves té un altre nom (`multicard::kTestUid`): es poden passar amb l'app oberta.
 - `"Console Lab Mixer" --talls-test [segons] [carrega=%] [punta=%] [agregat]`: obre la targeta de la configuració (sense
   el mesclador: surt silenci) i compta els talls: els avisos del controlador i els que se senten (com el mesurador).
