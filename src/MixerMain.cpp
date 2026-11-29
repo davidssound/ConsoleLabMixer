@@ -20,6 +20,7 @@
 #include "PluginScan.h"
 #include "PluginBrowser.h"
 #include "MultiCard.h"
+#include "BinaryData.h"                             // (la icona: resources/icona.png)
 #if JUCE_MAC
  #include <pthread.h>
  #include <sys/qos.h>
@@ -209,6 +210,7 @@ public:
             ltcIn = settings->getIntValue ("ltcIn", -1);
             openMidi();
         }
+        beginLoad();                                                      // (els plugins del xou: la pantalla de càrrega)
         startTimerHz (30);
     }
     ~Session() override
@@ -689,6 +691,45 @@ public:
         settings->saveIfNeeded();
     }
 
+    // ---- CARREGANT (la pantalla de càrrega: en engegar i en obrir un xou) ---------------------------------------------
+    // Els plugins del xou s'obren d'un en un, un a cada volta del temporitzador (al fil de missatges: els de Waves no es
+    // deixen obrir des d'un altre), perquè la pantalla es pugui pintar entre l'un i l'altre. Mentrestant no es fa el pla
+    // nou (sona el d'abans); en acabar, el pla nou els troba tots oberts. onLoad: a cada pas i en acabar (load.on = false).
+    struct Load { bool on = false; int done = 0, total = 0; juce::String what; };
+    Load load;
+    std::function<void()> onLoad;
+    void beginLoad (bool evenInShot = false)                 // (les proves: evenInShot, i stepLoad a mà)
+    {
+        if (shot && ! evenInShot) return;
+        loadTried.clear();
+        loadNext = {};
+        load = { true, 0, (int) missingPlugins().size(), {} };
+        if (onLoad) onLoad();
+    }
+    // Un pas: obre el que es va anunciar a la volta d'abans (la pantalla ja el diu) i anuncia el següent
+    void stepLoad()
+    {
+        if (loadNext.second.size() > 0)
+        {
+            if (const auto* v = mixer::Model::node (model.strip (loadNext.first), loadNext.second))
+            {
+                loadTried.insert (mixer::Model::text (v, "uid"));
+                rack->resolve (loadNext.first, 0, *v);
+            }
+            loadNext = {};
+            ++load.done;
+        }
+        const auto miss = missingPlugins();
+        if (miss.empty()) { load = {}; loadTried.clear(); publishNow(); }
+        else
+        {
+            loadNext = miss.front();
+            load.total = std::max (load.total, load.done + (int) miss.size());
+            load.what = S (model.getText (loadNext.first, loadNext.second + "/name")) + U ("   ·   ") + S (model.name (loadNext.first));
+        }
+        if (onLoad) onLoad();
+    }
+
     // ---- Desfer / refer (⌘Z, ⇧⌘Z) ---------------------------------------------------------------------------
     // Cada pas és l'escena sencera (Model::snapshot, JSON compacte). Els canvis seguits (moure un fader, girar un
     // potenciòmetre, escriure) fan un sol pas: es tanca quan fa kSettleMs que no canvia res i no hi ha cap botó del
@@ -822,6 +863,19 @@ public:
 
 private:
     juce::File autosaveFile() const { return settings->getFile().getSiblingFile ("mixer_actual.json"); }
+    // Els plugins del xou que encara no són oberts (tira, camí), sense els que ja s'han provat (els que no s'obren)
+    std::vector<std::pair<int, std::string>> missingPlugins() const
+    {
+        std::vector<std::pair<int, std::string>> r;
+        for (int id : model.stripIds())
+            for (const std::string& p : model.pluginPaths (id))
+                if (const std::string uid = model.getText (id, p + "/uid"); ! uid.empty() && ! rack->isOpen (uid) && loadTried.count (uid) == 0)
+                    r.emplace_back (id, p);
+        return r;
+    }
+    std::set<std::string> loadTried;
+    std::pair<int, std::string> loadNext;
+
     // Carrega un xou o una plantilla a la taula (si no pot, ho diu)
     bool loadFile (const juce::File& f)
     {
@@ -833,6 +887,8 @@ private:
             return false;
         }
         mixer::scenes::sortByTc (model);                                   // (els xous d'abans)
+        rack->forgetAll();
+        beginLoad();
         return true;
     }
     // Després de canviar de xou: res seleccionat, cap canvi sense desar, desfer de nou
@@ -894,8 +950,9 @@ private:
             published = 0;
             changed();
         }
+        if (load.on) stepLoad();                                       // (la pantalla de càrrega: el pla, en acabar)
         if (rack->latencyChanged()) published = 0;                    // un plugin ha canviat de latència: pla nou
-        if (model.stateVersion() != published) publishNow();          // (també els solos)
+        if (! load.on && model.stateVersion() != published) publishNow();   // (també els solos)
         if (model.version() != seenVer)                                // l'escena ha canviat (els solos no hi compten)
         {
             seenVer = model.version();
@@ -4523,7 +4580,8 @@ private:
 
     void timerCallback() override
     {
-        if (! restored) restoreApart();                      // (un cop la finestra principal ja és a la pantalla)
+        if (! restored && isShowing()) restoreApart();       // (un cop la finestra principal ja és a la pantalla: en engegar,
+                                                             //  després de la pantalla de càrrega)
         if (pendingSync)
         {
             pendingSync = false;
@@ -5417,6 +5475,78 @@ using SoundCardPanel = DriverPanel;
 // ============================================================================================================
 // L'aplicació: finestra i menús
 // ============================================================================================================
+// ============================================================================================================
+// La pantalla de càrrega: en engegar (mentre s'obre la targeta i els plugins del xou) i en obrir un xou. Una finestra
+// sense vores, al davant i modal (mentrestant no es pot tocar res).
+// ============================================================================================================
+class LoadingScreen : public juce::Component, private juce::Timer
+{
+public:
+    LoadingScreen()
+    {
+        icon = juce::ImageCache::getFromMemory (BinaryData::icona_png, BinaryData::icona_pngSize);
+        setOpaque (false);
+        setSize (600, 240);
+        setAlwaysOnTop (true);
+    }
+    ~LoadingScreen() override { if (isCurrentlyModal()) exitModalState (0); }
+    // centrada a sobre de la finestra (o de la pantalla, si no se'n veu cap)
+    void show (const juce::Component* over)
+    {
+        if (! isOnDesktop()) addToDesktop (juce::ComponentPeer::windowHasDropShadow);
+        if (over != nullptr && over->isShowing()) setCentrePosition (over->getScreenBounds().getCentre());
+        else centreWithSize (getWidth(), getHeight());
+        setVisible (true);
+        toFront (false);
+        if (! isCurrentlyModal()) enterModalState (false);
+        startTimerHz (30);
+    }
+    // progress: 0..1, o < 0 si no se sap (una franja que va i ve)
+    void set (const juce::String& title, const juce::String& status, const juce::String& detail, double progress)
+    {
+        if (title == t && status == st && detail == dt && progress == pr) return;
+        t = title; st = status; dt = detail; pr = progress;
+        repaint();
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        const auto r = getLocalBounds().toFloat().reduced (0.5f);
+        g.setColour (bg); g.fillRoundedRectangle (r, 14.0f);
+        g.setColour (panelEdge); g.drawRoundedRectangle (r, 14.0f, 1.0f);
+        g.drawImage (icon, juce::Rectangle<float> (24.0f, 28.0f, 184.0f, 184.0f), juce::RectanglePlacement::centred);
+
+        const int x = 226, w = getWidth() - x - 32;
+        g.setColour (wingAccent); g.setFont (font (24.0f, true));
+        g.drawText ("CONSOLE LAB MIXER", x, 38, w, 30, juce::Justification::centredLeft);
+        g.setColour (dimText); g.setFont (font (11.0f));
+        g.drawText (U ("versió ") + JUCE_APPLICATION_VERSION_STRING, x, 66, w, 16, juce::Justification::centredLeft);
+        g.setColour (text); g.setFont (font (16.0f, true));
+        g.drawFittedText (t, x, 98, w, 22, juce::Justification::centredLeft, 1);
+        g.setColour (dimText); g.setFont (font (12.0f));
+        g.drawText (st, x, 132, w, 18, juce::Justification::centredLeft);
+
+        const juce::Rectangle<float> bar ((float) x, 158.0f, (float) w, 6.0f);
+        g.setColour (graphBg); g.fillRoundedRectangle (bar, 3.0f);
+        g.setColour (wingAccent);
+        if (pr >= 0.0) g.fillRoundedRectangle (bar.withWidth (std::max (6.0f, bar.getWidth() * (float) std::min (1.0, pr))), 3.0f);
+        else
+        {
+            const float seg = bar.getWidth() * 0.25f, pos = (float) (0.5 - 0.5 * std::cos (phase)) * (bar.getWidth() - seg);
+            g.fillRoundedRectangle (bar.withX (bar.getX() + pos).withWidth (seg), 3.0f);
+        }
+        g.setColour (dimText); g.setFont (font (11.0f));
+        g.drawFittedText (dt, x, 172, w, 18, juce::Justification::centredLeft, 1);
+    }
+
+private:
+    void timerCallback() override { if (pr < 0.0) { phase += 0.12; repaint(); } }
+
+    juce::Image icon;
+    juce::String t, st, dt;
+    double pr = -1.0, phase = 0.0;
+};
+
 class MixerApp : public juce::JUCEApplication, public juce::MenuBarModel
 {
 public:
@@ -5484,9 +5614,21 @@ public:
             setApplicationReturnValue (checkOpen (args[co + 1].unquoted(), args[co + 2].getIntValue()) ? 0 : 1);
             quit(); return;
         }
+        // la pantalla de càrrega primer (obrir la targeta atura el fil de missatges una estona): la sessió, quan ja s'ha
+        // pintat
+        starting = true;
+        loadingSince = juce::Time::getMillisecondCounterHiRes();
+        loading = std::make_unique<LoadingScreen>();
+        loading->set (U ("Console Lab Mixer"), U ("Obrint la targeta de so..."), {}, -1.0);
+        loading->show (nullptr);
+        juce::Timer::callAfterDelay (120, [this] { startSession(); });
+    }
+    void startSession()
+    {
         ses = std::make_unique<Session>();
         ses->openScenes = [this] { openScenes(); };
-        window = std::make_unique<Window> (*ses);
+        ses->onLoad = [this] { updateLoading(); };
+        window = std::make_unique<Window> (*ses, false);                    // (es veu quan el xou és a punt)
         // les dreceres de teclat (⌘N, ⌘O, ⌘S, ⇧⌘S, ⇧⌘C, ⇧⌘V): ordres de l'app, als menús i a la finestra
         commands.registerAllCommandsForTarget (this);
         window->addKeyListener (commands.getKeyMappings());
@@ -5497,9 +5639,11 @@ public:
        #else
         window->setMenuBar (this);
        #endif
+        updateLoading();
     }
     void shutdown() override
     {
+        loading = nullptr;
        #if JUCE_MAC
         juce::MenuBarModel::setMacMainMenu (nullptr);
        #endif
@@ -5796,6 +5940,43 @@ public:
     }
 
 private:
+    // ---- La pantalla de càrrega (Session::load): a cada pas, el plugin que s'obre; en acabar es queda un moment ("A punt")
+    // i es tanca (i, en engegar, surt la finestra)
+    std::unique_ptr<LoadingScreen> loading;
+    double loadingSince = 0.0;
+    int loadingGen = 0;
+    bool starting = false;                                                   // (en engegar: la finestra encara no es veu)
+    void updateLoading()
+    {
+        if (ses == nullptr) return;
+        const auto& l = ses->load;
+        if (l.on)
+        {
+            ++loadingGen;                                                    // (un tancament pendent ja no val)
+            if (loading == nullptr)
+            {
+                loading = std::make_unique<LoadingScreen>();
+                loadingSince = juce::Time::getMillisecondCounterHiRes();
+            }
+            if (l.what.isEmpty()) loading->set (ses->sceneName(), U ("Preparant el xou..."), {}, -1.0);
+            else loading->set (ses->sceneName(), U ("Carregant els plugins: ") + juce::String (std::min (l.done + 1, l.total)) + U (" de ") + juce::String (l.total),
+                               l.what, (double) l.done / std::max (1, l.total));
+            if (! loading->isShowing()) loading->show (window != nullptr && window->isVisible() ? window.get() : nullptr);
+            return;
+        }
+        if (loading == nullptr) return;
+        loading->set (ses->sceneName(), U ("A punt"), {}, 1.0);
+        const int gen = ++loadingGen;
+        const double minMs = starting ? 1200.0 : 450.0;                      // (que es pugui llegir)
+        const int wait = (int) std::max (0.0, minMs - (juce::Time::getMillisecondCounterHiRes() - loadingSince));
+        juce::Timer::callAfterDelay (wait, [this, gen]
+        {
+            if (gen != loadingGen || ses == nullptr || ses->load.on) return;
+            loading = nullptr;
+            if (starting && window != nullptr) { starting = false; window->setVisible (true); window->toFront (true); }
+        });
+    }
+
     static constexpr int kTemplateMax = 90;                              // (els del menú: 300...)
     // Desa com a plantilla: el nom (el del xou d'ara, o el de la plantilla d'on ve); si ja n'hi ha una amb aquest nom,
     // pregunta si la substitueix
@@ -6148,6 +6329,14 @@ private:
             f.deleteFile();
             juce::FileOutputStream out (f);
             juce::PNGImageFormat().writeImageToStream (pb.createComponentSnapshot (pb.getLocalBounds(), true, 1.0f), out);
+        }
+        {
+            LoadingScreen ls;                                             // la pantalla de càrrega, a mig carregar
+            ls.set ("Gira 2026 - Palau", U ("Carregant els plugins: 3 de 8"), U ("Pro-Q 3   ·   Veu Pep"), 0.25);
+            juce::File f = dir.getChildFile ("mixer_carregant.png");
+            f.deleteFile();
+            juce::FileOutputStream out (f);
+            juce::PNGImageFormat().writeImageToStream (ls.createComponentSnapshot (ls.getLocalBounds(), true, 2.0f), out);
         }
         {
             PluginScanView sv (*s.rack, {});                              // (sense cercar: només l'aspecte)
@@ -7026,6 +7215,34 @@ private:
             s.publishNow(); s.engine.process (ip, 2, op, 3, N); s.engine.collect();
             check (s.rack->find (gu) == nullptr, U ("un altre model al GATE tanca el plugin"));
         }
+        // obrir un xou (la pantalla de càrrega): els plugins s'obren de nou, d'un en un, amb l'estat del fitxer (encara que
+        // ja fossin oberts amb el mateix uid)
+        {
+            const std::string du = m.getText (ch2, "ins/0/uid");
+            PluginInsert* before = s.rack->find (du);
+            if (before != nullptr && before->inst->getParameters().size() > 1)
+            {
+                auto* par = before->inst->getParameters()[1];
+                par->setValueNotifyingHost (0.6f);
+                const float want = par->getValue();
+                const auto f = juce::File::createTempFile (".clmix");
+                const bool saved = s.saveTo (f);
+                par->setValueNotifyingHost (0.1f);
+                int plugins = 0;
+                for (int id : m.stripIds()) plugins += (int) m.pluginPaths (id).size();
+                const bool opened = s.open (f);
+                s.beginLoad (true);
+                int steps = 0;
+                while (s.load.on && steps < 100) { s.stepLoad(); ++steps; }
+                PluginInsert* after = s.rack->find (du);
+                const float got = after != nullptr ? after->inst->getParameters()[1]->getValue() : -1.0f;
+                check (saved && opened && ! s.load.on && steps == plugins + 1 && after != nullptr && after != before && std::abs (got - want) < 1e-3f,
+                       U ("obrir el xou: ") + juce::String (plugins) + U (" plugins carregats d'un en un, i el mateix uid torna amb l'estat del fitxer (")
+                       + juce::String (got, 3) + ")");
+                f.deleteFile();
+            }
+            else check (false, U ("AUDelay per obrir el xou"));
+        }
         std::printf (fails == 0 ? "TOT CORRECTE\n" : "HI HA ERRORS (%d)\n", fails);
         return fails == 0;
     }
@@ -7033,14 +7250,14 @@ private:
     class Window : public juce::DocumentWindow
     {
     public:
-        explicit Window (Session& s) : juce::DocumentWindow ("Console Lab Mixer", m32ui::bg, juce::DocumentWindow::allButtons)
+        explicit Window (Session& s, bool show = true) : juce::DocumentWindow ("Console Lab Mixer", m32ui::bg, juce::DocumentWindow::allButtons)
         {
             setUsingNativeTitleBar (true);
             setContentOwned (new FitView (std::make_unique<MixerView> (s), 1200, 720), false);   // (més petita: encongida)
             setResizable (true, true);
             setResizeLimits (640, 400, 10000, 10000);
             centreWithSize (1400, 820);
-            setVisible (true);
+            setVisible (show);
         }
         void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
     };

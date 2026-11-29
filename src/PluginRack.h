@@ -369,6 +369,12 @@ public:
     juce::Component* editorContent (const std::string& uid) { auto it = editors.find (uid); return it != editors.end() ? it->second->getContentComponent() : nullptr; }
     void closeEditors() { editors.clear(); }
     void forgetClosed() { closedStates.clear(); }               // (escena nova o oberta: ja no es pot desfer)
+    // Un xou obert: s'obliden tots els plugins, i els del xou s'obren de nou amb l'estat del fitxer (si no, un uid que ja
+    // era obert, p. ex. el mateix xou o dos de la mateixa plantilla, es quedaria amb l'estat d'abans). El pla d'ara
+    // encara els té: sonen fins que hi ha el pla nou.
+    void forgetAll() { editors.clear(); plugins.clear(); failed.clear(); notes.clear(); swapped.clear(); closedStates.clear(); }
+    // Ja és obert, a la freqüència d'ara? (la pantalla de càrrega)
+    bool isOpen (const std::string& uid) const { auto it = plugins.find (uid); return it != plugins.end() && it->second->rate == rate; }
 
 private:
     static juce::String S (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }

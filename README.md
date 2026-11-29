@@ -213,6 +213,12 @@ els circuits del LA-2A i el 1176).
   torna a obrir en engegar. **Arxiu → Obre'n un de recent**: els 10 últims xous oberts o desats (el més nou a dalt;
   el que tens obert, marcat; els que ja no hi són, apagats; també surten als recents del Mac); Esborra la llista. Si
   el xou té canvis sense desar, Xou nou, Obre i Obre'n un de recent pregunten abans: Desa, No desis o Cancel·la. (Abans, el fitxer es deia "escena"; els d'abans s'obren igual.)
+- **Pantalla de càrrega**: en engegar (mentre s'obre la targeta de so i els plugins del xou) i en obrir un xou o fer-ne
+  un des d'una plantilla. Diu el xou, quin plugin s'està obrint i de quina tira ("Carregant els plugins: 3 de 8"), amb
+  una barra; mentrestant no es pot tocar res i sona el xou d'abans. Els plugins s'obren d'un en un (al fil de
+  missatges, com sempre: els de Waves ho volen així) i el pla nou es fa quan ja hi són tots. En engegar, la finestra
+  surt quan el xou és a punt. En obrir un xou, tots els plugins s'obren de nou amb l'estat del fitxer (abans, un plugin
+  que ja era obert amb el mateix uid, p. ex. tornant a obrir el mateix xou, es quedava amb l'estat d'abans).
 - **Plantilles** `.clmtpl` (el mateix JSON que un xou): xous base que ja surten configurats. **Arxiu → Desa com a
   plantilla...** desa la taula d'ara tal com està (tires, rutes, inserts amb els plugins, escenes...) amb el nom que
   li posis (si ja n'hi ha una amb aquest nom, pregunta si la substitueix); el xou d'ara no canvia. **Arxiu → Xou nou des
@@ -365,12 +371,13 @@ El plugin LTC no es copia sol a la carpeta de VST3.
   96 kHz, salts, polaritat, flancs). El plugin passa `auval -v aufx Ltcg Dvsd`.
 - `"Console Lab Mixer" --plugin-selftest`: obre plugins AU d'Apple com a inserts (so, latència, estat, enganxar-los a un
   altre canal amb els mateixos paràmetres, una escena que en torna el paràmetre, el MIX i l'ON / OFF de la finestra:
-  al 0 % només el sec, alineat amb el plugin; al 50 %, la meitat de cada un).
+  al 0 % només el sec, alineat amb el plugin; al 50 %, la meitat de cada un; i tornar a obrir el xou desat: els plugins
+  es carreguen d'un en un, com amb la pantalla de càrrega, i tornen amb l'estat del fitxer).
 - `"Console Lab Mixer" --scene-test`: les escenes pel camí de l'app, com si arribessin el MIDI i l'LTC: Program Change
   (i el canal), MSC GO, l'LTC (salta, torna enrere, a mà mana, SEGUEIX apagat), l'MTC, SAFE (també d'un sol paràmetre), GO / ANTERIOR, desfer i
   desar. Sense targeta ni dispositius MIDI, amb una configuració a part.
 - `"Console Lab Mixer" --shot carpeta`: captures de les pàgines i dels diàlegs de targetes, de gravació i d'escenes, i
-  la finestra d'un plugin amb la barra, i el de GANGS (no obre la targeta ni desa res).
+  la finestra d'un plugin amb la barra, la pantalla de càrrega, i el de GANGS (no obre la targeta ni desa res).
 - `"Console Lab Mixer" --record-test`: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, pel mateix camí
   que el botó GRAVA, i llegeix els WAV (canals, mostres, format, nivell).
 - `"Console Lab Mixer" --template-test`: les plantilles, en una carpeta temporal: desar-ne una no toca el xou (ni el

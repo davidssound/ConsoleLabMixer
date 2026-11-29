@@ -33,6 +33,8 @@ juce_add_gui_app (ConsoleLabMixer
     MICROPHONE_PERMISSION_ENABLED TRUE
     MICROPHONE_PERMISSION_TEXT "Console Lab Mixer fa servir les entrades de la targeta de so com a entrades del mesclador.")
 target_sources (ConsoleLabMixer PRIVATE src/MixerMain.cpp src/MultiCard.cpp ui/Graphs.cpp)
+juce_add_binary_data (CLMResources SOURCES resources/icona.png)          # (la icona, per a la pantalla de càrrega)
+target_link_libraries (ConsoleLabMixer PRIVATE CLMResources)
 target_include_directories (ConsoleLabMixer PRIVATE core src ui)
 target_compile_definitions (ConsoleLabMixer PRIVATE
     JUCE_WEB_BROWSER=0
