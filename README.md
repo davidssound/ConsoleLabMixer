@@ -213,6 +213,14 @@ els circuits del LA-2A i el 1176).
   torna a obrir en engegar. **Arxiu → Obre'n un de recent**: els 10 últims xous oberts o desats (el més nou a dalt;
   el que tens obert, marcat; els que ja no hi són, apagats; també surten als recents del Mac); Esborra la llista. Si
   el xou té canvis sense desar, Xou nou, Obre i Obre'n un de recent pregunten abans: Desa, No desis o Cancel·la. (Abans, el fitxer es deia "escena"; els d'abans s'obren igual.)
+- **Plantilles** `.clmtpl` (el mateix JSON que un xou): xous base que ja surten configurats. **Arxiu → Desa com a
+  plantilla...** desa la taula d'ara tal com està (tires, rutes, inserts amb els plugins, escenes...) amb el nom que
+  li posis (si ja n'hi ha una amb aquest nom, pregunta si la substitueix); el xou d'ara no canvia. **Arxiu → Xou nou des
+  d'una plantilla** en fa un xou nou: no té fitxer (a dalt: "xou nou (plantilla ...)"), així que **Desa** pregunta on
+  (proposa el nom de la plantilla) i la plantilla no es trepitja mai. Per canviar-ne una: xou nou des d'ella, els
+  canvis i Desa com a plantilla... amb el mateix nom. Són a `~/Documents/Console Lab Mixer/Plantilles` (Mostra la
+  carpeta de les plantilles, al mateix submenú: per esborrar-les o canviar-los el nom). Una plantilla oberta amb
+  Obre... també fa un xou nou. No van als recents.
 - **Escenes** (menú **Escenes**, ⌘E; o clic a l'indicador ESCENA / TC, a dalt, sota GRAVA, SOLO i DIM). El xou té **escenes** (les
   cançons) i cada escena, **parts** (les sub-escenes: les parts de la cançó). Cada part és una foto de la taula amb:
   - el seu **abast** (què crida): una graella de tires × paràmetres (ENTRADA: trim, fase, LC / HC; GATE; EQ; DINÀMICA;
@@ -363,6 +371,9 @@ El plugin LTC no es copia sol a la carpeta de VST3.
   la finestra d'un plugin amb la barra, i el de GANGS (no obre la targeta ni desa res).
 - `"Console Lab Mixer" --record-test`: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, pel mateix camí
   que el botó GRAVA, i llegeix els WAV (canals, mostres, format, nivell).
+- `"Console Lab Mixer" --template-test`: les plantilles, en una carpeta temporal: desar-ne una no toca el xou (ni el
+  fitxer ni els canvis sense desar), el xou nou que en surt té les tires de la plantilla i no té fitxer, i Obre... d'una
+  plantilla fa el mateix.
 - `"Console Lab Mixer" --multicard-test`: fa un agregat amb la primera targeta del Mac i una altra a la mateixa
   freqüència, l'obre (sense tocar la configuració), mira que hi hagi tots els canals i que soni, i el treu. També mira
   que l'ordre dels canals sigui el de la llista i no el del rellotge (la segona primer, amb la primera de rellotge), i
@@ -407,7 +418,7 @@ i després compilar i passar les proves. `ui/Graphs.*`, `ui/WingLook.h`, `ui/M32
 
 ```
 src/MixerMain.cpp    l'app: sessió (xou, motor, fils, targeta, MIDI i LTC), pàgines CANALS / CANAL / E/S, menús,
-                     --shot, --plugin-selftest, --scene-test
+                     plantilles, --shot, --plugin-selftest, --scene-test, --template-test
 src/ScenesWindow.h   la finestra de les escenes (menú Escenes) i l'indicador ESCENA / TC de la barra
 src/PluginRack.h     els plugins VST3 / AU dels inserts (obrir, estat, latència, MIX, finestres amb ON / OFF i MIX)
 src/PluginScan.h     la cerca de plugins (al fil principal, dient per on va)

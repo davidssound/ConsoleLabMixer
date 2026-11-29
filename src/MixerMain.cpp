@@ -182,6 +182,7 @@ public:
         const juce::File last = autosaveFile();
         if (shot || ! (last.existsAsFile() && model.load (last.loadFileAsString().toStdString()))) model.newScene (8);
         unsaved = ! shot && settings->getBoolValue ("mixerUnsaved", false);
+        if (! shot && ! currentFile.existsAsFile()) fromTemplate = settings->getValue ("mixerTemplate");
         savedVer = seenVer = model.version();
         resetHistory();
 
@@ -554,6 +555,8 @@ public:
     std::function<void (int, const std::string&)> openFx;   // la finestra d'un efecte (tira, uid): la posa la vista
     std::function<void()> openScenes;                // la finestra de les escenes: la posa l'app
     juce::File currentFile;
+    juce::String fromTemplate;                       // xou nou des d'una plantilla (sense fitxer): el nom de la plantilla
+    juce::File tplDir;                               // (les proves: una carpeta de plantilles a part)
     bool unsaved = false;
     std::function<void()> onChanged;                 // la interfície es refà (estructura o valors)
     int selected = -1;                               // tira oberta a la pàgina TIRA
@@ -576,7 +579,11 @@ public:
         return n;
     }
     double sampleRate() const { return rate; }
-    juce::String sceneName() const { return currentFile.existsAsFile() ? currentFile.getFileNameWithoutExtension() : U ("xou sense desar"); }
+    juce::String sceneName() const
+    {
+        if (currentFile.existsAsFile()) return currentFile.getFileNameWithoutExtension();
+        return fromTemplate.isNotEmpty() ? U ("xou nou (plantilla \"") + fromTemplate + U ("\")") : U ("xou sense desar");
+    }
 
     void changed() { if (onChanged) onChanged(); }
     // On és un plugin a l'escena, pel uid: la tira i el camí ("ins/2", "gate/plugin", "dyn/plugin")
@@ -595,19 +602,53 @@ public:
     // ---- Arxiu --------------------------------------------------------------------------------------------
     // Hi ha canvis sense desar? (`unsaved` el posa el temporitzador: la versió compta pel canvi d'ara mateix)
     bool hasUnsaved() const { return unsaved || model.version() != savedVer; }
-    void newScene() { rack->closeEditors(); model.newScene (8); currentFile = juce::File(); selected = -1; cueSong = cueSub = -1; copyToken.clear(); savedVer = model.version(); unsaved = false; resetHistory(); changed(); }
+    void newScene() { rack->closeEditors(); model.newScene (8); currentFile = juce::File(); fromTemplate.clear(); fresh(); }
+    // (una plantilla, encara que arribi per "Obre...", s'obre com a plantilla: així "Desa" no la trepitja)
     bool open (const juce::File& f)
     {
-        std::string err;
-        rack->closeEditors();
-        if (! model.load (f.loadFileAsString().toStdString(), &err))
-        {
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("No s'ha pogut obrir"), S (err));
-            return false;
-        }
-        mixer::scenes::sortByTc (model);                                   // (els xous d'abans)
-        currentFile = f; selected = -1; cueSong = cueSub = -1; copyToken.clear(); savedVer = model.version(); unsaved = false; resetHistory(); changed();
+        if (isTemplate (f)) return openTemplate (f);
+        if (! loadFile (f)) return false;
+        currentFile = f; fromTemplate.clear(); fresh();
         addRecent (f);
+        return true;
+    }
+
+    // ---- PLANTILLES (Arxiu -> Xou nou des d'una plantilla / Desa com a plantilla...) --------------------------------
+    // Una plantilla és un xou sencer (el mateix JSON) desat a part, a la carpeta de les plantilles. En fer-ne un xou nou,
+    // el xou no té fitxer: "Desa" demana on (com un xou nou) i la plantilla no es toca mai. Per canviar-la: xou nou des
+    // d'ella, els canvis, i "Desa com a plantilla..." amb el mateix nom. No va als recents.
+    static constexpr const char* kTemplateExt = ".clmtpl";
+    static bool isTemplate (const juce::File& f) { return f.hasFileExtension (kTemplateExt); }
+    juce::File templatesDir() const
+    {
+        if (tplDir.getFullPathName().isNotEmpty()) return tplDir;
+        return juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("Console Lab Mixer").getChildFile ("Plantilles");
+    }
+    // Les plantilles de la carpeta, per ordre alfabètic
+    juce::Array<juce::File> templates() const
+    {
+        auto list = templatesDir().findChildFiles (juce::File::findFiles, false, juce::String ("*") + kTemplateExt);
+        std::sort (list.begin(), list.end(), [] (const juce::File& a, const juce::File& b)
+                   { return a.getFileNameWithoutExtension().compareNatural (b.getFileNameWithoutExtension()) < 0; });
+        return list;
+    }
+    juce::File templateFile (const juce::String& name) const
+    {
+        return templatesDir().getChildFile (juce::File::createLegalFileName (name.trim()) + kTemplateExt);
+    }
+    // Desa la taula d'ara com a plantilla (el xou d'ara no canvia: ni el fitxer, ni els canvis sense desar)
+    bool saveTemplate (const juce::String& name)
+    {
+        const juce::File f = templateFile (name);
+        if (name.trim().isEmpty() || ! templatesDir().createDirectory()) return false;
+        rack->captureStates (model);
+        return f.replaceWithText (S (model.save()), false, false, "\n");
+    }
+    // Un xou nou a partir d'una plantilla
+    bool openTemplate (const juce::File& f)
+    {
+        if (! loadFile (f)) return false;
+        currentFile = juce::File(); fromTemplate = f.getFileNameWithoutExtension(); fresh();
         return true;
     }
     // RECENTS (Arxiu -> Obre'n un de recent): els últims xous oberts o desats, el primer el més nou (a la configuració
@@ -630,7 +671,7 @@ public:
     {
         rack->captureStates (model);
         if (! f.replaceWithText (S (model.save()), false, false, "\n")) return false;
-        currentFile = f; unsaved = false; savedVer = model.version();
+        currentFile = f; fromTemplate.clear(); unsaved = false; savedVer = model.version();
         addRecent (f);
         changed();
         return true;
@@ -643,6 +684,7 @@ public:
         autosaveFile().replaceWithText (S (model.save()), false, false, "\n");
         settings->setValue ("mixerFile", currentFile.getFullPathName());
         settings->setValue ("mixerUnsaved", unsaved);
+        settings->setValue ("mixerTemplate", fromTemplate);
         if (auto xml = dm.createStateXml()) settings->setValue ("audioDevice", xml.get());
         settings->saveIfNeeded();
     }
@@ -780,6 +822,21 @@ public:
 
 private:
     juce::File autosaveFile() const { return settings->getFile().getSiblingFile ("mixer_actual.json"); }
+    // Carrega un xou o una plantilla a la taula (si no pot, ho diu)
+    bool loadFile (const juce::File& f)
+    {
+        std::string err;
+        rack->closeEditors();
+        if (! model.load (f.loadFileAsString().toStdString(), &err))
+        {
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("No s'ha pogut obrir"), S (err));
+            return false;
+        }
+        mixer::scenes::sortByTc (model);                                   // (els xous d'abans)
+        return true;
+    }
+    // Després de canviar de xou: res seleccionat, cap canvi sense desar, desfer de nou
+    void fresh() { selected = -1; cueSong = cueSub = -1; copyToken.clear(); savedVer = model.version(); unsaved = false; resetHistory(); changed(); }
 
     // ---- El MIDI i el timecode (fils: el de la targeta escriu l'LTC, el del MIDI l'MTC i la cua) ----------------
     struct MidiEvt { enum Kind { Program, Go } kind = Program; int n = 0; std::string cue; };
@@ -5369,7 +5426,7 @@ public:
     bool moreThanOneInstanceAllowed() override
     {
         const auto p = getCommandLineParameters();
-        return p.contains ("--shot") || p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info") || p.contains ("--multicard-test") || p.contains ("--talls-test") || p.contains ("--record-test") || p.contains ("--scene-test") || p.contains ("--check-open") || p.contains ("--render") || p.contains ("--params");
+        return p.contains ("--shot") || p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info") || p.contains ("--multicard-test") || p.contains ("--talls-test") || p.contains ("--record-test") || p.contains ("--template-test") || p.contains ("--scene-test") || p.contains ("--check-open") || p.contains ("--render") || p.contains ("--params");
     }
 
     void initialise (const juce::String& cmd) override
@@ -5396,6 +5453,9 @@ public:
         if (const int tt = args.indexOf ("--talls-test"); tt >= 0) { setApplicationReturnValue (tallsTest (args, tt) ? 0 : 1); quit(); return; }
         // --record-test: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, sense targeta, i llegeix els WAV
         if (args.contains ("--record-test")) { setApplicationReturnValue (recordTest() ? 0 : 1); quit(); return; }
+        // --template-test: les plantilles (en una carpeta temporal): desar-ne una no toca el xou, el xou nou que en surt no
+        // té fitxer (Desa no la trepitja), i "Obre..." d'una plantilla fa el mateix
+        if (args.contains ("--template-test")) { setApplicationReturnValue (templateTest() ? 0 : 1); quit(); return; }
         // --scene-test: les escenes amb el MIDI (Program Change, MSC, MTC) i l'LTC, com si arribessin (sense targeta ni
         // dispositius MIDI, i amb una configuració a part)
         if (args.contains ("--scene-test")) { setApplicationReturnValue (sceneTest() ? 0 : 1); quit(); return; }
@@ -5541,6 +5601,16 @@ public:
         if (idx == 0)
         {
             m.addCommandItem (&commands, cmdNew);
+            {
+                // les plantilles: cadascuna fa un xou nou (sense fitxer)
+                juce::PopupMenu tpl;
+                const auto list = ses->templates();
+                for (int k = 0; k < std::min (list.size(), kTemplateMax); ++k) tpl.addItem (300 + k, list[k].getFileNameWithoutExtension());
+                if (list.isEmpty()) tpl.addItem (297, U ("(cap: Arxiu → Desa com a plantilla...)"), false);
+                tpl.addSeparator();
+                tpl.addItem (298, U ("Mostra la carpeta de les plantilles"));
+                m.addSubMenu (U ("Xou nou des d'una plantilla"), tpl);
+            }
             m.addCommandItem (&commands, cmdOpen);
             {
                 // els últims xous (els que ja no hi són surten apagats)
@@ -5560,6 +5630,7 @@ public:
             m.addSeparator();
             m.addCommandItem (&commands, cmdSave);                   // (sense fitxer: com "Desa com a...")
             m.addCommandItem (&commands, cmdSaveAs);
+            m.addItem (6, U ("Desa com a plantilla..."));
             m.addSeparator();
             m.addCommandItem (&commands, cmdRecord);
             m.addItem (5, U ("Gravació..."));
@@ -5633,12 +5704,20 @@ public:
             if (f.existsAsFile()) askToSave ([this, f] { ses->open (f); });
             return;
         }
+        if (id >= 300 && id < 300 + kTemplateMax)
+        {
+            const juce::File f = s.templates()[id - 300];
+            if (f.existsAsFile()) askToSave ([this, f] { ses->openTemplate (f); });
+            return;
+        }
         switch (id)
         {
+            case 298: s.templatesDir().createDirectory(); s.templatesDir().startAsProcess(); break;
+            case 6: saveTemplateDialog(); break;
             case 50: case 51: case 52: if (auto* v = view()) v->setApart (id - 50, ! v->isApart (id - 50)); break;
             case 1: askToSave ([this] { ses->newScene(); }); break;
             case 2:
-                chooser = std::make_unique<juce::FileChooser> (U ("Obre un xou"), s.currentFile.existsAsFile() ? s.currentFile.getParentDirectory() : juce::File(), "*.clmix;*.json");
+                chooser = std::make_unique<juce::FileChooser> (U ("Obre un xou"), s.currentFile.existsAsFile() ? s.currentFile.getParentDirectory() : juce::File(), "*.clmix;*.json;*.clmtpl");
                 chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
                                       [this] (const juce::FileChooser& fc)
                                       {
@@ -5717,11 +5796,40 @@ public:
     }
 
 private:
+    static constexpr int kTemplateMax = 90;                              // (els del menú: 300...)
+    // Desa com a plantilla: el nom (el del xou d'ara, o el de la plantilla d'on ve); si ja n'hi ha una amb aquest nom,
+    // pregunta si la substitueix
+    void saveTemplateDialog()
+    {
+        Session& s = *ses;
+        auto* aw = new juce::AlertWindow (U ("Desa com a plantilla"),
+                                          U ("La plantilla és el xou d'ara tal com està: en sortirà un xou nou ja configurat "
+                                             "(Arxiu → Xou nou des d'una plantilla). El xou d'ara no canvia."),
+                                          juce::MessageBoxIconType::NoIcon);
+        aw->addTextEditor ("nom", s.currentFile.existsAsFile() ? s.currentFile.getFileNameWithoutExtension() : s.fromTemplate, U ("Nom:"));
+        aw->addButton (U ("Desa"), 1, juce::KeyPress (juce::KeyPress::returnKey));
+        aw->addButton (U ("Cancel·la"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
+        aw->enterModalState (true, juce::ModalCallbackFunction::create ([this, aw] (int r)
+        {
+            const juce::String name = aw->getTextEditorContents ("nom").trim();
+            if (r != 1 || name.isEmpty()) return;
+            auto save = [this, name]
+            {
+                if (! ses->saveTemplate (name))
+                    juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("Desa com a plantilla"), U ("No s'ha pogut desar la plantilla."));
+            };
+            if (! ses->templateFile (name).existsAsFile()) { save(); return; }
+            juce::AlertWindow::showAsync (juce::MessageBoxOptions::makeOptionsOkCancel (juce::MessageBoxIconType::QuestionIcon, U ("Desa com a plantilla"),
+                                              U ("Ja hi ha una plantilla \"") + name + U ("\". La vols substituir?"), U ("Substitueix"), U ("Cancel·la")),
+                                          [save] (int k) { if (k == 1) save(); });
+        }), true);
+    }
     // then: el que es fa si es desa bé (si es cancel·la el diàleg, res)
     void saveAs (std::function<void()> then = {})
     {
         Session& s = *ses;
-        chooser = std::make_unique<juce::FileChooser> (U ("Desa el xou"), s.currentFile.existsAsFile() ? s.currentFile : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("xou.clmix"), "*.clmix");
+        chooser = std::make_unique<juce::FileChooser> (U ("Desa el xou"), s.currentFile.existsAsFile() ? s.currentFile : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
+                                                           .getChildFile (juce::File::createLegalFileName (s.fromTemplate.isNotEmpty() ? s.fromTemplate : juce::String ("xou")) + ".clmix"), "*.clmix");
         chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
                               [this, then] (const juce::FileChooser& fc)
                               {
@@ -6267,6 +6375,40 @@ private:
                        && (! input || std::abs (pk - 0.5f) < 0.01f),
                    f.getFileName() + ": " + juce::String ((int) r->numChannels) + " canal(s), " + juce::String (r->lengthInSamples) + " mostres a "
                        + juce::String (r->sampleRate, 0) + " Hz, " + juce::String (r->bitsPerSample) + " bits, pic " + juce::String (pk, 3));
+        }
+        dir.deleteRecursively();
+        std::printf ("%s\n", fails == 0 ? "TOT CORRECTE" : "HI HA ERRORS");
+        return fails == 0;
+    }
+
+    bool templateTest()
+    {
+        int fails = 0;
+        auto check = [&] (bool ok, const juce::String& what) { std::printf ("%s  %s\n", ok ? "ok   " : "FALLA", what.toRawUTF8()); if (! ok) ++fails; };
+        const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clmixer_template_test");
+        dir.deleteRecursively();
+        dir.createDirectory();
+        {
+            Session s (true);
+            s.tplDir = dir.getChildFile ("Plantilles");
+            auto& m = s.model;
+            const auto recents = s.recentShows();
+            s.newScene();
+            m.addStrip (Kind::Bus, true);
+            const int n = (int) m.stripIds().size();
+            const juce::File show = dir.getChildFile ("xou.clmix");
+            check (s.saveTo (show), "desa el xou");
+            m.addStrip (Kind::Matrix, true);                               // (un canvi sense desar)
+            check (s.saveTemplate (U ("Bolo amb matriu")), "desa la plantilla");
+            check (s.currentFile == show && s.hasUnsaved(), "el xou d'ara no canvia (el fitxer i els canvis sense desar)");
+            check (s.templates().size() == 1 && s.templates()[0].getFileNameWithoutExtension() == U ("Bolo amb matriu"), "surt a la llista");
+            s.newScene();
+            check (s.openTemplate (s.templates()[0]), "xou nou des de la plantilla");
+            check ((int) m.stripIds().size() == n + 1, U ("té les tires de la plantilla: ") + juce::String ((int) m.stripIds().size()));
+            check (s.currentFile == juce::File() && ! s.hasUnsaved() && s.sceneName().contains (U ("Bolo amb matriu")), "sense fitxer: " + s.sceneName());
+            s.newScene();
+            check (s.open (s.templates()[0]) && s.currentFile == juce::File() && s.fromTemplate.isNotEmpty(), U ("\"Obre...\" d'una plantilla: també sense fitxer"));
+            check (s.recentShows() == recents, "no va als recents");
         }
         dir.deleteRecursively();
         std::printf ("%s\n", fails == 0 ? "TOT CORRECTE" : "HI HA ERRORS");
