@@ -23,7 +23,10 @@ els circuits del LA-2A i el 1176).
   finestra. El botó GATE / COMP l'encén i l'apaga (amb fos); la latència es compensa, i l'estat es desa al xou
   (i es copia i s'enganxa amb la secció o la tira, com un plugin nou). El **Wave Designer** (modelador de transitoris: ATTACK, SUSTAIN) sona com el Waves
   Smack Attack, amb què s'ha calibrat; el **Transient Designer (circuit)** és l'SPL Transient Designer fet a partir de
-  l'esquema, amb els mateixos controls (vegeu `fxkit/dyn/README.md`). Es creen amb els botons de dalt (+ CANAL, + CANAL ST, + BUS, + MATRIU, + MAIN) o el menú Canal.
+  l'esquema, amb els mateixos controls (vegeu `fxkit/dyn/README.md`). Es creen amb el menú Canal: d'un en un (Afegeix un canal mono...)
+  o molts alhora amb **Crea una llista de canals...**: files de què i quants (8 canals mono, 2 estèreo, 4 mono més, 4
+  busos...), en l'ordre que es crearan (▲ ▼), amb els noms que tindran. Cada una va al final del seu grup (el model va per
+  grups: un bus entremig no queda entre canals); dins del grup, en l'ordre de la llista. Recorda l'última llista.
 - **Envios lliures:** qualsevol canal pot enviar a qualsevol altre (un canal a un bus, un bus a un altre bus, un main a
   una matriu...), amb nivell, pan i presa (entrada, pre-fader o post-fader). No deixa fer bucles: la llista "+ Envia a..." només
   mostra on es pot enviar.
@@ -210,7 +213,7 @@ els circuits del LA-2A i el 1176).
   torna a obrir en engegar. **Arxiu → Obre'n un de recent**: els 10 últims xous oberts o desats (el més nou a dalt;
   el que tens obert, marcat; els que ja no hi són, apagats; també surten als recents del Mac); Esborra la llista. Si
   el xou té canvis sense desar, Xou nou, Obre i Obre'n un de recent pregunten abans: Desa, No desis o Cancel·la. (Abans, el fitxer es deia "escena"; els d'abans s'obren igual.)
-- **Escenes** (menú **Escenes**, ⌘E; o clic a l'indicador ESCENA / TC de la barra de dalt). El xou té **escenes** (les
+- **Escenes** (menú **Escenes**, ⌘E; o clic a l'indicador ESCENA / TC, a dalt, sota GRAVA, SOLO i DIM). El xou té **escenes** (les
   cançons) i cada escena, **parts** (les sub-escenes: les parts de la cançó). Cada part és una foto de la taula amb:
   - el seu **abast** (què crida): una graella de tires × paràmetres (ENTRADA: trim, fase, LC / HC; GATE; EQ; DINÀMICA;
     INSERTS: els plugins i els efectes, amb els seus paràmetres; DELAY; ENVIOS, i el mode dels busos; FADER; PAN; MUTE; NOM I
@@ -289,7 +292,7 @@ els circuits del LA-2A i el 1176).
   va a una carpeta nova amb el nom del xou i l'hora (per defecte, a Música/Console Lab Mixer). Les fonts són del
   xou; per defecte, el main. L'àudio passa al disc des d'un altre fil, amb 4 s de coixí: si el disc no arriba, ho
   diu (blocs perduts). Si la targeta canvia de freqüència, la presa s'acaba.
-- **LATÈNCIA** a la barra de dalt: el total de l'entrada a la sortida i, a sota, de què surt: **targeta** (entrada i
+- **LATÈNCIA** a dalt a la dreta, sota el mesurador de CPU: el total de l'entrada a la sortida i, a sota, de què surt: **targeta** (entrada i
   sortida, cadascuna amb el buffer, la latència que diu el dispositiu i el marge de seguretat; amb una targeta
   d'entrada i una altra de sortida, JUCE hi afegeix un buffer per sincronitzar-les) i **plugins**: quants plugins i
   efectes nostres hi ha encesos als inserts i la latència que hi afegeix el mesclador (plugins, efectes amb latència,

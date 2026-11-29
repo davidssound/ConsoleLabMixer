@@ -4270,16 +4270,6 @@ public:
                 wins[1]->toFront (false);
             };
         }
-        for (auto [label, kind, st] : { std::tuple<const char*, Kind, bool> { "+ CANAL", Kind::Channel, false }, { "+ CANAL ST", Kind::Channel, true },
-                                        { "+ BUS", Kind::Bus, true }, { "+ MATRIU", Kind::Matrix, true }, { "+ MAIN", Kind::Main, true } })
-        {
-            auto b = std::make_unique<juce::TextButton> (label);
-            b->setColour (juce::TextButton::buttonColourId, kindColour (kind).withAlpha (0.28f));
-            const Kind k = kind; const bool stereo = st;
-            b->onClick = [this, k, stereo] { ses.selected = ses.model.addStrip (k, stereo); revealNew(); ses.changed(); };
-            addAndMakeVisible (*b);
-            addButtons.push_back (std::move (b));
-        }
         addAndMakeVisible (cpu);
         addAndMakeVisible (mon);
         addAndMakeVisible (lat);
@@ -4378,20 +4368,20 @@ public:
         g.setColour (dimText); g.setFont (font (11.0f));
         g.drawText (ses.sceneName() + (ses.unsaved ? U ("  (canvis sense desar)") : juce::String()) + U ("   ·   ") + juce::String ((int) ses.model.stripIds().size()) + " canals"
                     + U ("   ·   ") + juce::String (ses.sampleRate() / 1000.0, 1) + " kHz",
-                    92, 4, std::max (100, cueBar.getX() - 100), 26, juce::Justification::centredLeft);
+                    92, 4, std::max (100, recBtn.getX() - 100), 26, juce::Justification::centredLeft);
     }
     void resized() override
     {
         auto r = getLocalBounds();
         auto top = r.removeFromTop (34);
+        auto tabRow = r.removeFromTop (34);
         cpu.setBounds (top.removeFromRight (290).reduced (6, 3));
+        lat.setBounds (tabRow.removeFromRight (290).reduced (6, 3));            // (la latència, sota el rendiment)
         mon.setBounds (top.removeFromRight (360).reduced (6, 3));
-        lat.setBounds (top.removeFromRight (200).reduced (6, 3));
         recBtn.setBounds (top.removeFromRight (100).reduced (6, 4));
-        cueBar.setBounds (top.removeFromRight (std::clamp (top.getWidth() - 230, 170, 300)).reduced (6, 2));
-        auto tabRow = r.removeFromTop (34).reduced (10, 3);
+        cueBar.setBounds (tabRow.removeFromRight (460).reduced (6, 2));       // (les escenes, sota GRAVA, SOLO, DIM i MON)
+        tabRow = tabRow.reduced (10, 3);
         for (int k = 0; k < 3; ++k) { tabs[k].setBounds (tabRow.removeFromLeft (106)); tabRow.removeFromLeft (4); }
-        for (auto it = addButtons.rbegin(); it != addButtons.rend(); ++it) { (*it)->setBounds (tabRow.removeFromRight (96)); tabRow.removeFromRight (4); }
         for (int k = 0; k < 3; ++k) if (! isApart (k)) pages[(size_t) k]->setBounds (r);
     }
 
@@ -4481,7 +4471,7 @@ private:
         {
             pendingSync = false;
             for (int k = 0; k < 3; ++k) if (shown (k)) pages[(size_t) k]->sync();
-            mon.refresh(); repaint (0, 0, cueBar.getX(), 34);
+            mon.refresh(); repaint (0, 0, recBtn.getX(), 34);
         }
         for (int k = 0; k < 3; ++k) if (shown (k)) pages[(size_t) k]->tick();
         mon.tick();
@@ -4502,13 +4492,33 @@ private:
     Tab tabs[3];
     std::vector<std::unique_ptr<Page>> pages;
     std::unique_ptr<PageWindow> wins[3];                     // (després de pages: s'esborren abans)
-    std::vector<std::unique_ptr<juce::TextButton>> addButtons;
     juce::KeyListener* keys = nullptr;
     int page = 0;                                            // la que es veu aquí (-1: cap, totes són a part)
     bool pendingSync = false, restored = false;
 };
 
 } // namespace
+
+// ▲ / ▼, dibuixats (el text no hi cap): moure una fila dins d'una llista
+struct ArrowBtn : public juce::Button
+{
+    explicit ArrowBtn (bool upwards) : juce::Button ({}), up (upwards) {}
+    void paintButton (juce::Graphics& g, bool over, bool down) override
+    {
+        auto r = getLocalBounds().toFloat().reduced (0.5f);
+        g.setColour (juce::Colour (0xff2a2e34).brighter (isEnabled() && (over || down) ? 0.25f : 0.0f));
+        g.fillRoundedRectangle (r, 3.0f);
+        g.setColour (grid);
+        g.drawRoundedRectangle (r, 3.0f, 1.0f);
+        const auto a = r.withSizeKeepingCentre (9.0f, 6.0f);
+        juce::Path p;
+        if (up) p.addTriangle (a.getX(), a.getBottom(), a.getRight(), a.getBottom(), a.getCentreX(), a.getY());
+        else    p.addTriangle (a.getX(), a.getY(), a.getRight(), a.getY(), a.getCentreX(), a.getBottom());
+        g.setColour (isEnabled() ? m32ui::text : dimText.withAlpha (0.35f));
+        g.fillPath (p);
+    }
+    bool up;
+};
 
 // La freqüència i el buffer de la targeta d'ara, en dos desplegables (s'apliquen en triar-los; buffer: mostres i ms)
 struct RateBuffer
@@ -4675,26 +4685,6 @@ public:
     int idealHeight() const { return 10 + 20 + 44 + 4 + colsHeight() + 8 + 26 + 6 + 28 + 4 + 72 + 16 + 26 + 14; }
 
 private:
-    // ▲ / ▼, dibuixats (el text no hi cap)
-    struct ArrowBtn : public juce::Button
-    {
-        explicit ArrowBtn (bool upwards) : juce::Button ({}), up (upwards) {}
-        void paintButton (juce::Graphics& g, bool over, bool down) override
-        {
-            auto r = getLocalBounds().toFloat().reduced (0.5f);
-            g.setColour (juce::Colour (0xff2a2e34).brighter (isEnabled() && (over || down) ? 0.25f : 0.0f));
-            g.fillRoundedRectangle (r, 3.0f);
-            g.setColour (grid);
-            g.drawRoundedRectangle (r, 3.0f, 1.0f);
-            const auto a = r.withSizeKeepingCentre (9.0f, 6.0f);
-            juce::Path p;
-            if (up) p.addTriangle (a.getX(), a.getBottom(), a.getRight(), a.getBottom(), a.getCentreX(), a.getY());
-            else    p.addTriangle (a.getX(), a.getY(), a.getRight(), a.getY(), a.getCentreX(), a.getBottom());
-            g.setColour (isEnabled() ? m32ui::text : dimText.withAlpha (0.35f));
-            g.fillPath (p);
-        }
-        bool up;
-    };
     // Una targeta en una columna: marcar-la, i ▲ ▼ per moure-la dins de l'ordre
     struct Row
     {
@@ -5151,6 +5141,215 @@ private:
     bool separate = false;                           // el controlador té entrades i sortides a part (WASAPI, DirectSound)
 };
 
+// ============================================================================================================
+// Canal -> Crea una llista de canals...: files (què i quants), en l'ordre que es crearan (▲ ▼), i CREA. Es creen totes
+// alhora (un sol pas de desfer), cada una al final del seu grup (Model::addStrip: el model va per grups), així que dins de
+// cada grup l'ordre és el de la llista (8 mono, 2 estèreo, 4 mono més). Recorda l'última llista.
+// ============================================================================================================
+class StripListDialog : public juce::Component
+{
+public:
+    static constexpr int kWidth = 600, kRowH = 30, kMaxRows = 16, kMaxCount = 64;
+
+    StripListDialog (Session& s, std::function<void()> created) : ses (s), onCreated (std::move (created))
+    {
+        title.setText (U ("Crea una llista de canals"), juce::dontSendNotification);
+        title.setFont (font (15.0f, true));
+        title.setColour (juce::Label::textColourId, text);
+        addAndMakeVisible (title);
+        help.setText (U ("Cada fila: què i quants. Es creen en aquest ordre (canvia'l amb ▲ ▼), cada una al final del seu grup "
+                         "(canals, busos, matrius, mains). Els canals agafen les entrades físiques lliures següents."),
+                      juce::dontSendNotification);
+        help.setFont (font (11.0f));
+        help.setColour (juce::Label::textColourId, dimText);
+        help.setJustificationType (juce::Justification::topLeft);
+        addAndMakeVisible (help);
+        addBtn.setButtonText (U ("+ FILA"));
+        addBtn.setTooltip (U ("Una fila més al final (la mateixa mena que l'última)"));
+        addBtn.onClick = [this] { if (! rows.empty() && (int) rows.size() < kMaxRows) { add (rows.back().type->getSelectedId() - 1, 1); relayout(); } };
+        addAndMakeVisible (addBtn);
+        createBtn.setButtonText (U ("CREA"));
+        createBtn.setColour (juce::TextButton::buttonColourId, wingAccent.withAlpha (0.6f));
+        createBtn.onClick = [this] { create(); };
+        addAndMakeVisible (createBtn);
+        cancelBtn.setButtonText (U ("CANCEL·LA"));
+        cancelBtn.onClick = [this] { close(); };
+        addAndMakeVisible (cancelBtn);
+        info.setFont (font (11.0f));
+        info.setColour (juce::Label::textColourId, text);
+        addAndMakeVisible (info);
+        // l'última llista ("tipus:quants,..."); la primera vegada, 8 canals mono
+        for (const auto& item : juce::StringArray::fromTokens (ses.settings->getValue ("stripList", "0:8"), ",", {}))
+            if (const int t = item.upToFirstOccurrenceOf (":", false, false).getIntValue(), n = item.fromFirstOccurrenceOf (":", false, false).getIntValue();
+                t >= 0 && t < kTypes && n >= 1 && (int) rows.size() < kMaxRows)
+                add (t, std::min (n, kMaxCount));
+        if (rows.empty()) add (0, 8);
+        relayout();
+    }
+    int idealHeight() const { return 10 + 22 + 34 + 6 + kRowH * (int) rows.size() + 4 + 28 + 10 + 18 + 10 + 30 + 10; }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (m32ui::panel);
+        for (const auto& r : rows)
+        {
+            // el número de la fila i un punt del color del grup
+            const auto b = r.type->getBounds();
+            g.setColour (dimText); g.setFont (font (11.0f));
+            g.drawText (juce::String (r.num) + ".", juce::Rectangle<int> (12, b.getY(), 22, b.getHeight()), juce::Justification::centredLeft);
+            g.setColour (kindColour (kType (r.type->getSelectedId() - 1).kind));
+            g.fillEllipse (juce::Rectangle<float> (34.0f, (float) b.getCentreY() - 4.0f, 8.0f, 8.0f));
+        }
+    }
+    void resized() override
+    {
+        auto a = getLocalBounds().reduced (12, 10);
+        title.setBounds (a.removeFromTop (22));
+        help.setBounds (a.removeFromTop (34));
+        a.removeFromTop (6);
+        for (auto& r : rows)
+        {
+            auto line = a.removeFromTop (kRowH).reduced (0, 3);
+            line.removeFromLeft (38);
+            r.type->setBounds (line.removeFromLeft (170));
+            line.removeFromLeft (6);
+            r.count->setBounds (line.removeFromLeft (70));
+            line.removeFromLeft (10);
+            r.del->setBounds (line.removeFromRight (26));
+            line.removeFromRight (4);
+            r.down->setBounds (line.removeFromRight (26));
+            r.up->setBounds (line.removeFromRight (26));
+            line.removeFromRight (6);
+            r.names->setBounds (line);
+        }
+        a.removeFromTop (4);
+        addBtn.setBounds (a.removeFromTop (28).removeFromLeft (100).withTrimmedLeft (38).withWidth (100));
+        a.removeFromTop (10);
+        info.setBounds (a.removeFromTop (18));
+        a.removeFromTop (10);
+        auto b = a.removeFromTop (30);
+        createBtn.setBounds (b.removeFromRight (120));
+        b.removeFromRight (8);
+        cancelBtn.setBounds (b.removeFromRight (120));
+    }
+
+private:
+    struct Type { const char* name; Kind kind; bool stereo; };
+    static constexpr int kTypes = 5;
+    static const Type& kType (int t)
+    {
+        static const Type ts[kTypes] = { { "Canals mono", Kind::Channel, false }, { "Canals estèreo", Kind::Channel, true },
+                                         { "Busos", Kind::Bus, true }, { "Matrius", Kind::Matrix, true }, { "Mains", Kind::Main, true } };
+        return ts[juce::jlimit (0, kTypes - 1, t)];
+    }
+    struct Row
+    {
+        int num = 0;
+        std::unique_ptr<juce::ComboBox> type, count;
+        std::unique_ptr<juce::Label> names;                 // els noms que tindran (CH 9 ... CH 16)
+        std::unique_ptr<ArrowBtn> up, down;
+        std::unique_ptr<juce::TextButton> del;
+    };
+
+    void add (int t, int n)
+    {
+        Row r;
+        r.type = std::make_unique<juce::ComboBox>();
+        for (int k = 0; k < kTypes; ++k) r.type->addItem (U (kType (k).name), k + 1);
+        r.type->setSelectedId (t + 1, juce::dontSendNotification);
+        r.count = std::make_unique<juce::ComboBox>();
+        for (int k = 1; k <= kMaxCount; ++k) r.count->addItem (juce::String (k), k);
+        r.count->setSelectedId (n, juce::dontSendNotification);
+        r.type->onChange = r.count->onChange = [this] { refresh(); };
+        r.names = std::make_unique<juce::Label>();
+        r.names->setFont (font (11.0f));
+        r.names->setColour (juce::Label::textColourId, dimText);
+        r.up = std::make_unique<ArrowBtn> (true);
+        r.up->setTooltip (U ("Puja-la: es crea abans"));
+        r.down = std::make_unique<ArrowBtn> (false);
+        r.down->setTooltip (U ("Baixa-la: es crea després"));
+        r.del = std::make_unique<juce::TextButton> (U ("×"));
+        r.del->setTooltip (U ("Treu la fila"));
+        juce::Component* row = r.type.get();                // (la fila es troba per la seva combo: l'índex canvia en moure-la)
+        r.up->onClick = [this, row] { move (row, -1); };
+        r.down->onClick = [this, row] { move (row, +1); };
+        r.del->onClick = [this, row] { juce::MessageManager::callAsync ([sp = SafePointer<StripListDialog> (this), row] { if (sp != nullptr) sp->remove (row); }); };
+        for (juce::Component* c : { (juce::Component*) r.type.get(), (juce::Component*) r.count.get(), (juce::Component*) r.names.get(),
+                                    (juce::Component*) r.up.get(), (juce::Component*) r.down.get(), (juce::Component*) r.del.get() })
+            addAndMakeVisible (c);
+        rows.push_back (std::move (r));
+    }
+    int indexOf (juce::Component* row) const { for (size_t k = 0; k < rows.size(); ++k) if (rows[k].type.get() == row) return (int) k; return -1; }
+    void move (juce::Component* row, int by)
+    {
+        const int k = indexOf (row), j = k + by;
+        if (k < 0 || j < 0 || j >= (int) rows.size()) return;
+        std::swap (rows[(size_t) k], rows[(size_t) j]);
+        relayout();
+    }
+    void remove (juce::Component* row)
+    {
+        const int k = indexOf (row);
+        if (k < 0 || rows.size() <= 1) return;
+        rows.erase (rows.begin() + k);                      // (els components de la fila s'esborren amb ella)
+        relayout();
+    }
+    // La mida del diàleg (segons les files) i els textos
+    void relayout()
+    {
+        if (auto* w = findParentComponentOfClass<juce::DialogWindow>()) w->setSize (w->getWidth(), idealHeight() + w->getHeight() - getHeight());
+        else setSize (getWidth() > 0 ? getWidth() : kWidth, idealHeight());
+        resized();
+        refresh();
+    }
+    // Els noms que tindrà cada fila (com Model::addStrip: el prefix i el número següent del seu grup), ▲ ▼ × i el total
+    void refresh()
+    {
+        static const char* prefix[] = { "CH", "BUS", "MTX", "MAIN" };
+        int next[4] = { 1, 1, 1, 1 }, total = 0;
+        for (int id : ses.model.stripIds()) ++next[(int) ses.model.kind (id)];
+        for (size_t k = 0; k < rows.size(); ++k)
+        {
+            Row& r = rows[k];
+            r.num = (int) k + 1;
+            const auto& t = kType (r.type->getSelectedId() - 1);
+            const int n = r.count->getSelectedId(), first = next[(int) t.kind];
+            next[(int) t.kind] += n;
+            total += n;
+            const juce::String p = prefix[(int) t.kind];
+            r.names->setText (n == 1 ? p + " " + juce::String (first) : p + " " + juce::String (first) + U (" … ") + p + " " + juce::String (first + n - 1),
+                              juce::dontSendNotification);
+            r.up->setEnabled (k > 0);
+            r.down->setEnabled (k + 1 < rows.size());
+            r.del->setEnabled (rows.size() > 1);
+        }
+        addBtn.setEnabled ((int) rows.size() < kMaxRows);
+        info.setText (U ("Es crearan ") + juce::String (total) + (total == 1 ? U (" tira.") : U (" tires.")), juce::dontSendNotification);
+        repaint();
+    }
+    void create()
+    {
+        juce::StringArray saved;
+        for (const auto& r : rows)
+        {
+            const int t = r.type->getSelectedId() - 1, n = r.count->getSelectedId();
+            saved.add (juce::String (t) + ":" + juce::String (n));
+            for (int i = 0; i < n; ++i) ses.selected = ses.model.addStrip (kType (t).kind, kType (t).stereo);
+        }
+        ses.settings->setValue ("stripList", saved.joinIntoString (","));
+        ses.changed();
+        if (onCreated) onCreated();
+        close();
+    }
+    void close() { if (auto* dw = findParentComponentOfClass<juce::DialogWindow>()) dw->exitModalState (0); }
+
+    Session& ses;
+    std::function<void()> onCreated;
+    juce::Label title, help, info;
+    std::vector<Row> rows;
+    juce::TextButton addBtn, createBtn, cancelBtn;
+};
+
 // A Windows (i on no hi ha l'agregat), el panell del controlador
 #if JUCE_MAC
 using SoundCardPanel = CardsPanel;
@@ -5383,6 +5582,7 @@ public:
             m.addItem (12, "Afegeix un bus");
             m.addItem (13, "Afegeix una matriu");
             m.addItem (14, "Afegeix un main");
+            m.addItem (18, U ("Crea una llista de canals..."));
             m.addSeparator();
             m.addItem (15, "Esborra el canal obert", ses->model.strip (ses->selected) != nullptr);
             m.addSeparator();
@@ -5458,6 +5658,20 @@ public:
             case 15: s.model.removeStrip (s.selected); s.selected = -1; s.changed(); break;
             case 16: s.model.clearSolo(); s.changed(); break;
             case 17: gangsDialog (s, std::max (0, s.model.gangOf (s.selected))); break;
+            case 18:
+            {
+                auto* d = new StripListDialog (s, [this] { revealNew(); });
+                d->setSize (StripListDialog::kWidth, d->idealHeight());
+                juce::DialogWindow::LaunchOptions o;
+                o.content.setOwned (d);
+                o.dialogTitle = U ("Crea una llista de canals");
+                o.dialogBackgroundColour = m32ui::panel;
+                o.escapeKeyTriggersCloseButton = true;
+                o.useNativeTitleBar = true;
+                o.resizable = false;
+                o.launchAsync();
+                break;
+            }
             case 40: s.addSong(); break;
             case 41: s.addPart (s.cueSong, s.cueSub >= 0 ? s.cueSub : mixer::scenes::subCount (s.model, s.cueSong) - 1); break;
             case 42: s.storeCue (s.cueSong, s.cueSub); break;
@@ -5678,6 +5892,21 @@ private:
             juce::PNGImageFormat().writeImageToStream (cp.createComponentSnapshot (cp.getLocalBounds(), true, 1.0f), out);
             v.setApart (1, false);                                          // (torna aquí, i es veu)
             snap ("mixer_a_part_tornada");
+        }
+        {   // Canal -> Crea una llista de canals... (la primera vegada: 8 canals mono; aquí, tres files)
+            StripListDialog d (s, {});
+            d.setSize (StripListDialog::kWidth, d.idealHeight());
+            juce::TextButton* addRow = nullptr;
+            for (auto* c : d.getChildren()) if (auto* b = dynamic_cast<juce::TextButton*> (c); b != nullptr && b->getButtonText() == U ("+ FILA")) addRow = b;
+            if (addRow != nullptr) { addRow->onClick(); addRow->onClick(); }   // (triggerClick és asíncron)
+            std::vector<juce::ComboBox*> combos;
+            for (auto* c : d.getChildren()) if (auto* cb = dynamic_cast<juce::ComboBox*> (c)) combos.push_back (cb);
+            const auto now = juce::sendNotificationSync;
+            if (combos.size() >= 6) { combos[2]->setSelectedId (2, now); combos[3]->setSelectedId (2, now); combos[4]->setSelectedId (3, now); combos[5]->setSelectedId (4, now); }
+            juce::File f = dir.getChildFile ("mixer_llista_canals.png");
+            f.deleteFile();
+            juce::FileOutputStream out (f);
+            juce::PNGImageFormat().writeImageToStream (d.createComponentSnapshot (d.getLocalBounds(), true, 1.0f), out);
         }
         {   // una pantalla de 1024 x 768 (a pantalla completa): la finestra, encongida perquè hi càpiga tot
             FitView fv (v, 1200, 720);
