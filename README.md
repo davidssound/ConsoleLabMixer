@@ -198,6 +198,8 @@ els circuits del LA-2A i el 1176).
   potenciòmetres més grans (i el títol i el valor); a l'EQ, els botons de les bandes grans, a sota els botons i
   desplegables de la banda triada i, a sota de tot, els seus potenciòmetres. És de l'app (no del xou): es recorda en
   tornar-la a obrir.
+- **La finestra principal** s'obre ocupant tota la pantalla principal (la part útil: sense la barra de menús ni el
+  Dock), però no en pantalla completa del Mac; es pot fer més petita com sempre.
 - **Pantalles petites:** si una finestra és més petita del que necessita (la principal i CANAL, 1200 x 720 i 1200 x 650),
   el contingut s'encongeix perquè hi càpiga tot: una pantalla de 1024 x 768 a pantalla completa ho mostra sencer, al 85 %.
 - **L'ordre dels canals:** encén **ORDENA** a CANALS i arrossega el nom d'un canal (una línia taronja diu on anirà).
@@ -259,7 +261,7 @@ els circuits del LA-2A i el 1176).
   pàgina CANAL, el botó **SAFE** fa la tira sencera (o res); si només en són uns paràmetres, és a mig color.
 
   A la finestra, a dalt: **◀ ANTERIOR**, **GO ▶** (la part següent; a l'última, la primera de l'escena següent; també
-  ⌘G i ⇧⌘G), l'escena d'ara, el timecode que arriba i **SEGUEIX EL TIMECODE**. Pestanya **ESCENES**: la llista (doble
+  ⌘G i ⇧⌘G; la triada de la llista hi passa, i **DESA AQUÍ** desa a la cridada), l'escena d'ara, el timecode que arriba i **SEGUEIX EL TIMECODE**. Pestanya **ESCENES**: la llista (doble
   clic: la crida), **+ ESCENA** (una de nova amb la taula d'ara), **+ PART** (una part nova després de la triada, amb la
   taula d'ara), **DESA AQUÍ** (la taula d'ara a la part triada; l'abast i el timecode es queden), **CRIDA**, ▲ ▼ i
   **ESBORRA**; a la dreta, el nom, el Program Change (una escena) o el timecode i l'abast (una part). Cridar una escena
@@ -386,8 +388,8 @@ El plugin LTC no es copia sol a la carpeta de VST3.
   al 0 % només el sec, alineat amb el plugin; al 50 %, la meitat de cada un; i tornar a obrir el xou desat: els plugins
   es carreguen d'un en un, com amb la pantalla de càrrega, i tornen amb l'estat del fitxer).
 - `"Console Lab Mixer" --scene-test`: les escenes pel camí de l'app, com si arribessin el MIDI i l'LTC: Program Change
-  (i el canal), MSC GO, l'LTC (salta, torna enrere, a mà mana, SEGUEIX apagat), l'MTC, SAFE (també d'un sol paràmetre), GO / ANTERIOR, desfer i
-  desar. Sense targeta ni dispositius MIDI, amb una configuració a part.
+  (i el canal), MSC GO, l'LTC (salta, torna enrere, a mà mana, SEGUEIX apagat), l'MTC, SAFE (també d'un sol paràmetre), GO / ANTERIOR (la triada de
+  la finestra el segueix), desfer i desar. Sense targeta ni dispositius MIDI, amb una configuració a part.
 - `"Console Lab Mixer" --shot carpeta`: captures de les pàgines (CANAL també sense gràfics) i dels diàlegs de targetes, de gravació i d'escenes, i
   la finestra d'un plugin amb la barra, la pantalla de càrrega, i el de GANGS (no obre la targeta ni desa res).
 - `"Console Lab Mixer" --record-test`: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, pel mateix camí

@@ -358,8 +358,10 @@ public:
         changed();
         return true;
     }
-    void go()   { const auto n = mixer::scenes::next (model, cueSong, cueSub); if (n.first >= 0) recallCue (n.first, n.second); }
-    void back() { const auto n = mixer::scenes::prev (model, cueSong, cueSub); if (n.first >= 0) recallCue (n.first, n.second); }
+    // GO / ANTERIOR (els botons, ⌘G, l'MSC GO sense número): stepSeq hi puja, i la finestra d'escenes hi mou la triada
+    int stepSeq = 0;
+    void go()   { const auto n = mixer::scenes::next (model, cueSong, cueSub); if (n.first >= 0) { recallCue (n.first, n.second); ++stepSeq; } }
+    void back() { const auto n = mixer::scenes::prev (model, cueSong, cueSub); if (n.first >= 0) { recallCue (n.first, n.second); ++stepSeq; } }
 
     // El timecode: l'últim que ha arribat (de l'LTC o de l'MTC), i si corre (n'ha arribat fa menys de 300 ms)
     mixer::tc::Time tcNow;
@@ -6806,6 +6808,14 @@ private:
             check (s.cueSong == 1 && s.cueSub == 0, "GO: 1.2 -> 2.1");
             s.back();
             check (s.cueSong == 0 && s.cueSub == 1, "ANTERIOR: 2.1 -> 1.2");
+            {   // a la finestra, la triada segueix el GO (i DESA AQUÍ desa a la cridada)
+                ScenesPanel sp (s);
+                sp.selectCue (0, 0);
+                s.go(); sp.syncForTest();
+                check (sp.selectedCue() == std::pair<int, int> { 1, 0 }, U ("GO: la triada de la finestra passa a la 2.1"));
+                s.back(); sp.syncForTest();
+                check (sp.selectedCue() == std::pair<int, int> { 0, 1 }, U ("ANTERIOR: la triada torna a la 1.2"));
+            }
             // s'ordenen per l'hora: la 1.1 passa a 01:00:03:00 (darrere de la 1.2); l'actual la segueix
             s.recallCue (0, 0);
             sc::setTc (m, 0, 0, "01:00:03:00");
@@ -7404,8 +7414,17 @@ private:
             setContentOwned (new FitView (std::make_unique<MixerView> (s), 1200, 720), false);   // (més petita: encongida)
             setResizable (true, true);
             setResizeLimits (640, 400, 10000, 10000);
-            centreWithSize (1400, 820);
+            fillScreen();
             setVisible (show);
+        }
+        // Ocupa tota la pantalla principal (la part útil: sense la barra de menús ni el Dock), amb la barra de títol a
+        // dins. No és la pantalla completa del Mac (un escriptori a part): és com un doble clic a la barra de títol.
+        void fillScreen()
+        {
+            const auto* d = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay();
+            if (d == nullptr) { centreWithSize (1400, 820); return; }
+            const auto frame = getPeer() != nullptr ? getPeer()->getFrameSize() : juce::BorderSize<int>();
+            setBounds (frame.subtractedFrom (d->userArea));
         }
         void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
     };

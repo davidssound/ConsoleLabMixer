@@ -514,6 +514,8 @@ public:
 
     void showTab (int k) { setTab (juce::jlimit (0, 2, k)); }
     void selectCue (int k, int j) { setTab (0); select (k, j); }            // (les captures)
+    std::pair<int, int> selectedCue() const { return sel; }                 // (les proves)
+    void syncForTest() { sync (false); }
 
 private:
     // ---- les pestanyes ----
@@ -842,6 +844,14 @@ private:
         followBtn.setToggleState (ses.tcFollow(), juce::dontSendNotification);
         const bool hasCues = sc::count (ses.model) > 0;
         goBtn.setEnabled (hasCues); backBtn.setEnabled (hasCues && ses.cueSong >= 0);
+        // un GO / ANTERIOR: la triada passa a la part cridada (DESA AQUÍ hi desa). Si s'estava escrivint un camp, es
+        // tanca abans (cada tecla ja s'ha desat a la d'abans)
+        if (ses.stepSeq != seenStep)
+        {
+            seenStep = ses.stepSeq;
+            for (auto* e : { &nameEd, &pcEd, &tcEd }) if (e->hasKeyboardFocus (true)) e->giveAwayKeyboardFocus();
+            if (sc::valid (ses.model, ses.cueSong, ses.cueSub)) { select (ses.cueSong, ses.cueSub); showDetails(); }
+        }
         const auto now = std::make_tuple (ses.cueSong, ses.cueSub);
         if (now != shownCue) { shownCue = now; list.repaint(); }
         if (tab == 0 && sc::valid (ses.model, sel.first, sel.second)) scopeCache = sc::scope (ses.model, sel.first, sel.second);
@@ -866,6 +876,7 @@ private:
     int tab = 0;
     juce::Rectangle<int> top, cueArea, tcArea;
     std::tuple<int, int> shownCue { -2, -2 };
+    int seenStep = ses.stepSeq;
     std::string builtList, builtStrips;
     juce::TextButton backBtn, goBtn, followBtn, tabs[3];
     // ESCENES
