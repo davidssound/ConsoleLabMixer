@@ -30,8 +30,10 @@ namespace wingui
         g.drawRoundedRectangle (r.toFloat().reduced (0.5f), 6.0f, 1.0f);
         g.setColour (col);
         g.fillRoundedRectangle (r.toFloat().removeFromTop (3.0f), 1.5f);
+        const auto t = r.reduced (8, 5).removeFromTop (16);
+        if (! g.clipRegionIntersects (t)) return;     // (el text costa encara que no es vegi)
         g.setFont (font (12.0f, true));
-        g.drawText (title, r.reduced (8, 5).removeFromTop (16), juce::Justification::centredLeft);
+        g.drawText (title, t, juce::Justification::centredLeft);
     }
 
     inline void drawMeterBar (juce::Graphics& g, juce::Rectangle<float> bar, float lin, bool muted)
@@ -97,6 +99,7 @@ namespace wingui
     inline void drawFaderScale (juce::Graphics& g, const juce::Slider& fader)
     {
         const auto b = fader.getBounds();
+        if (! g.clipRegionIntersects (b)) return;     // (el text costa encara que no es vegi: JUCE no mira el retall)
         const float cx = (float) b.getCentreX();
         g.setFont (font (8.5f));
         for (double db : { 10.0, 5.0, 0.0, -5.0, -10.0, -20.0, -30.0, -40.0, -60.0, -144.0 })

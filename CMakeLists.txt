@@ -46,6 +46,8 @@ function (clmixer_app target product bundle)
         JUCE_PLUGINHOST_AU=1
         JUCE_APPLICATION_NAME_STRING="${product}"
         JUCE_APPLICATION_VERSION_STRING="0.1.0"
+        JUCE_COREGRAPHICS_RENDER_WITH_MULTIPLE_PAINT_CALLS=1   # (Mac: cada zona es pinta per separat; sense, macOS les
+                                                               # ajunta i els mesuradors repinten totes les tires senceres)
         _USE_MATH_DEFINES)                                  # (M_PI a MSVC)
     if (WIN32)
         target_compile_definitions (${target} PRIVATE JUCE_ASIO=1)    # (JUCE 8 porta l'SDK d'ASIO)
@@ -136,4 +138,7 @@ option (CLMIXER_FAST_DEBUG "Compila el nostre codi optimitzat també en Debug" O
 if (CLMIXER_FAST_DEBUG AND NOT MSVC)
     file (GLOB CLMIXER_OUR_SOURCES CONFIGURE_DEPENDS src/*.cpp ui/*.cpp tests/*.cpp plugins/*/*.cpp)
     set_source_files_properties (${CLMIXER_OUR_SOURCES} PROPERTIES COMPILE_OPTIONS "-O3")
+    # JUCE també (-O2): la interfície és quasi tota codi de JUCE (dibuixar, el text), i a -O0 va unes 3 vegades més lenta
+    file (GLOB CLMIXER_JUCE_SOURCES CONFIGURE_DEPENDS "${JUCE_MODULES_DIR}/*/juce_*.cpp" "${JUCE_MODULES_DIR}/*/juce_*.mm")
+    set_source_files_properties (${CLMIXER_JUCE_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2")
 endif()

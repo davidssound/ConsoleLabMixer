@@ -1314,39 +1314,24 @@ private:
             if (sel) { g.setColour (col.withAlpha (0.7f)); g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (0.5f), 5.0f, 1.5f); }
             g.setColour (col);
             g.fillRoundedRectangle (getLocalBounds().toFloat().removeFromTop (3.0f), 1.5f);
-            auto h = header;
+            // (cada zona, només si toca el que es repinta: els mesuradors es repinten 30 vegades per segon, i el text costa
+            // encara que quedi fora del retall. Amb JUCE_COREGRAPHICS_RENDER_WITH_MULTIPLE_PAINT_CALLS cada zona arriba sola.)
             if (page.ordering)
             {
                 // (ORDENA: la vora del color de l'ordre i una nansa per arrossegar)
                 g.setColour (wingAccent.withAlpha (0.55f));
                 g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (1.0f), 5.0f, 1.2f);
-                g.setColour (wingAccent); g.setFont (font (12.0f, true));
-                g.drawText (U ("⇆"), header.withHeight (16).removeFromRight (14), juce::Justification::centred);
+                if (g.clipRegionIntersects (header))
+                {
+                    g.setColour (wingAccent); g.setFont (font (12.0f, true));
+                    g.drawText (U ("⇆"), header.withHeight (16).removeFromRight (14), juce::Justification::centred);
+                }
             }
-            g.setColour (text); g.setFont (font (11.0f, true));
-            g.drawFittedText (S (ses.model.name (id)), h.removeFromTop (16), juce::Justification::centred, 1);
-            g.setColour (col); g.setFont (font (10.0f));
-            g.drawText (kindName (k) + (ses.model.stereo (id) ? " ST" : ""), h, juce::Justification::centred);
-            // entrades
-            g.setColour (dimText); g.setFont (font (10.0f));
-            const int l = (int) ses.model.getNum (id, "in/l", -1), r = (int) ses.model.getNum (id, "in/r", -1);
-            juce::String src = l < 0 ? juce::String ("-") : "IN " + juce::String (l + 1) + (ses.model.stereo (id) && r >= 0 ? "-" + juce::String (r + 1) : juce::String());
-            if (const int gg = ses.model.gangOf (id); gg >= 0)
-            {
-                // GANG: una etiqueta amb el seu color i el nom, a la dreta de l'entrada
-                auto ia = info;
-                auto pill = ia.removeFromRight (ia.getWidth() / 2 + 6).reduced (2, 1).toFloat();
-                const bool on = ses.model.gangOn (gg);
-                g.setColour (gangColour (ses.model, gg).withAlpha (on ? 0.9f : 0.3f));
-                g.fillRoundedRectangle (pill, 3.0f);
-                g.setColour (on ? juce::Colours::black : dimText); g.setFont (font (9.0f, true));
-                g.drawFittedText (S (ses.model.gangName (gg)), pill.toNearestInt().reduced (2, 0), juce::Justification::centred, 1, 0.7f);
-                g.setColour (dimText); g.setFont (font (10.0f));
-                g.drawText (src, ia, juce::Justification::centred);
-            }
-            else g.drawText (src, info, juce::Justification::centred);
+            if (g.clipRegionIntersects (header.getUnion (info))) paintTop (g, k, col);
             paintMini (g);
-            drawFaderMeter (g, meterArea.toFloat(), fader, hold, holdR, true, muteBtn.getToggleState());
+            if (g.clipRegionIntersects (meterArea))
+                drawFaderMeter (g, meterArea.toFloat(), fader, hold, holdR, true, muteBtn.getToggleState());
+            if (! g.clipRegionIntersects (fader.getBounds().expanded (1, 2).getUnion (dbArea))) return;
             if (sofTarget >= 0)
             {
                 // SOF: el fader és l'envio (el color del bus o la matriu); en un subgrup, el del canal, bloquejat
@@ -1367,6 +1352,32 @@ private:
                 g.setColour (text); g.setFont (font (10.0f));
                 g.drawText (dbText (posToDb (fader.getValue())), dbArea, juce::Justification::centred);
             }
+        }
+        // A dalt: el nom, la mena i les entrades (amb el GANG)
+        void paintTop (juce::Graphics& g, Kind k, juce::Colour col)
+        {
+            auto h = header;
+            g.setColour (text); g.setFont (font (11.0f, true));
+            g.drawFittedText (S (ses.model.name (id)), h.removeFromTop (16), juce::Justification::centred, 1);
+            g.setColour (col); g.setFont (font (10.0f));
+            g.drawText (kindName (k) + (ses.model.stereo (id) ? " ST" : ""), h, juce::Justification::centred);
+            g.setColour (dimText); g.setFont (font (10.0f));
+            const int l = (int) ses.model.getNum (id, "in/l", -1), r = (int) ses.model.getNum (id, "in/r", -1);
+            juce::String src = l < 0 ? juce::String ("-") : "IN " + juce::String (l + 1) + (ses.model.stereo (id) && r >= 0 ? "-" + juce::String (r + 1) : juce::String());
+            if (const int gg = ses.model.gangOf (id); gg >= 0)
+            {
+                // GANG: una etiqueta amb el seu color i el nom, a la dreta de l'entrada
+                auto ia = info;
+                auto pill = ia.removeFromRight (ia.getWidth() / 2 + 6).reduced (2, 1).toFloat();
+                const bool on = ses.model.gangOn (gg);
+                g.setColour (gangColour (ses.model, gg).withAlpha (on ? 0.9f : 0.3f));
+                g.fillRoundedRectangle (pill, 3.0f);
+                g.setColour (on ? juce::Colours::black : dimText); g.setFont (font (9.0f, true));
+                g.drawFittedText (S (ses.model.gangName (gg)), pill.toNearestInt().reduced (2, 0), juce::Justification::centred, 1, 0.7f);
+                g.setColour (dimText); g.setFont (font (10.0f));
+                g.drawText (src, ia, juce::Justification::centred);
+            }
+            else g.drawText (src, info, juce::Justification::centred);
         }
         // La tira en petit: la corba d'EQ (amb els filtres) i GATE / COMP / INS (cada part, només si s'ha de pintar: tick hi
         // repinta el mesurador o les caixetes, i la corba és cara de calcular)
@@ -1758,11 +1769,14 @@ public:
             g.setColour (uc.withAlpha (t.head * 0.8f));
             g.fillRoundedRectangle (title.getBounds().getUnion (nameEd.getBounds()).expanded (8, 1).toFloat(), 4.0f);
         }
-        if (insNote.isNotEmpty()) { g.setColour (dimText); g.setFont (font (11.0f)); g.drawFittedText (insNote, insNoteArea, juce::Justification::topLeft, 3); }
+        if (insNote.isNotEmpty() && g.clipRegionIntersects (insNoteArea)) { g.setColour (dimText); g.setFont (font (11.0f)); g.drawFittedText (insNote, insNoteArea, juce::Justification::topLeft, 3); }
         drawFaderMeter (g, meterArea.toFloat(), fader, hold, holdR, true, ses.model.getFlag (cur(), "mute"));
         drawFaderScale (g, fader);
-        g.setColour (text); g.setFont (font (10.0f));
-        g.drawText (dbText (posToDb (fader.getValue())), dbArea, juce::Justification::centred);
+        if (g.clipRegionIntersects (dbArea))
+        {
+            g.setColour (text); g.setFont (font (10.0f));
+            g.drawText (dbText (posToDb (fader.getValue())), dbArea, juce::Justification::centred);
+        }
         // (amb un plugin al lloc, el gràfic no hi és: tampoc la barra)
         if (gateGraph.isVisible() && gateGraph.getParentComponent() != nullptr) drawGrBar (g, grBarOf (gateGraph), gateOnNow() ? 1.0f - m32::map::dbToGain (-gateGr) : 0.0f, m32ui::gate, 60.0f);
         if (dynGraph.isVisible() && dynGraph.getParentComponent() != nullptr) drawGrBar (g, grBarOf (dynGraph), dynOnNow() ? 1.0f - m32::map::dbToGain (-dynGr) : 0.0f, m32ui::dyn);

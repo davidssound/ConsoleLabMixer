@@ -391,8 +391,8 @@ cmake --build build                       # les vegades següents
 ```
 
 Les apps, l'una al costat de l'altra: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el control) i
-`Console Lab Mixer Motor.app` (el motor). Compilar el control compila també el motor. El nostre codi va optimitzat
-també en Debug. Si es mouen (a Aplicacions, p. ex.), que vagin juntes: el control busca el motor al seu costat.
+`Console Lab Mixer Motor.app` (el motor). Compilar el control compila també el motor. El nostre codi (-O3) i JUCE
+(-O2) van optimitzats també en Debug (per depurar pas a pas: `-DCLMIXER_FAST_DEBUG=OFF`). Si es mouen (a Aplicacions, p. ex.), que vagin juntes: el control busca el motor al seu costat.
 
 **Windows** (per provar; no s'hi ha compilat mai encara): Visual Studio 2022 o 2026 amb "Desenvolupament per a
 l'escriptori amb C++" (porta CMake; per al 2026 cal CMake 4.2 o més) i Git. Des del "Developer PowerShell for VS". Compileu en **Release**: a MSVC el Debug no optimitza el nostre codi i no arriba a temps.
