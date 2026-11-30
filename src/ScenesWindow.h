@@ -708,7 +708,7 @@ private:
                                             {
                                                 if (ok == 0 || ! sc::valid (ses.model, at.first, at.second)) return;
                                                 ses.storeCue (at.first, at.second);
-                                                ses.cueSong = at.first; ses.cueSub = at.second;
+                                                ses.setCue (at.first, at.second);
                                                 ses.changed();
                                             }));
     }
@@ -727,13 +727,13 @@ private:
         if (j < 0)
         {
             if (! sc::moveSong (m, k, k + d)) return;
-            if (ses.cueSong == k) ses.cueSong = k + d; else if (ses.cueSong == k + d) ses.cueSong = k;
+            if (ses.cueSong == k) ses.setCue (k + d, ses.cueSub); else if (ses.cueSong == k + d) ses.setCue (k, ses.cueSub);
             sel = { k + d, -1 };
         }
         else
         {
             if (! sc::moveSub (m, k, j, j + d)) return;
-            if (ses.cueSong == k) { if (ses.cueSub == j) ses.cueSub = j + d; else if (ses.cueSub == j + d) ses.cueSub = j; }
+            if (ses.cueSong == k) { if (ses.cueSub == j) ses.setCue (k, j + d); else if (ses.cueSub == j + d) ses.setCue (k, j); }
             sel = { k, j + d };
         }
         ses.changed();
@@ -757,12 +757,12 @@ private:
                                                 if (at.second < 0)
                                                 {
                                                     if (! sc::removeSong (c.model, at.first)) return;
-                                                    if (c.cueSong == at.first) c.cueSong = c.cueSub = -1; else if (c.cueSong > at.first) --c.cueSong;
+                                                    if (c.cueSong == at.first) c.setCue (-1, -1); else if (c.cueSong > at.first) c.setCue (c.cueSong - 1, c.cueSub);
                                                 }
                                                 else
                                                 {
                                                     if (! sc::removeSub (c.model, at.first, at.second)) return;
-                                                    if (c.cueSong == at.first) { if (c.cueSub == at.second) c.cueSong = c.cueSub = -1; else if (c.cueSub > at.second) --c.cueSub; }
+                                                    if (c.cueSong == at.first) { if (c.cueSub == at.second) c.setCue (-1, -1); else if (c.cueSub > at.second) c.setCue (c.cueSong, c.cueSub - 1); }
                                                 }
                                                 c.changed();
                                                 rebuildRows();
@@ -811,11 +811,11 @@ private:
         midiBox.addItem (U ("Tots els dispositius"), 2);
         const juce::String cur = ses.midiInput();
         int pick = cur.isEmpty() ? 1 : cur == "*" ? 2 : 0;
-        for (const auto& d : juce::MidiInput::getAvailableDevices())
+        for (const auto& [id, name] : ses.midiDevices())                  // (els del motor)
         {
-            midiIds.add (d.identifier);
-            midiBox.addItem (d.name, midiIds.size() + 2);
-            if (d.identifier == cur) pick = midiIds.size() + 2;
+            midiIds.add (id);
+            midiBox.addItem (name, midiIds.size() + 2);
+            if (id == cur) pick = midiIds.size() + 2;
         }
         if (pick == 0) { midiIds.add (cur); midiBox.addItem (U ("(no hi és ara)"), midiIds.size() + 2); pick = midiIds.size() + 2; }
         midiBox.setSelectedId (pick, juce::dontSendNotification);

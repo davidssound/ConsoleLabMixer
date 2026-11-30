@@ -1,4 +1,6 @@
-// MixerMain.cpp - Console Lab Mixer: un mesclador independent amb la targeta de so, amb l'aspecte de la WING.
+// MixerMain.cpp - Console Lab Mixer: la interfície (el control) d'un mesclador independent, amb l'aspecte de la WING.
+// El so és a una altra app, Console Lab Mixer Motor (MotorMain.cpp): el control s'hi connecta per la xarxa
+// (ControlSession.h) i en pot haver diversos alhora.
 //
 // Tires sense límit (canals, busos, matrius i mains: totes iguals), envios lliures entre tires (sense bucles), entrades
 // físiques a qualsevol tira, qualsevol tira (o sortida directa) a qualsevol sortida física i plugins VST3 / AU als
@@ -6,7 +8,7 @@
 //
 // Pàgines (com la WING): TIRES (totes les tires: fader, pan, mute, mesuradors), TIRA (la tira triada: ENTRADA, GATE,
 // EQ, DINÀMICA, ENVIAMENTS, INSERTS i CANAL) i E/S (entrades de cada tira i sortides físiques).
-// Menús: Arxiu, Tira, Configuració (targeta, plugins).
+// Menús: Arxiu, Edita, Visualització, Canal, Escenes, Motor (on és, la targeta, els plugins, connectar-se a un altre).
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "mixer/MixerModel.h"
 #include "mixer/MixerEngine.h"
@@ -17,20 +19,12 @@
 #include "CpuMeter.h"
 #include "WingLook.h"
 #include "PluginRack.h"
-#include "PluginScan.h"
 #include "PluginBrowser.h"
-#include "MultiCard.h"
+#include "ControlSession.h"
+#include "MotorServer.h"                            // (les captures i les proves: un motor dins de la mateixa app)
+#include "MotorPanels.h"                            // (les captures: les finestres de la targeta del motor)
+#include "PluginScan.h"                             // (les captures: la cerca de plugins del motor)
 #include "BinaryData.h"                             // (la icona: resources/icona.png)
-#if JUCE_MAC
- #include <pthread.h>
- #include <sys/qos.h>
- #include <mach/mach.h>
- #include <mach/mach_time.h>
- #include <mach/thread_policy.h>
-#endif
-#if JUCE_WINDOWS
-void winMakeRealtime (double periodMs);                  // (WinRealtime.cpp)
-#endif
 
 using namespace wingui;
 
@@ -103,933 +97,8 @@ juce::String monitorOuts (const mixer::Model& m)
 
 juce::String hzText (double f) { return f >= 1000.0 ? juce::String (f / 1000.0, 2) + " kHz" : juce::String (f, 1) + " Hz"; }
 
-// Un fil de les tires en temps real, com el de la targeta: cada "periodMs" pot fer servir fins al 80 % del període
-// (també mentre gira esperant feina). Sense període (la targeta encara no ha arrencat): prioritat alta normal.
-void makeRealtime (double periodMs)
-{
-   #if JUCE_MAC
-    if (periodMs <= 0.0) { pthread_set_qos_class_self_np (QOS_CLASS_USER_INTERACTIVE, 0); return; }
-    mach_timebase_info_data_t tb {};
-    mach_timebase_info (&tb);
-    auto abs = [&] (double ms) { return (uint32_t) (ms * 1.0e6 * tb.denom / tb.numer); };
-    const double constraint = std::min (periodMs, 50.0), computation = std::min (0.8 * periodMs, 40.0);
-    thread_time_constraint_policy_data_t p {};
-    p.period = abs (periodMs); p.computation = abs (computation); p.constraint = abs (std::max (constraint, computation)); p.preemptible = 1;
-    thread_policy_set (pthread_mach_thread_np (pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t) &p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
-   #elif JUCE_WINDOWS
-    winMakeRealtime (periodMs);
-   #else
-    juce::ignoreUnused (periodMs);
-   #endif
-}
-
-// ============================================================================================================
-// Sessió: l'escena (model), el motor, els fils, la targeta i els plugins
-// ============================================================================================================
-class Session : private juce::Timer, public juce::AudioIODeviceCallback, private juce::MidiInputCallback
-{
-public:
-    // shot: per a les captures (--shot): sense targeta i sense desar res. own: una configuració a part (les proves que
-    // en canvien coses: no toquen la de l'app)
-    explicit Session (bool shotMode = false, const juce::File& own = {}) : shot (shotMode)
-    {
-        juce::PropertiesFile::Options opt;
-        opt.applicationName = "Console Lab Mixer"; opt.filenameSuffix = ".settings"; opt.folderName = "Console Lab Mixer";
-        opt.osxLibrarySubFolder = "Application Support";
-        settings = own != juce::File() ? std::make_unique<juce::PropertiesFile> (own, opt) : std::make_unique<juce::PropertiesFile> (opt);
-        rack = std::make_unique<PluginRack> (*settings);
-        // la barra de la finestra d'un plugin (ON / OFF i MIX): a l'escena, com si es toqués a la tira
-        rack->host.on = [this] (const std::string& uid) { int id; std::string p; return findPlugin (uid, id, p) ? (model.getFlag (id, pluginOnPath (p)) ? 1 : 0) : -1; };
-        rack->host.setOn = [this] (const std::string& uid, bool v) { int id; std::string p; if (findPlugin (uid, id, p)) { model.setFlag (id, pluginOnPath (p), v); changed(); } };
-        rack->host.mix = [this] (const std::string& uid) { int id; std::string p; return findPlugin (uid, id, p) ? model.getNum (id, p + "/mix", 100.0) : 100.0; };
-        rack->host.setMix = [this] (const std::string& uid, double v)
-        {
-            int id; std::string p;
-            if (! findPlugin (uid, id, p)) return;
-            model.setNum (id, p + "/mix", v);
-            if (auto* pl = rack->find (uid)) pl->setMix ((float) (v / 100.0));         // (ara mateix; el pla nou diu el mateix)
-            changed();
-        };
-        rack->host.where = [this] (const std::string& uid)
-        {
-            int id; std::string p;
-            if (! findPlugin (uid, id, p)) return U ("(ja no és a l'escena)");
-            const juce::String at = p.rfind ("ins/", 0) == 0 ? U ("insert ") + juce::String (std::stoi (p.substr (4)) + 1)
-                                  : p.rfind ("gate", 0) == 0 ? U ("al lloc del GATE") : U ("al lloc de la DINÀMICA");
-            return S (model.name (id)) + U ("  ·  ") + at;
-        };
-
-        // Fils per a les tires: els nuclis menys dos (un per a l'àudio, un per a la resta), fins a 8. Quants hi
-        // treballen depèn de la feina (updateThreads). Cada fil: temps real amb el període de la targeta, i al
-        // workgroup d'àudio del Mac (perquè el sistema el tracti com el fil de la targeta: nuclis ràpids, a temps).
-        const int hw = (int) std::thread::hardware_concurrency();
-        pool = std::make_unique<mixer::TaskPool> (juce::jlimit (1, 8, hw - 2), [this] (int)
-        {
-            juce::AudioWorkgroup wg;
-            double period = 0.0;
-            {
-                const std::lock_guard<std::mutex> l (threadMutex);
-                wg = workgroup; period = periodMs;
-            }
-            makeRealtime (period);
-            static thread_local juce::WorkgroupToken token;          // (es destrueix al mateix fil, quan acaba)
-            if (wg) wg.join (token); else token.reset();
-            juce::FloatVectorOperations::disableDenormalisedNumberSupport();
-        });
-        engine.setRunner (pool.get());
-
-        // L'última escena (o una de nova)
-        currentFile = juce::File (settings->getValue ("mixerFile"));
-        const juce::File last = autosaveFile();
-        if (shot || ! (last.existsAsFile() && model.load (last.loadFileAsString().toStdString()))) model.newScene (8);
-        unsaved = ! shot && settings->getBoolValue ("mixerUnsaved", false);
-        if (! shot && ! currentFile.existsAsFile()) fromTemplate = settings->getValue ("mixerTemplate");
-        savedVer = seenVer = model.version();
-        resetHistory();
-
-        if (! shot)
-        {
-            // diverses targetes: l'agregat es torna a fer abans d'obrir la targeta (la configuració el diu pel nom)
-            cards = splitCards (settings->getValue ("multiCards"));
-            clockCard = settings->getValue ("multiClock").toStdString();
-            // (les configuracions d'abans: entrades i sortides de totes, en l'ordre de l'agregat)
-            inOrder = settings->containsKey ("multiIns") ? splitCards (settings->getValue ("multiIns")) : cards;
-            outOrder = settings->containsKey ("multiOuts") ? splitCards (settings->getValue ("multiOuts")) : cards;
-            if (cards.size() >= 2)
-            {
-                std::string err;
-                if (! multicard::create (cards, clockCard, err)) std::printf ("Diverses targetes: %s\n", err.c_str());
-                updateRemap();
-            }
-            auto xml = settings->getXmlValue ("audioDevice");
-            dm.initialise (mixer::Engine::kMaxPhys, mixer::Engine::kMaxPhys, xml.get(), true);
-           #if JUCE_WINDOWS
-            if (xml == nullptr) preferAsio();                       // (la primera vegada)
-           #endif
-            dm.addAudioCallback (this);
-            ltcIn = settings->getIntValue ("ltcIn", -1);
-            openMidi();
-        }
-        beginLoad();                                                      // (els plugins del xou: la pantalla de càrrega)
-        startTimerHz (30);
-    }
-    ~Session() override
-    {
-        stopTimer();
-        midiIns.clear();                                                   // (el fil del MIDI ja no ens crida)
-        stopRecording();
-        if (! shot) dm.removeAudioCallback (this);
-        saveState();
-        rack->closeEditors();
-        if (! shot && multicard::exists()) { dm.closeAudioDevice(); multicard::destroy(); }
-    }
-
-    // ---- Gravar (Arxiu -> Grava, ⌘R; el botó de la barra de dalt) ---------------------------------------------
-    // Les fonts són de l'escena (Model::recSources). Cada una, un WAV (estèreo; mono si la presa és mono) a una carpeta
-    // nova per presa, dins de la carpeta de gravar. El motor hi passa l'àudio al fil d'àudio (RecordSink) i un
-    // ThreadedWriter per fitxer l'escriu al disc des d'un altre fil (amb 4 s de coixí).
-    class Recorder : public mixer::Engine::RecordSink
-    {
-    public:
-        Recorder() { thread.startThread(); }
-        ~Recorder() override { close(); thread.stopThread (4000); }
-        // (fil de missatges; el motor encara no hi escriu)
-        void open (std::vector<std::unique_ptr<juce::AudioFormatWriter>> ws, double rate)
-        {
-            close();
-            for (auto& w : ws)
-                writers.push_back (w != nullptr ? std::make_unique<juce::AudioFormatWriter::ThreadedWriter> (w.release(), thread, (int) (rate * 4.0)) : nullptr);
-            drops = 0;
-        }
-        // (fil de missatges; el motor ja no hi escriu: setRecordSink (nullptr) abans) Els fitxers es tanquen
-        void close() { writers.clear(); }
-        void record (int k, const float* L, const float* R, int n) override
-        {
-            if (k < 0 || k >= (int) writers.size() || writers[(size_t) k] == nullptr) return;
-            const float* ch[2] = { L, R != nullptr ? R : L };
-            if (! writers[(size_t) k]->write (ch, n)) drops.fetch_add (1, std::memory_order_relaxed);   // (el disc no arriba)
-        }
-        std::atomic<int> drops { 0 };
-    private:
-        juce::TimeSliceThread thread { "Console Lab Mixer: grava" };
-        std::vector<std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter>> writers;
-    };
-    Recorder recorder;
-    bool recording = false;
-    juce::File recTake;                              // la carpeta de la presa d'ara (o de l'última)
-    juce::Time recStarted;
-    juce::File recDir;                               // (les proves: una carpeta a part, sense tocar la configuració)
-    juce::File recFolder() const
-    {
-        if (recDir.getFullPathName().isNotEmpty()) return recDir;
-        const juce::File f (settings->getValue ("recFolder"));
-        return f.getFullPathName().isNotEmpty() ? f : juce::File::getSpecialLocation (juce::File::userMusicDirectory).getChildFile ("Console Lab Mixer");
-    }
-    int recBits() const { return settings->getIntValue ("recBits", 24) == 32 ? 32 : 24; }
-    static juce::String tapLabel (int tap) { return tap == mixer::TapInput ? U ("entrada") : tap == mixer::TapPre ? U ("pre") : U ("post"); }
-    // Comença (torna l'error, o "")
-    juce::String startRecording()
-    {
-        if (recording) return {};
-        const auto src = model.recSources();
-        if (src.empty()) return U ("No hi ha res per gravar: tria les fonts a Arxiu → Gravació...");
-        std::vector<mixer::Engine::RecSrc> es;
-        for (const auto& x : src) es.push_back ({ x.strip, x.tap });
-        engine.setRecord (es);
-        publishNow();                                                       // (ara el motor sap quines són mono)
-        auto fail = [this] (const juce::String& e) { engine.setRecord ({}); publishNow(); return e; };
-        const juce::File dir = recFolder().getChildFile (juce::File::createLegalFileName (sceneName() + " " + juce::Time::getCurrentTime().formatted ("%Y-%m-%d %H.%M.%S")));
-        if (! dir.createDirectory()) return fail (U ("No es pot crear la carpeta ") + dir.getFullPathName());
-        std::vector<std::unique_ptr<juce::AudioFormatWriter>> ws;
-        juce::WavAudioFormat wav;
-        for (size_t k = 0; k < src.size(); ++k)
-        {
-            const unsigned ch = engine.recordMono ((int) k) ? 1u : 2u;
-            juce::String name = juce::String ((int) k + 1).paddedLeft ('0', 2) + " " + S (model.name (src[k].strip));
-            if (src[k].tap != mixer::TapPost) name << " (" << tapLabel (src[k].tap) << ")";
-            const juce::File f = dir.getChildFile (juce::File::createLegalFileName (name) + ".wav");
-            auto* os = new juce::FileOutputStream (f);
-            if (os->failedToOpen()) { delete os; return fail (U ("No es pot escriure ") + f.getFullPathName()); }
-            std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (os, rate, ch, recBits(), {}, 0));
-            if (w == nullptr) { delete os; return fail (U ("No es pot fer el WAV ") + f.getFullPathName()); }
-            ws.push_back (std::move (w));
-        }
-        recorder.open (std::move (ws), rate);
-        engine.setRecordSink (&recorder);
-        recording = true; recTake = dir; recStarted = juce::Time::getCurrentTime();
-        changed();
-        return {};
-    }
-    void stopRecording()
-    {
-        if (! recording) return;
-        engine.setRecordSink (nullptr);
-        recorder.close();                                                   // (el que quedava a la cua s'escriu i es tanca)
-        engine.setRecord ({});
-        publishNow();
-        recording = false;
-        changed();
-    }
-
-
-    // ---- Escenes (Scenes.h): cridar-les, GO, el MIDI i el timecode ---------------------------------------------
-    // cueSong, cueSub: l'última cridada (-1: cap). Pel MIDI, el Program Change (amb el banc, CC 0) crida una escena (la
-    // seva primera part) i el GO del MIDI Show Control, una part ("3.2") o la següent. El timecode (LTC per una entrada
-    // de la targeta, MTC pel MIDI) fa saltar les parts que tenen hora: quan canvia la que toca (scenes::cueAt), mentre
-    // arriba timecode i SEGUEIX EL TIMECODE és encès.
-    int cueSong = -1, cueSub = -1;
-    void recallCue (int k, int j, bool manual = true)
-    {
-        if (! mixer::scenes::valid (model, k, j)) return;
-        closeStep();                                                        // (el que s'havia fet abans és un altre pas)
-        rack->applyStates (model, mixer::scenes::recall (model, k, j));
-        cueSong = k; cueSub = j;
-        // a mà, mentre corre el timecode: mana la triada fins que el timecode arribi a una altra part
-        if (manual && tcRunning()) tcTarget = mixer::scenes::cueAt (model, cueSong, tcNow, mixer::scenes::wholeShow (model));
-        if (model.strip (selected) == nullptr) selected = -1;
-        changed();
-    }
-    // Desa la taula d'ara a la part (k, j), amb l'estat dels plugins
-    void storeCue (int k, int j) { rack->captureStates (model); mixer::scenes::store (model, k, j); changed(); }
-    // Una escena nova (al final) o una part nova (després de la j), amb la taula d'ara; passa a ser l'actual
-    int addSong()
-    {
-        rack->captureStates (model);
-        const int n = mixer::scenes::count (model);
-        const int k = mixer::scenes::addSong (model, (U ("Escena ") + juce::String (n + 1)).toStdString(), "Part 1");
-        cueSong = k; cueSub = 0; changed();
-        return k;
-    }
-    int addPart (int k, int after)
-    {
-        if (mixer::scenes::song (model, k) == nullptr) return -1;
-        rack->captureStates (model);
-        const int j = mixer::scenes::addSub (model, k, (U ("Part ") + juce::String (mixer::scenes::subCount (model, k) + 1)).toStdString(), after + 1);
-        cueSong = k; cueSub = j; changed();
-        return j;
-    }
-    // Ordena les parts (i, si el timecode mira tot el xou, les escenes) per l'hora de timecode: l'actual (i also) les
-    // segueix
-    bool sortCues (std::pair<int, int>* also = nullptr)
-    {
-        std::pair<int, int> cur { cueSong, cueSub };
-        if (! mixer::scenes::sortByTc (model, { &cur, &tcTarget, also })) return false;
-        cueSong = cur.first; cueSub = cur.second;
-        changed();
-        return true;
-    }
-    // GO / ANTERIOR (els botons, ⌘G, l'MSC GO sense número): stepSeq hi puja, i la finestra d'escenes hi mou la triada
-    int stepSeq = 0;
-    void go()   { const auto n = mixer::scenes::next (model, cueSong, cueSub); if (n.first >= 0) { recallCue (n.first, n.second); ++stepSeq; } }
-    void back() { const auto n = mixer::scenes::prev (model, cueSong, cueSub); if (n.first >= 0) { recallCue (n.first, n.second); ++stepSeq; } }
-
-    // El timecode: l'últim que ha arribat (de l'LTC o de l'MTC), i si corre (n'ha arribat fa menys de 300 ms)
-    mixer::tc::Time tcNow;
-    int tcSource = 0;                                // 1: LTC, 2: MTC
-    bool tcRunning() const { return tcMs > 0.0 && juce::Time::getMillisecondCounterHiRes() - tcMs < 300.0; }
-    bool tcFollow() const { return settings->getBoolValue ("tcFollow", true); }
-    void setTcFollow (bool on) { settings->setValue ("tcFollow", on); tcTarget = { -1, -1 }; changed(); }
-    // L'LTC: l'entrada de la targeta per on arriba (0 = IN 1; -1: cap)
-    int ltcInput() const { return ltcIn.load(); }
-    void setLtcInput (int k) { settings->setValue ("ltcIn", k); ltcIn = k; changed(); }
-    // (les proves: el que entraria per l'entrada de l'LTC)
-    void feedLtc (const float* x, int n) { ltc.process (x, n); }
-    void prepareLtc (double sr) { ltc.prepare (sr); }
-    // El MIDI: el dispositiu ("*": tots; "": cap), el canal del Program Change (0: tots) i què s'hi escolta
-    juce::String midiInput() const { return settings->getValue ("midiIn", ""); }
-    void setMidiInput (const juce::String& id) { settings->setValue ("midiIn", id); openMidi(); changed(); }
-    int midiChannel() const { return midiCh.load(); }
-    void setMidiChannel (int ch) { settings->setValue ("midiCh", ch); midiCh = ch; }
-    bool pcOn() const { return settings->getBoolValue ("midiPc", true); }
-    void setPcOn (bool on) { settings->setValue ("midiPc", on); }
-    bool mscOn() const { return settings->getBoolValue ("midiMsc", true); }
-    void setMscOn (bool on) { settings->setValue ("midiMsc", on); }
-    int midiOpen() const { return (int) midiIns.size(); }
-    juce::String lastMidi;                           // l'últim missatge que ha fet alguna cosa (per a la finestra)
-    double lastMidiMs = 0.0;
-    // (fil de missatges, cada 1/30 s; i les proves) el MIDI que ha arribat i el timecode
-    void pollCues()
-    {
-        std::vector<MidiEvt> ev;
-        { const std::lock_guard<std::mutex> l (midiMutex); ev.swap (midiQueue); }
-        for (const auto& e : ev)
-        {
-            if (e.kind == MidiEvt::Program && pcOn())
-            {
-                const int k = mixer::scenes::songForProgram (model, e.n);
-                lastMidi = "Program Change " + juce::String (e.n) + (k >= 0 ? U (" → escena ") + juce::String (k + 1) : U (" (cap escena)"));
-                if (k >= 0 && mixer::scenes::subCount (model, k) > 0) recallCue (k, 0);
-            }
-            else if (e.kind == MidiEvt::Go && mscOn())
-            {
-                if (e.cue.empty()) { lastMidi = U ("MSC GO"); go(); }
-                else
-                {
-                    const auto c = mixer::scenes::cue (model, e.cue);
-                    lastMidi = U ("MSC GO ") + S (e.cue) + (c.first >= 0 ? juce::String() : U (" (no hi és)"));
-                    if (c.first >= 0) recallCue (c.first, c.second);
-                }
-            }
-            else continue;
-            lastMidiMs = juce::Time::getMillisecondCounterHiRes();
-        }
-        // el timecode: el més nou de l'LTC i de l'MTC
-        for (int src = 0; src < 2; ++src)
-        {
-            mixer::tc::Time t; uint32_t seq = 0;
-            if (mixer::tc::unpack ((src == 0 ? ltc.out : mtc.out).load (std::memory_order_acquire), t, seq) && seq != tcSeq[src])
-            {
-                tcSeq[src] = seq; tcNow = t; tcSource = src + 1; tcMs = juce::Time::getMillisecondCounterHiRes();
-            }
-        }
-        if (! tcRunning()) { tcTarget = { -1, -1 }; return; }
-        if (! tcFollow()) return;
-        const auto target = mixer::scenes::cueAt (model, std::max (0, cueSong), tcNow, mixer::scenes::wholeShow (model));
-        if (target == tcTarget) return;
-        tcTarget = target;
-        if (target.first >= 0 && target != std::pair<int, int> { cueSong, cueSub }) recallCue (target.first, target.second, false);
-    }
-    // (les proves) un missatge MIDI, com si arribés d'un dispositiu
-    void midiForTest (const juce::MidiMessage& m) { handleIncomingMidiMessage (nullptr, m); }
-
-    // ---- Diverses targetes a la vegada (MultiCard.h) --------------------------------------------------------
-    std::vector<std::string> cards;                  // les de l'agregat (UID, en ordre); menys de dues: una sola
-    std::string clockCard;                           // la del rellotge
-    // Les entrades i les sortides, cadascuna amb les seves targetes i en el seu ordre (UID). L'agregat les porta totes
-    // (multicard::aggregateOrder) i, a l'agregat, entrades i sortides van en l'ordre de 'cards' (el CoreAudio no ho
-    // separa): l'app les renumera (inRemap / outRemap, multicard::channelMap). Un canal d'una targeta que no és a la
-    // columna no es fa servir (-1).
-    std::vector<std::string> inOrder, outOrder;
-    std::vector<int> inRemap, outRemap;              // canal de l'agregat -> el del mesclador, o -1 (buit: els mateixos)
-    // (les proves) on va cada entrada / sortida de la targeta d'ara: el número del mesclador (-1: no es fa servir)
-    const std::vector<int>& inputsNow() const { return physIn; }
-    const std::vector<int>& outputsNow() const { return physOut; }
-    void updateRemap()
-    {
-        inRemap.clear(); outRemap.clear();
-        if (cards.size() < 2) return;
-        const auto devs = multicard::list();
-        std::vector<std::pair<std::string, int>> ins, outs;
-        for (const auto& c : cards)
-            for (const auto& d : devs) if (d.uid == c) { ins.push_back ({ c, d.ins }); outs.push_back ({ c, d.outs }); }
-        if (ins.size() != cards.size()) return;
-        auto build = [] (std::vector<int> m)
-        {
-            bool same = true;
-            for (size_t k = 0; k < m.size(); ++k) same = same && m[k] == (int) k;
-            return same ? std::vector<int>() : m;
-        };
-        inRemap = build (multicard::channelMap (ins, inOrder));
-        outRemap = build (multicard::channelMap (outs, outOrder));
-    }
-    static std::vector<std::string> splitCards (const juce::String& s)
-    {
-        std::vector<std::string> v;
-        for (const auto& t : juce::StringArray::fromLines (s)) if (t.trim().isNotEmpty()) v.push_back (t.trim().toStdString());
-        return v;
-    }
-    // L'ASIO, si n'hi ha cap (Windows: és el que va amb menys latència); si no s'obre, el controlador d'abans
-    void preferAsio()
-    {
-        for (auto* t : dm.getAvailableDeviceTypes())
-            if (t->getTypeName() == "ASIO")
-            {
-                t->scanForDevices();
-                if (t->getDeviceNames().isEmpty()) return;
-                const auto was = dm.getCurrentAudioDeviceType();
-                dm.setCurrentAudioDeviceType ("ASIO", true);
-                if (dm.getCurrentAudioDevice() == nullptr) dm.setCurrentAudioDeviceType (was, true);
-                return;
-            }
-    }
-    // Obre a dm l'agregat (ja fet; name: el de les proves, multicard::kTestName). Torna l'error ("": bé)
-    static juce::String openAggregate (juce::AudioDeviceManager& d, const char* name = multicard::kName)
-    {
-        if (d.getCurrentAudioDeviceType() != "CoreAudio") d.setCurrentAudioDeviceType ("CoreAudio", true);
-        for (auto* t : d.getAvailableDeviceTypes()) if (t->getTypeName() == "CoreAudio") t->scanForDevices();
-        auto setup = d.getAudioDeviceSetup();
-        setup.inputDeviceName = setup.outputDeviceName = name;
-        setup.useDefaultInputChannels = setup.useDefaultOutputChannels = true;
-        return d.setAudioDeviceSetup (setup, true);
-    }
-    // Les entrades d'aquestes targetes i les sortides d'aquestes altres, cadascuna en aquest ordre (UID). Si entre totes
-    // n'hi ha dues o més, en fa l'agregat; si n'hi ha una, l'obre (només les columnes on és); sense cap, la del rellotge.
-    // Torna l'error ("": bé)
-    juce::String setCards (const std::vector<std::string>& ins, const std::vector<std::string>& outs, const std::string& clock)
-    {
-        juce::String err;
-        const auto all = multicard::aggregateOrder (ins, outs);
-        if (all.size() >= 2)
-        {
-            dm.closeAudioDevice();
-            std::string e;
-            if (! multicard::create (all, clock, e)) { err = S (e); dm.restartLastAudioDevice(); return err; }
-            cards = all; clockCard = clock; inOrder = ins; outOrder = outs;
-            updateRemap();                                                  // (abans d'obrir-lo: audioDeviceAboutToStart)
-            err = openAggregate (dm);
-            if (err.isNotEmpty()) return err;
-        }
-        else
-        {
-            // una sola: l'entrada de la d'ENTRADES i la sortida de la de SORTIDES (és la mateixa; si una columna és buida,
-            // sense entrada o sense sortida). Sense cap: la del rellotge (o la primera de les que hi havia), entrada i sortida.
-            auto nameOf = [] (const std::string& uid) { for (const auto& d : multicard::list()) if (d.uid == uid) return S (d.name); return juce::String(); };
-            juce::String inName, outName;
-            if (all.empty())
-            {
-                const std::string one = ! clock.empty() ? clock : ! cards.empty() ? cards.front() : std::string();
-                inName = outName = nameOf (one);
-            }
-            else
-            {
-                if (! ins.empty()) inName = nameOf (ins.front());
-                if (! outs.empty()) outName = nameOf (outs.front());
-            }
-            dm.closeAudioDevice();
-            multicard::destroy();
-            for (auto* t : dm.getAvailableDeviceTypes()) if (t->getTypeName() == "CoreAudio") t->scanForDevices();
-            auto setup = dm.getAudioDeviceSetup();
-            setup.inputDeviceName = inName;                                     // ("" i "": les del sistema)
-            setup.outputDeviceName = outName;
-            setup.useDefaultInputChannels = setup.useDefaultOutputChannels = true;
-            cards.clear(); inOrder.clear(); outOrder.clear(); inRemap.clear(); outRemap.clear();
-            if (! all.empty()) clockCard = all.front();
-            err = dm.setAudioDeviceSetup (setup, true);
-            if (err.isNotEmpty() && inName.isNotEmpty()) { setup.inputDeviceName = {}; err = dm.setAudioDeviceSetup (setup, true); }   // (sortida sola)
-        }
-        juce::StringArray list;
-        for (const auto& c : cards) list.add (S (c));
-        settings->setValue ("multiCards", list.joinIntoString ("\n"));
-        settings->setValue ("multiClock", S (clockCard));
-        auto join = [] (const std::vector<std::string>& v) { juce::StringArray a; for (const auto& c : v) a.add (S (c)); return a.joinIntoString ("\n"); };
-        settings->setValue ("multiIns", join (inOrder));
-        settings->setValue ("multiOuts", join (outOrder));
-        saveState();
-        changed();
-        return err;
-    }
-
-    mixer::Model model;
-    mixer::Engine engine;
-    juce::AudioDeviceManager dm;
-    AudioBlockLoad blockLoad;
-    std::unique_ptr<juce::PropertiesFile> settings;
-    std::unique_ptr<PluginRack> rack;
-    mixer::FxRack fxRack;                            // els efectes nostres dels inserts
-    std::function<void (int, const std::string&)> openFx;   // la finestra d'un efecte (tira, uid): la posa la vista
-    std::function<void()> openScenes;                // la finestra de les escenes: la posa l'app
-    juce::File currentFile;
-    juce::String fromTemplate;                       // xou nou des d'una plantilla (sense fitxer): el nom de la plantilla
-    juce::File tplDir;                               // (les proves: una carpeta de plantilles a part)
-    bool unsaved = false;
-    std::function<void()> onChanged;                 // la interfície es refà (estructura o valors)
-    int selected = -1;                               // tira oberta a la pàgina TIRA
-    std::string copyToken;                           // l'última tira copiada en aquesta escena (copyStripToClipboard)
-
-    int numIns() const { return physIns.load(); }
-    // Quantes entrades mostrar als desplegables: les de la targeta, i fins a la més alta que fa servir alguna tira
-    int inChoices() const
-    {
-        int n = std::max (2, numIns());
-        for (int id : model.stripIds()) n = std::max (n, 1 + (int) std::max (model.getNum (id, "in/l", -1), model.getNum (id, "in/r", -1)));
-        return n;
-    }
-    int numOuts() const { return physOuts.load(); }
-    // Quantes sortides mostrar: les de la targeta, i fins a la més alta que fa servir l'escena
-    int outChoices() const
-    {
-        int n = std::max (2, numOuts());
-        for (const auto& o : model.outs()) n = std::max (n, o.phys + 1);
-        return n;
-    }
-    double sampleRate() const { return rate; }
-    juce::String sceneName() const
-    {
-        if (currentFile.existsAsFile()) return currentFile.getFileNameWithoutExtension();
-        return fromTemplate.isNotEmpty() ? U ("xou nou (plantilla \"") + fromTemplate + U ("\")") : U ("xou sense desar");
-    }
-
-    void changed() { if (onChanged) onChanged(); }
-    // On és un plugin a l'escena, pel uid: la tira i el camí ("ins/2", "gate/plugin", "dyn/plugin")
-    bool findPlugin (const std::string& uid, int& id, std::string& path) const
-    {
-        if (uid.empty()) return false;
-        for (int s : model.stripIds())
-            for (const std::string& p : model.pluginPaths (s))
-                if (model.getText (s, p + "/uid") == uid) { id = s; path = p; return true; }
-        return false;
-    }
-    // L'ON / OFF d'un plugin: el de l'insert, o el del lloc GATE / COMP
-    static std::string pluginOnPath (const std::string& p) { return p.rfind ("ins/", 0) == 0 ? p + "/on" : p.substr (0, p.find ('/')) + "/on"; }
-    void select (int id) { selected = id; changed(); }
-    // Visualització -> Sense gràfics: la pàgina CANAL sense els gràfics del GATE, la DINÀMICA i l'EQ (i els controls,
-    // més grans). És de l'app, no del xou.
-    bool noGraphs() const { return shot ? shotNoGraphs : settings->getBoolValue ("noGraphs", false); }
-    void setNoGraphs (bool v)
-    {
-        if (shot) shotNoGraphs = v;                               // (les captures: sense tocar la configuració)
-        else { settings->setValue ("noGraphs", v); settings->saveIfNeeded(); }
-        changed();
-    }
-    bool shotNoGraphs = false;
-
-    // ---- Arxiu --------------------------------------------------------------------------------------------
-    // Hi ha canvis sense desar? (`unsaved` el posa el temporitzador: la versió compta pel canvi d'ara mateix)
-    bool hasUnsaved() const { return unsaved || model.version() != savedVer; }
-    void newScene() { rack->closeEditors(); model.newScene (8); currentFile = juce::File(); fromTemplate.clear(); fresh(); }
-    // (una plantilla, encara que arribi per "Obre...", s'obre com a plantilla: així "Desa" no la trepitja)
-    bool open (const juce::File& f)
-    {
-        if (isTemplate (f)) return openTemplate (f);
-        if (! loadFile (f)) return false;
-        currentFile = f; fromTemplate.clear(); fresh();
-        addRecent (f);
-        return true;
-    }
-
-    // ---- PLANTILLES (Arxiu -> Xou nou des d'una plantilla / Desa com a plantilla...) --------------------------------
-    // Una plantilla és un xou sencer (el mateix JSON) desat a part, a la carpeta de les plantilles. En fer-ne un xou nou,
-    // el xou no té fitxer: "Desa" demana on (com un xou nou) i la plantilla no es toca mai. Per canviar-la: xou nou des
-    // d'ella, els canvis, i "Desa com a plantilla..." amb el mateix nom. No va als recents.
-    static constexpr const char* kTemplateExt = ".clmtpl";
-    static bool isTemplate (const juce::File& f) { return f.hasFileExtension (kTemplateExt); }
-    juce::File templatesDir() const
-    {
-        if (tplDir.getFullPathName().isNotEmpty()) return tplDir;
-        return juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("Console Lab Mixer").getChildFile ("Plantilles");
-    }
-    // Les plantilles de la carpeta, per ordre alfabètic
-    juce::Array<juce::File> templates() const
-    {
-        auto list = templatesDir().findChildFiles (juce::File::findFiles, false, juce::String ("*") + kTemplateExt);
-        std::sort (list.begin(), list.end(), [] (const juce::File& a, const juce::File& b)
-                   { return a.getFileNameWithoutExtension().compareNatural (b.getFileNameWithoutExtension()) < 0; });
-        return list;
-    }
-    juce::File templateFile (const juce::String& name) const
-    {
-        return templatesDir().getChildFile (juce::File::createLegalFileName (name.trim()) + kTemplateExt);
-    }
-    // Desa la taula d'ara com a plantilla (el xou d'ara no canvia: ni el fitxer, ni els canvis sense desar)
-    bool saveTemplate (const juce::String& name)
-    {
-        const juce::File f = templateFile (name);
-        if (name.trim().isEmpty() || ! templatesDir().createDirectory()) return false;
-        rack->captureStates (model);
-        return f.replaceWithText (S (model.save()), false, false, "\n");
-    }
-    // Un xou nou a partir d'una plantilla
-    bool openTemplate (const juce::File& f)
-    {
-        if (! loadFile (f)) return false;
-        currentFile = juce::File(); fromTemplate = f.getFileNameWithoutExtension(); fresh();
-        return true;
-    }
-    // RECENTS (Arxiu -> Obre'n un de recent): els últims xous oberts o desats, el primer el més nou (a la configuració
-    // de l'app, "recentShows"; també als recents del Mac)
-    juce::StringArray recentShows() const { return juce::StringArray::fromTokens (settings->getValue ("recentShows"), "\n", ""); }
-    void addRecent (const juce::File& f)
-    {
-        if (shot) return;
-        auto list = recentShows();
-        list.removeString (f.getFullPathName());
-        list.insert (0, f.getFullPathName());
-        list.removeEmptyStrings();
-        while (list.size() > kRecentMax) list.remove (kRecentMax);
-        settings->setValue ("recentShows", list.joinIntoString ("\n"));
-        juce::RecentlyOpenedFilesList::registerRecentFileNatively (f);
-    }
-    void clearRecent() { settings->removeValue ("recentShows"); juce::RecentlyOpenedFilesList::clearRecentFilesNatively(); }
-    static constexpr int kRecentMax = 10;
-    bool saveTo (const juce::File& f)
-    {
-        rack->captureStates (model);
-        if (! f.replaceWithText (S (model.save()), false, false, "\n")) return false;
-        currentFile = f; fromTemplate.clear(); unsaved = false; savedVer = model.version();
-        addRecent (f);
-        changed();
-        return true;
-    }
-    bool isShot() const { return shot; }               // (les captures: no es desa res)
-    void saveState()
-    {
-        if (shot) return;
-        rack->captureStates (model);
-        autosaveFile().replaceWithText (S (model.save()), false, false, "\n");
-        settings->setValue ("mixerFile", currentFile.getFullPathName());
-        settings->setValue ("mixerUnsaved", unsaved);
-        settings->setValue ("mixerTemplate", fromTemplate);
-        if (auto xml = dm.createStateXml()) settings->setValue ("audioDevice", xml.get());
-        settings->saveIfNeeded();
-    }
-
-    // ---- CARREGANT (la pantalla de càrrega: en engegar i en obrir un xou) ---------------------------------------------
-    // Els plugins del xou s'obren d'un en un, un a cada volta del temporitzador (al fil de missatges: els de Waves no es
-    // deixen obrir des d'un altre), perquè la pantalla es pugui pintar entre l'un i l'altre. Mentrestant no es fa el pla
-    // nou (sona el d'abans); en acabar, el pla nou els troba tots oberts. onLoad: a cada pas i en acabar (load.on = false).
-    struct Load { bool on = false; int done = 0, total = 0; juce::String what; };
-    Load load;
-    std::function<void()> onLoad;
-    void beginLoad (bool evenInShot = false)                 // (les proves: evenInShot, i stepLoad a mà)
-    {
-        if (shot && ! evenInShot) return;
-        loadTried.clear();
-        loadNext = {};
-        load = { true, 0, (int) missingPlugins().size(), {} };
-        if (onLoad) onLoad();
-    }
-    // Un pas: obre el que es va anunciar a la volta d'abans (la pantalla ja el diu) i anuncia el següent
-    void stepLoad()
-    {
-        if (loadNext.second.size() > 0)
-        {
-            if (const auto* v = mixer::Model::node (model.strip (loadNext.first), loadNext.second))
-            {
-                loadTried.insert (mixer::Model::text (v, "uid"));
-                rack->resolve (loadNext.first, 0, *v);
-            }
-            loadNext = {};
-            ++load.done;
-        }
-        const auto miss = missingPlugins();
-        if (miss.empty()) { load = {}; loadTried.clear(); publishNow(); }
-        else
-        {
-            loadNext = miss.front();
-            load.total = std::max (load.total, load.done + (int) miss.size());
-            load.what = S (model.getText (loadNext.first, loadNext.second + "/name")) + U ("   ·   ") + S (model.name (loadNext.first));
-        }
-        if (onLoad) onLoad();
-    }
-
-    // ---- Desfer / refer (⌘Z, ⇧⌘Z) ---------------------------------------------------------------------------
-    // Cada pas és l'escena sencera (Model::snapshot, JSON compacte). Els canvis seguits (moure un fader, girar un
-    // potenciòmetre, escriure) fan un sol pas: es tanca quan fa kSettleMs que no canvia res i no hi ha cap botó del
-    // ratolí premut. Els solos no hi compten (no són de l'escena), ni els paràmetres de dins dels plugins (cada plugin té
-    // el seu desfer); un plugin tret i tornat a posar recupera el seu estat (PluginRack: closedStates).
-    static constexpr int kSettleMs = 400, kMaxUndo = 200;
-    bool canUndo() const { return pendingStep || model.version() != histVer || ! undoStack.empty(); }
-    bool canRedo() const { return ! pendingStep && model.version() == histVer && ! redoStack.empty(); }
-    void undo()
-    {
-        closeStep();
-        if (undoStack.empty()) return;
-        redoStack.push_back (histBase);
-        histBase = undoStack.back(); undoStack.pop_back();
-        restoreStep();
-    }
-    void redo()
-    {
-        closeStep();
-        if (redoStack.empty()) return;
-        undoStack.push_back (histBase);
-        histBase = redoStack.back(); redoStack.pop_back();
-        restoreStep();
-    }
-    // (cada 1/30 s) l'escena ha canviat? quan fa estona que no, es tanca el pas
-    void watchHistory()
-    {
-        const double now = juce::Time::getMillisecondCounterHiRes();
-        if (model.version() != histVer) { histVer = model.version(); pendingStep = true; lastChangeMs = now; }
-        if (pendingStep && now - lastChangeMs > kSettleMs && ! juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown()) closeStep();
-    }
-    void resetHistory() { undoStack.clear(); redoStack.clear(); histBase = model.snapshot(); histVer = model.version(); pendingStep = false; rack->forgetClosed(); }
-
-    // ---- Àudio --------------------------------------------------------------------------------------------
-    void audioDeviceAboutToStart (juce::AudioIODevice* dev) override
-    {
-        const auto ai = dev->getActiveInputChannels(), ao = dev->getActiveOutputChannels();
-        physIn.clear(); physOut.clear();
-        // l'agregat: les entrades i les sortides, cadascuna en el seu ordre (inRemap / outRemap; -1: no es fa servir), si
-        // és el nostre i té els canals que s'esperen
-        const bool ours = dev->getName() == multicard::kName || dev->getName() == multicard::kTestName;
-        const bool remapIn = ! inRemap.empty() && ours && dev->getInputChannelNames().size() == (int) inRemap.size();
-        const bool remapOut = ! outRemap.empty() && ours && dev->getOutputChannelNames().size() == (int) outRemap.size();
-        for (int k = 0; k < mixer::Engine::kMaxPhys; ++k)
-        {
-            if (ai[k]) physIn.push_back (remapIn && k < (int) inRemap.size() ? inRemap[(size_t) k] : k);
-            if (ao[k]) physOut.push_back (remapOut && k < (int) outRemap.size() ? outRemap[(size_t) k] : k);
-        }
-        nIn = physIn.empty() ? 0 : *std::max_element (physIn.begin(), physIn.end()) + 1;
-        nOut = physOut.empty() ? 0 : *std::max_element (physOut.begin(), physOut.end()) + 1;
-        physIns = nIn; physOuts = nOut;
-        newRate = dev->getCurrentSampleRate() > 0 ? dev->getCurrentSampleRate() : 48000.0;
-        ltc.prepare (newRate.load());
-        blockLoad.fresh = true;                       // (l'hora dels blocs torna a començar)
-        needPrepare = true;                           // (el pla nou es fa al fil de missatges)
-        // els fils de les tires: el període d'aquesta targeta, el seu workgroup, i quanta estona giren (un 35 % del
-        // període, fins a 300 us: si giren més, se'ls acaba el temps de temps real i el sistema els fa esperar)
-        const double period = 1000.0 * juce::jmax (16, dev->getCurrentBufferSizeSamples()) / newRate.load();
-        {
-            const std::lock_guard<std::mutex> l (threadMutex);
-            workgroup = dev->getWorkgroup();
-            periodMs = period;
-        }
-        pool->setSpin (juce::jlimit (50, 300, (int) (350.0 * period)));
-        pool->refreshThreads();
-    }
-    void audioDeviceStopped() override {}
-    void audioDeviceIOCallbackWithContext (const float* const* input, int numInputChannels, float* const* output, int numOutputChannels,
-                                           int numSamples, const juce::AudioIODeviceCallbackContext& context) override
-    {
-        const juce::int64 t0 = juce::Time::getHighResolutionTicks();
-        blockLoad.timeline (context.hostTimeNs, numSamples, newRate.load (std::memory_order_relaxed));   // (els talls que se senten)
-        juce::ScopedNoDenormals noDenormals;
-        std::fill (inPtr.begin(), inPtr.end(), nullptr);
-        std::fill (outPtr.begin(), outPtr.end(), nullptr);
-        for (int i = 0; i < numInputChannels && i < (int) physIn.size(); ++i)
-            if (const int k = physIn[(size_t) i]; k >= 0) inPtr[(size_t) k] = input[i];
-        for (int i = 0; i < numOutputChannels && i < (int) physOut.size(); ++i)
-        {
-            if (const int k = physOut[(size_t) i]; k >= 0) outPtr[(size_t) k] = output[i];
-            else juce::FloatVectorOperations::clear (output[i], numSamples);        // (una targeta que no és a SORTIDES)
-        }
-        if (const int li = ltcIn.load (std::memory_order_relaxed); li >= 0 && li < mixer::Engine::kMaxPhys && inPtr[(size_t) li] != nullptr)
-            ltc.process (inPtr[(size_t) li], numSamples);                  // (el timecode: Timecode.h, sense memòria nova)
-        engine.process (inPtr.data(), nIn, outPtr.data(), nOut, numSamples);
-        for (int i = (int) physOut.size(); i < numOutputChannels; ++i) juce::FloatVectorOperations::clear (output[i], numSamples);
-        if (numSamples > 0)
-            blockLoad.report ((float) (juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0) * newRate.load() / numSamples));
-    }
-
-    // El pla nou ara mateix (també per a les captures)
-    void publishNow()
-    {
-        rack->beginResolve(); fxRack.beginResolve();
-        engine.publish (model.state ([this] (int id, int k, const wing::JValue& v) -> std::shared_ptr<mixer::InsertProcessor>
-        {
-            if (mixer::Model::text (&v, "type") == "fx") return fxRack.resolve (v);          // efecte nostre
-            return rack->resolve (id, k, v);                                                 // plugin
-        }));
-        rack->endResolve(); fxRack.endResolve();
-        published = model.stateVersion();
-        updateThreads();
-    }
-
-    // Fils de les tires: -1 = automàtic (segons l'escena), 0 = cap (tot al fil de la targeta), n = n fils
-    int threadSetting() const { return settings->getIntValue ("audioThreads", -1); }
-    void setThreadSetting (int n) { settings->setValue ("audioThreads", n); downFor = 0; updateThreads (true); }
-    int maxThreads() const { return pool->workers(); }
-    int activeThreads() const { return pool->active(); }
-    // Els fils que hi treballen (a part del de la targeta). Automàtic: segons el que costa de debò cada tira
-    // (Engine::bestThreads, amb el que s'ha mesurat); si encara no s'ha mesurat res (la targeta no sona), un fil per
-    // cada 8 unitats de feina del nivell més ample (una tira = 1, un plugin = 4 més). Per pujar, de seguida; per
-    // baixar, quan fa ~2 s que en sobren (now: sense esperar, en triar-ho al menú). Sense reiniciar res.
-    void updateThreads (bool now = false)
-    {
-        const int set = threadSetting();
-        int cap = pool->workers(), block = 512;
-        {
-            const std::lock_guard<std::mutex> l (threadMutex);
-            if (workgroup) if (const auto mx = (int) workgroup.getMaxParallelThreadCount(); mx > 1) cap = std::min (cap, mx - 1);
-            if (periodMs > 0) block = (int) std::lround (periodMs * engine.sampleRate() / 1000.0);
-        }
-        if (set >= 0) { pool->setActive (juce::jlimit (0, cap, set)); return; }
-        const auto costs = engine.levelCosts();
-        const int want = juce::jlimit (0, cap, costs.empty() ? (engine.parallelWork() + 7) / 8 - 1 : mixer::Engine::bestThreads (costs, block, cap));
-        const int cur = pool->active();
-        if (want >= cur || now) { downFor = 0; downMax = 0; pool->setActive (want); return; }
-        downMax = downFor == 0 ? want : std::max (downMax, want);          // (el màxim que ha calgut mentre en sobren)
-        if (++downFor >= 4) { downFor = 0; pool->setActive (downMax); }
-    }
-
-private:
-    juce::File autosaveFile() const { return settings->getFile().getSiblingFile ("mixer_actual.json"); }
-    // Els plugins del xou que encara no són oberts (tira, camí), sense els que ja s'han provat (els que no s'obren)
-    std::vector<std::pair<int, std::string>> missingPlugins() const
-    {
-        std::vector<std::pair<int, std::string>> r;
-        for (int id : model.stripIds())
-            for (const std::string& p : model.pluginPaths (id))
-                if (const std::string uid = model.getText (id, p + "/uid"); ! uid.empty() && ! rack->isOpen (uid) && loadTried.count (uid) == 0)
-                    r.emplace_back (id, p);
-        return r;
-    }
-    std::set<std::string> loadTried;
-    std::pair<int, std::string> loadNext;
-
-    // Carrega un xou o una plantilla a la taula (si no pot, ho diu)
-    bool loadFile (const juce::File& f)
-    {
-        std::string err;
-        rack->closeEditors();
-        if (! model.load (f.loadFileAsString().toStdString(), &err))
-        {
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("No s'ha pogut obrir"), S (err));
-            return false;
-        }
-        mixer::scenes::sortByTc (model);                                   // (els xous d'abans)
-        rack->forgetAll();
-        beginLoad();
-        return true;
-    }
-    // Després de canviar de xou: res seleccionat, cap canvi sense desar, desfer de nou
-    void fresh() { selected = -1; cueSong = cueSub = -1; copyToken.clear(); savedVer = model.version(); unsaved = false; resetHistory(); changed(); }
-
-    // ---- El MIDI i el timecode (fils: el de la targeta escriu l'LTC, el del MIDI l'MTC i la cua) ----------------
-    struct MidiEvt { enum Kind { Program, Go } kind = Program; int n = 0; std::string cue; };
-    mixer::tc::LtcReader ltc;
-    mixer::tc::MtcReader mtc;
-    std::atomic<int> ltcIn { -1 }, midiCh { 0 }, midiBank { 0 };
-    uint32_t tcSeq[2] = { 0, 0 };
-    double tcMs = 0.0;
-    std::pair<int, int> tcTarget { -1, -1 };         // la part que tocava a l'últim timecode (salta quan canvia)
-    std::mutex midiMutex;
-    std::vector<MidiEvt> midiQueue;
-    std::vector<std::unique_ptr<juce::MidiInput>> midiIns;
-    void openMidi()
-    {
-        midiIns.clear();
-        midiCh = settings->getIntValue ("midiCh", 0);
-        const juce::String want = midiInput();
-        if (want.isEmpty()) return;
-        for (const auto& d : juce::MidiInput::getAvailableDevices())
-            if (want == "*" || d.identifier == want)
-                if (auto in = juce::MidiInput::openDevice (d.identifier, this)) { in->start(); midiIns.push_back (std::move (in)); }
-    }
-    // (fil del MIDI) l'MTC, aquí mateix; el Program Change i el GO, a la cua (pollCues)
-    void handleIncomingMidiMessage (juce::MidiInput*, const juce::MidiMessage& m) override
-    {
-        if (m.isQuarterFrame()) { mtc.quarter ((uint8_t) (m.getQuarterFrameSequenceNumber() << 4 | m.getQuarterFrameValue())); return; }
-        if (m.isSysEx())
-        {
-            const auto* d = m.getRawData();
-            const int n = m.getRawDataSize();
-            if (mtc.sysex (d, n)) return;
-            std::string cue;
-            if (mixer::tc::mscGo (d, n, cue)) { const std::lock_guard<std::mutex> l (midiMutex); midiQueue.push_back ({ MidiEvt::Go, 0, cue }); }
-            return;
-        }
-        const int ch = midiCh.load();
-        if (ch > 0 && m.getChannel() != ch) return;
-        if (m.isController() && m.getControllerNumber() == 0) { midiBank = m.getControllerValue(); return; }
-        if (m.isProgramChange())
-        {
-            const std::lock_guard<std::mutex> l (midiMutex);
-            midiQueue.push_back ({ MidiEvt::Program, midiBank.load() * 128 + m.getProgramChangeNumber() + 1, {} });
-        }
-    }
-
-    void timerCallback() override
-    {
-        if (needPrepare.exchange (false))
-        {
-            if (recording && std::abs (newRate.load() - rate) > 0.5) stopRecording();    // (una altra freqüència: la presa s'acaba)
-            rate = newRate.load();
-            // l'agregat: les targetes que no fan de rellotge, a la mateixa freqüència (si no, l'agregat les convertiria i,
-            // p. ex., el BlackHole es quedaria a 44,1 kHz amb la taula a 96 kHz). En engegar i si algú la canvia a fora.
-            if (! shot)
-                if (auto* d = dm.getCurrentAudioDevice(); d != nullptr && d->getName() == multicard::kName)
-                {
-                    std::vector<std::string> failed;
-                    if (multicard::syncRates (rate, failed) > 0) std::printf ("Diverses targetes: freqüència igualada a %.0f Hz\n", rate);
-                    for (const auto& n : failed) std::printf ("Diverses targetes: %s no pot anar a %.0f Hz\n", n.c_str(), rate);
-                }
-            engine.prepare (rate);
-            rack->setRate (rate);
-            fxRack.setRate (rate);
-            published = 0;
-            changed();
-        }
-        if (load.on) stepLoad();                                       // (la pantalla de càrrega: el pla, en acabar)
-        if (rack->latencyChanged()) published = 0;                    // un plugin ha canviat de latència: pla nou
-        if (! load.on && model.stateVersion() != published) publishNow();   // (també els solos)
-        if (model.version() != seenVer)                                // l'escena ha canviat (els solos no hi compten)
-        {
-            seenVer = model.version();
-            if (seenVer != savedVer) unsaved = true;
-            dirty = true;
-        }
-        watchHistory();
-        pollCues();
-        if (++threadTick % 15 == 0) updateThreads();                    // (cada ~0,5 s: la feina pot canviar sense pla nou)
-        engine.collect();
-        if (dirty && ++tick % 300 == 0) { dirty = false; saveState(); }   // (l'escena actual es desa cada ~10 s si hi ha canvis)
-    }
-
-    bool shot = false;
-    int threadTick = 0, downFor = 0, downMax = 0;   // (updateThreads: cada quan, i quantes vegades seguides en sobren)
-    std::mutex threadMutex;                          // (workgroup i periodMs: el fil de la targeta els escriu, els fils els llegeixen)
-    juce::AudioWorkgroup workgroup;
-    double periodMs = 0.0;
-    std::unique_ptr<mixer::TaskPool> pool;
-    uint64_t published = 0, savedVer = 0, seenVer = 0;
-    // desfer / refer
-    std::vector<std::string> undoStack, redoStack;
-    std::string histBase;                            // l'escena del final de l'últim pas
-    uint64_t histVer = 0;
-    bool pendingStep = false;
-    double lastChangeMs = 0.0;
-    void closeStep()
-    {
-        if (model.version() != histVer) { histVer = model.version(); pendingStep = true; }   // (un canvi que encara no s'havia vist)
-        if (! pendingStep) return;
-        pendingStep = false;
-        std::string now = model.snapshot();
-        if (now == histBase) return;
-        undoStack.push_back (std::move (histBase));
-        if ((int) undoStack.size() > kMaxUndo) undoStack.erase (undoStack.begin());
-        redoStack.clear();
-        histBase = std::move (now);
-    }
-    void restoreStep()
-    {
-        model.restore (histBase);
-        histVer = model.version();
-        if (model.strip (selected) == nullptr) selected = -1;
-        changed();
-    }
-    int tick = 0;
-    bool dirty = false;
-    std::atomic<bool> needPrepare { false };
-    std::atomic<int> physIns { 2 }, physOuts { 2 };
-    std::atomic<double> newRate { 48000.0 };
-    double rate = 48000.0;
-    std::vector<int> physIn, physOut;
-    int nIn = 0, nOut = 0;
-    std::array<const float*, mixer::Engine::kMaxPhys> inPtr {};
-    std::array<float*, mixer::Engine::kMaxPhys> outPtr {};
-};
+// La sessió d'un control (ControlSession.h): el xou és una còpia del del motor; el motor és una altra app
+using control::Session;
 
 // ============================================================================================================
 // Controls lligats a un valor d'una tira (la funció id diu quina): camí dins la tira
@@ -3382,8 +2451,7 @@ private:
                 own (std::make_unique<LatencyLabel> ([this, uid, isFx]
                 {
                     if (isFx) return 0.0;
-                    const auto* pl = ses.rack->find (uid);
-                    return pl != nullptr && pl->rate > 0 ? 1000.0 * pl->latency() / pl->rate : -1.0;
+                    return ses.rack->latencyOf (uid);
                 }), gInsLat);
                 auto up = std::make_unique<juce::TextButton> (U ("▲"));
                 up->setTooltip (U ("Abans (l'ordre dels inserts)"));
@@ -3411,7 +2479,7 @@ private:
                 addFxBtn = own (std::move (fx), gInsAdd);
                 if (ses.model.insertCount (id) == 0)
                     insNote = U ("Van després del COMP, abans del fader. La latència es compensa.")
-                              + (ses.rack->known.getNumTypes() == 0 ? U ("\nEncara no hi ha plugins a la llista: Configuració → Cerca plugins...") : juce::String());
+                              + (ses.rack->known.getNumTypes() == 0 ? U ("\nEncara no hi ha plugins a la llista: Motor → Cerca plugins...") : juce::String());
             }
             // DELAY: ON, el temps i els metres
             {
@@ -4050,7 +3118,7 @@ inline fxkit::ui::Binding fxBinding (Session& ses, int strip, const std::string&
         ses.changed();
     };
     b.setModel = [&ses, strip, index] (const std::string& code) { if (ses.model.setFxModel (strip, index(), code)) ses.changed(); };
-    b.unit = [&ses, uid] () -> fxkit::Unit* { auto* fx = ses.fxRack.find (uid); return fx != nullptr ? &fx->unit : nullptr; };
+    b.unit = [] () -> fxkit::Unit* { return nullptr; };             // (la unitat que sona és al motor: sense mesuradors aquí)
     b.where = [&ses, strip, index] { return "INSERT " + std::to_string (index() + 1) + "  ·  " + ses.model.name (strip); };
     b.isOn = [&ses, strip, base] { return ses.model.getFlag (strip, base() + "on"); };
     b.setOn = [&ses, strip, index, base] (bool on) { if (index() >= 0) { ses.model.setFlag (strip, base() + "on", on); ses.changed(); } };
@@ -4072,16 +3140,9 @@ public:
     {
         const double fs = ses.engine.sampleRate();
         const double mix = fs > 0 ? 1000.0 * ses.engine.latency() / fs : 0.0;
-        double cardIn = -1.0, cardOut = -1.0, buf = 0.0;
-        juce::String dev;
-        if (auto* d = ses.dm.getCurrentAudioDevice())
-            if (const double r = d->getCurrentSampleRate(); r > 0)
-            {
-                cardIn = 1000.0 * d->getInputLatencyInSamples() / r;
-                cardOut = 1000.0 * d->getOutputLatencyInSamples() / r;
-                buf = 1000.0 * d->getCurrentBufferSizeSamples() / r;
-                dev = d->getName();
-            }
+        // la targeta (la del motor)
+        const double cardIn = ses.cardInMs, cardOut = ses.cardOutMs, buf = ses.cardBufMs;
+        const juce::String dev = ses.cardName;
         // quants plugins (VST3 / AU) i efectes nostres hi ha encesos als inserts
         int plugs = 0, fx = 0;
         for (int id : ses.model.stripIds())
@@ -4240,7 +3301,7 @@ public:
             chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
                                   [this] (const juce::FileChooser& fc)
                                   {
-                                      if (fc.getResult().isDirectory()) { ses.settings->setValue ("recFolder", fc.getResult().getFullPathName()); refresh(); }
+                                      if (fc.getResult().isDirectory()) { ses.setRecFolder (fc.getResult()); refresh(); }
                                   });
         };
         addAndMakeVisible (pick);
@@ -4250,7 +3311,7 @@ public:
         addAndMakeVisible (open);
         fmt.addItem (U ("WAV 24 bits"), 24);
         fmt.addItem (U ("WAV 32 bits (coma flotant)"), 32);
-        fmt.onChange = [this] { ses.settings->setValue ("recBits", fmt.getSelectedId()); };
+        fmt.onChange = [this] { ses.setRecBits (fmt.getSelectedId()); };
         addAndMakeVisible (fmt);
         go.onClick = [this]
         {
@@ -4446,12 +3507,28 @@ private:
 // CANAL, E/S) pot anar en una finestra a part (clic dret a la pestanya, o Visualització): s'hi mou tal com és, i en
 // tancar-la torna aquí. Les que són a part (i on són) es recorden d'una vegada per l'altra.
 // ============================================================================================================
+// El mesurador de CPU: ÀUDIO, BUFFER i els talls són els del motor (l'estat que envia); INTERF., la d'aquí
+inline CpuSource cpuSource (Session& s)
+{
+    CpuSource c;
+    c.audio = [&s] { return s.cpu.audio; };
+    c.worst = [&s] { return s.cpu.buffer; };
+    c.talls = [&s] { return s.cpu.talls; };
+    c.lastLost = [&s] { return s.cpu.lastLost; };
+    c.maxLost = [&s] { return s.cpu.maxLost; };
+    c.small = [&s] { return s.cpu.small; };
+    c.xruns = [&s] { return s.cpu.xruns; };
+    c.combined = [&s] { return s.cpu.combined; };
+    c.clear = [&s] { s.clearTalls(); };
+    return c;
+}
+
 class MixerView : public juce::Component, private juce::Timer
 {
 public:
     static constexpr const char* kNames[3] = { "CANALS", "CANAL", "E/S" };
 
-    explicit MixerView (Session& s) : ses (s), cpu (s.dm, s.blockLoad), mon (s)
+    explicit MixerView (Session& s) : ses (s), cpu (cpuSource (s)), mon (s)
     {
         setLookAndFeel (&laf);
         pages.push_back (std::make_unique<StripsPage> (s));
@@ -4725,637 +3802,6 @@ struct ArrowBtn : public juce::Button
 };
 
 // La freqüència i el buffer de la targeta d'ara, en dos desplegables (s'apliquen en triar-los; buffer: mostres i ms)
-struct RateBuffer
-{
-    juce::ComboBox rate, buf;
-    juce::Array<double> rates;
-    juce::Array<int> sizes;
-
-    void fill (juce::AudioDeviceManager& dm)
-    {
-        rate.clear (juce::dontSendNotification);
-        buf.clear (juce::dontSendNotification);
-        auto* d = dm.getCurrentAudioDevice();
-        rate.setEnabled (d != nullptr);
-        buf.setEnabled (d != nullptr);
-        if (d == nullptr) { rate.setTextWhenNothingSelected (U ("(cap targeta)")); buf.setTextWhenNothingSelected ({}); return; }
-        rates = d->getAvailableSampleRates();
-        sizes = d->getAvailableBufferSizes();
-        const double now = d->getCurrentSampleRate();
-        for (int k = 0; k < rates.size(); ++k)
-        {
-            const double r = rates[k];
-            rate.addItem (juce::String (r / 1000.0, std::abs (r - std::round (r / 1000.0) * 1000.0) < 0.5 ? 0 : 1).replace (".", ",") + " kHz", k + 1);
-            if (std::abs (r - now) < 0.5) rate.setSelectedId (k + 1, juce::dontSendNotification);
-        }
-        const int cur = d->getCurrentBufferSizeSamples();
-        for (int k = 0; k < sizes.size(); ++k)
-        {
-            const int n = sizes[k];
-            buf.addItem (juce::String (n) + U (" mostres  (") + juce::String (now > 0 ? 1000.0 * n / now : 0.0, 1).replace (".", ",") + " ms)", k + 1);
-            if (n == cur) buf.setSelectedId (k + 1, juce::dontSendNotification);
-        }
-    }
-    // Torna l'error ("": bé)
-    juce::String apply (juce::AudioDeviceManager& dm)
-    {
-        auto setup = dm.getAudioDeviceSetup();
-        if (const int r = rate.getSelectedId(); r > 0 && r <= rates.size()) setup.sampleRate = rates[r - 1];
-        if (const int b = buf.getSelectedId(); b > 0 && b <= sizes.size()) setup.bufferSize = sizes[b - 1];
-        // l'agregat (diverses targetes): abans, totes les targetes a la freqüència nova (l'agregat només canviaria la del
-        // rellotge; vegeu multicard::syncRates)
-        juce::String warn;
-        if (auto* d = dm.getCurrentAudioDevice(); d != nullptr && d->getName() == multicard::kName && setup.sampleRate > 0)
-        {
-            std::vector<std::string> failed;
-            multicard::syncRates (setup.sampleRate, failed);
-            for (const auto& n : failed)
-                warn << U ("\n") << juce::String::fromUTF8 (n.c_str()) << U (" no pot anar a ") << juce::String (setup.sampleRate / 1000.0, 1) << U (" kHz: l'agregat la convertirà.");
-        }
-        const auto err = dm.setAudioDeviceSetup (setup, true);
-        return (err + warn).trim();
-    }
-};
-
-// ============================================================================================================
-// Configuració -> Targetes de so: les targetes en dues columnes, ENTRADES i SORTIDES, cadascuna amb les seves i en el
-// seu ordre (dues o més: un agregat, MultiCard.h; una: aquella), APLICAR; i a sota, la freqüència i el buffer
-// ============================================================================================================
-class CardsPanel : public juce::Component, private juce::ChangeListener
-{
-public:
-    static constexpr int kWidth = 720, kRowH = 24;
-
-    explicit CardsPanel (Session& s)
-        : ses (s)
-    {
-        title.setText (U ("Targetes de so"), juce::dontSendNotification);
-        title.setFont (font (14.0f, true));
-        title.setColour (juce::Label::textColourId, text);
-        addAndMakeVisible (title);
-        help.setText (U ("Marca les targetes de cada columna: d'on venen les ENTRADES i per on surten les SORTIDES (una targeta pot "
-                         "ser a totes dues o només a una) i APLICAR. Els canals van seguits, en l'ordre de la columna: canvia'l amb ▲ ▼. "
-                         "Amb dues targetes o més, una fa de rellotge i les altres hi corregeixen la deriva (millor si van "
-                         "sincronitzades per word clock o ADAT)."),
-                      juce::dontSendNotification);
-        help.setFont (font (11.0f));
-        help.setColour (juce::Label::textColourId, dimText);
-        help.setJustificationType (juce::Justification::topLeft);
-        addAndMakeVisible (help);
-        for (auto* c : { &cols[0], &cols[1] })
-        {
-            c->head.setText (c == &cols[0] ? U ("ENTRADES") : U ("SORTIDES"), juce::dontSendNotification);
-            c->head.setFont (font (12.0f, true));
-            c->head.setColour (juce::Label::textColourId, text);
-            addAndMakeVisible (c->head);
-        }
-        clockLabel.setText (U ("Rellotge"), juce::dontSendNotification);
-        clockLabel.setFont (font (11.0f));
-        clockLabel.setColour (juce::Label::textColourId, dimText);
-        addAndMakeVisible (clockLabel);
-        addAndMakeVisible (clockBox);
-        clockBox.onChange = [this] { updateInfo(); };
-        joinBtn.setButtonText (U ("APLICAR"));
-        joinBtn.setTooltip (U ("Fa sonar les targetes marcades, amb aquest ordre i aquest rellotge"));
-        joinBtn.onClick = [this] { join(); };
-        addAndMakeVisible (joinBtn);
-        // la freqüència i el buffer de la targeta d'ara (s'apliquen en triar-los)
-        for (auto* l : { &rateLabel, &bufLabel })
-        {
-            l->setText (l == &rateLabel ? U ("Freqüència") : U ("Buffer"), juce::dontSendNotification);
-            l->setFont (font (11.0f));
-            l->setColour (juce::Label::textColourId, dimText);
-            addAndMakeVisible (*l);
-        }
-        addAndMakeVisible (rb.rate);
-        addAndMakeVisible (rb.buf);
-        rb.rate.onChange = [this] { setRateOrBuffer(); };
-        rb.buf.onChange = [this] { setRateOrBuffer(); };
-        rescanBtn.setButtonText (U ("TORNA A MIRAR"));
-        rescanBtn.setTooltip (U ("Torna a mirar quines targetes hi ha (si n'has connectat una)"));
-        rescanBtn.onClick = [this] { rebuild(); };
-        addAndMakeVisible (rescanBtn);
-        info.setFont (font (11.0f));
-        info.setColour (juce::Label::textColourId, text);
-        info.setJustificationType (juce::Justification::topLeft);
-        addAndMakeVisible (info);
-        ses.dm.addChangeListener (this);
-        rebuild();
-    }
-    ~CardsPanel() override { ses.dm.removeChangeListener (this); }
-
-    void paint (juce::Graphics& g) override
-    {
-        g.fillAll (m32ui::panel);
-        g.setColour (grid);
-        for (auto& c : cols) g.drawRoundedRectangle (c.box.toFloat().reduced (0.5f), 4.0f, 1.0f);
-        g.drawHorizontalLine (rb.rate.getY() - 8, 10.0f, (float) getWidth() - 10.0f);
-    }
-    void resized() override
-    {
-        auto a = getLocalBounds().reduced (12, 10);
-        title.setBounds (a.removeFromTop (20));
-        help.setBounds (a.removeFromTop (44));
-        a.removeFromTop (4);
-        // les dues columnes: les marcades a dalt, en ordre (amb ▲ ▼); després, les altres
-        auto both = a.removeFromTop (colsHeight());
-        const int w = (both.getWidth() - 10) / 2;
-        for (int ci = 0; ci < 2; ++ci)
-        {
-            Column& c = cols[ci];
-            c.box = (ci == 0 ? both.removeFromLeft (w) : both.removeFromRight (w));
-            auto r = c.box.reduced (8, 4);
-            c.head.setBounds (r.removeFromTop (22));
-            for (const auto& uid : shown (c))
-            {
-                Row& row = *rowOf (c, uid);
-                auto line = r.removeFromTop (kRowH);
-                const bool on = isIn (c.order, uid);
-                row.down->setVisible (on); row.up->setVisible (on);
-                row.down->setBounds (line.removeFromRight (24).reduced (1, 2));
-                row.up->setBounds (line.removeFromRight (24).reduced (1, 2));
-                row.toggle->setBounds (line);
-            }
-        }
-        a.removeFromTop (8);
-        auto row = a.removeFromTop (26);
-        clockLabel.setBounds (row.removeFromLeft (60));
-        clockBox.setBounds (row.removeFromLeft (260).reduced (0, 1));
-        row.removeFromLeft (8);
-        rescanBtn.setBounds (row.removeFromRight (110).reduced (0, 1));
-        a.removeFromTop (6);
-        row = a.removeFromTop (28);
-        joinBtn.setBounds (row.removeFromLeft (150).reduced (0, 1));
-        a.removeFromTop (4);
-        info.setBounds (a.removeFromTop (72));
-        a.removeFromTop (16);
-        row = a.removeFromTop (26);
-        rateLabel.setBounds (row.removeFromLeft (76));
-        rb.rate.setBounds (row.removeFromLeft (130).reduced (0, 1));
-        row.removeFromLeft (24);
-        bufLabel.setBounds (row.removeFromLeft (52));
-        rb.buf.setBounds (row.removeFromLeft (190).reduced (0, 1));
-        repaint();
-    }
-    int idealHeight() const { return 10 + 20 + 44 + 4 + colsHeight() + 8 + 26 + 6 + 28 + 4 + 72 + 16 + 26 + 14; }
-
-private:
-    // Una targeta en una columna: marcar-la, i ▲ ▼ per moure-la dins de l'ordre
-    struct Row
-    {
-        std::string uid;
-        juce::String name, detail;                   // el nom; els canals i la freqüència (si no és marcada)
-        std::unique_ptr<juce::ToggleButton> toggle;
-        std::unique_ptr<ArrowBtn> up, down;
-    };
-    struct Column
-    {
-        bool outs = false;
-        juce::Label head;
-        std::vector<Row> rows;                       // les targetes que en tenen (entrades o sortides), en l'ordre del sistema
-        std::vector<std::string> order;              // les marcades, en ordre
-        juce::Rectangle<int> box;
-    };
-
-    static bool isIn (const std::vector<std::string>& v, const std::string& u) { return std::find (v.begin(), v.end(), u) != v.end(); }
-    Row* rowOf (Column& c, const std::string& uid) { for (auto& r : c.rows) if (r.uid == uid) return &r; return nullptr; }
-    // L'ordre de les files: les marcades (en ordre) i després les altres
-    std::vector<std::string> shown (const Column& c) const
-    {
-        std::vector<std::string> v = c.order;
-        for (const auto& r : c.rows) if (! isIn (v, r.uid)) v.push_back (r.uid);
-        return v;
-    }
-    int colsHeight() const { return 8 + 22 + kRowH * (int) std::max ({ (size_t) 1, cols[0].rows.size(), cols[1].rows.size() }); }
-    const multicard::Device* dev (const std::string& uid) const { for (const auto& d : devs) if (d.uid == uid) return &d; return nullptr; }
-    // Totes les marcades (les de l'agregat, en el seu ordre: multicard::aggregateOrder)
-    std::vector<std::string> all() const { return multicard::aggregateOrder (cols[0].order, cols[1].order); }
-
-    void changeListenerCallback (juce::ChangeBroadcaster*) override { fillDevice(); updateInfo(); }
-
-    void fillDevice() { rb.fill (ses.dm); }
-    void setRateOrBuffer()
-    {
-        report (rb.apply (ses.dm));
-        fillDevice();
-        updateInfo();
-    }
-
-    void rebuild()
-    {
-        devs = multicard::list();
-        const bool active = ses.cards.size() >= 2 && multicard::exists();
-        for (int ci = 0; ci < 2; ++ci)
-        {
-            Column& c = cols[ci];
-            c.outs = ci == 1;
-            for (auto& r : c.rows) { removeChildComponent (r.toggle.get()); removeChildComponent (r.up.get()); removeChildComponent (r.down.get()); }
-            c.rows.clear();
-            // l'ordre: el de l'agregat d'ara (les que encara hi són i en tenen)
-            c.order.clear();
-            if (active)
-                for (const auto& u : (c.outs ? ses.outOrder : ses.inOrder))
-                    if (const auto* d = dev (u); d != nullptr && (c.outs ? d->outs : d->ins) > 0 && ! isIn (c.order, u)) c.order.push_back (u);
-            // sense agregat: la targeta d'entrada i la de sortida d'ara
-            if (! active)
-            {
-                const auto st = ses.dm.getAudioDeviceSetup();
-                const juce::String name = c.outs ? st.outputDeviceName : st.inputDeviceName;
-                for (const auto& d : devs)
-                    if (name.isNotEmpty() && S (d.name) == name && (c.outs ? d.outs : d.ins) > 0) { c.order = { d.uid }; break; }
-            }
-            for (const auto& d : devs)
-            {
-                const int n = c.outs ? d.outs : d.ins;
-                if (n <= 0) continue;
-                Row r;
-                r.uid = d.uid;
-                r.name = S (d.name);
-                r.detail = juce::String (n) + (n == 1 ? U (" canal") : U (" canals"));
-                if (d.rate > 0) r.detail << U ("  ·  ") << juce::String (d.rate / 1000.0, std::abs (d.rate - std::round (d.rate / 1000.0) * 1000.0) < 0.5 ? 0 : 1).replace (".", ",") << " kHz";
-                r.toggle = std::make_unique<juce::ToggleButton>();
-                r.toggle->setToggleState (isIn (c.order, d.uid), juce::dontSendNotification);
-                r.toggle->setComponentID ((c.outs ? "out:" : "in:") + S (d.uid));
-                const std::string uid = d.uid;
-                r.toggle->onClick = [this, ci, uid] { toggled (ci, uid); };
-                r.up = std::make_unique<ArrowBtn> (true);
-                r.up->setTooltip (U ("Puja-la: els seus canals, abans"));
-                r.up->onClick = [this, ci, uid] { move (ci, uid, -1); };
-                r.down = std::make_unique<ArrowBtn> (false);
-                r.down->setTooltip (U ("Baixa-la: els seus canals, després"));
-                r.down->onClick = [this, ci, uid] { move (ci, uid, +1); };
-                for (juce::Component* x : { (juce::Component*) r.toggle.get(), (juce::Component*) r.up.get(), (juce::Component*) r.down.get() }) addAndMakeVisible (x);
-                c.rows.push_back (std::move (r));
-            }
-        }
-        appliedIn = cols[0].order; appliedOut = cols[1].order;
-        refresh();
-        appliedClock = clockUid();
-        fillDevice();
-        updateInfo();
-        if (auto* w = findParentComponentOfClass<juce::DialogWindow>()) w->setSize (w->getWidth(), idealHeight() + w->getHeight() - getHeight());
-        else setSize (getWidth() > 0 ? getWidth() : kWidth, idealHeight());
-        resized();
-    }
-    // (clic a una targeta d'una columna) entra al final de l'ordre, o en surt
-    void toggled (int ci, const std::string& uid)
-    {
-        Column& c = cols[ci];
-        Row* r = rowOf (c, uid);
-        c.order.erase (std::remove (c.order.begin(), c.order.end(), uid), c.order.end());
-        if (r != nullptr && r->toggle->getToggleState()) c.order.push_back (uid);
-        refresh();
-        resized();
-    }
-    // ▲ ▼: la mou un lloc dins de l'ordre de la columna
-    void move (int ci, const std::string& uid, int by)
-    {
-        auto& o = cols[ci].order;
-        const auto it = std::find (o.begin(), o.end(), uid);
-        if (it == o.end()) return;
-        const long k = it - o.begin(), j = k + by;
-        if (j < 0 || j >= (long) o.size()) return;
-        std::swap (o[(size_t) k], o[(size_t) j]);
-        refresh();
-        resized();
-    }
-    // Els textos (el número i els canals que hi tocaran), ▲ ▼, el rellotge i el resum
-    void refresh()
-    {
-        for (auto& c : cols)
-        {
-            int at = 0;
-            for (const auto& uid : shown (c))
-            {
-                Row& r = *rowOf (c, uid);
-                const auto it = std::find (c.order.begin(), c.order.end(), uid);
-                const bool on = it != c.order.end();
-                const auto* d = dev (uid);
-                const int n = d == nullptr ? 0 : (c.outs ? d->outs : d->ins);
-                // marcada: el número, el nom i on van els seus canals; si no, el nom, els canals i la freqüència
-                juce::String t = r.name + "   " + r.detail;
-                if (on)
-                {
-                    t = juce::String ((int) (it - c.order.begin()) + 1) + U ("  ·  ") + r.name + "   "
-                      + (c.outs ? "OUT " : "IN ") + juce::String (at + 1) + (n > 1 ? "-" + juce::String (at + n) : juce::String());
-                    at += n;
-                }
-                r.toggle->setTooltip (r.name + "   " + r.detail);
-                r.toggle->setButtonText (t);
-                r.up->setEnabled (on && it != c.order.begin());
-                r.down->setEnabled (on && it + 1 != c.order.end());
-            }
-        }
-        fillClock();
-        updateInfo();
-    }
-    void fillClock()
-    {
-        const juce::String was = clockBox.getText();
-        clockBox.clear (juce::dontSendNotification);
-        int sel = 0;
-        for (const auto& uid : all())
-            for (size_t k = 0; k < devs.size(); ++k)
-                if (devs[k].uid == uid)
-                {
-                    clockBox.addItem (S (devs[k].name), (int) k + 1);
-                    if (devs[k].uid == ses.clockCard || S (devs[k].name) == was) sel = (int) k + 1;
-                }
-        if (sel == 0 && clockBox.getNumItems() > 0) sel = clockBox.getItemId (0);
-        clockBox.setSelectedId (sel, juce::dontSendNotification);
-    }
-    std::string clockUid() const { const int id = clockBox.getSelectedId(); return id > 0 ? devs[(size_t) id - 1].uid : std::string(); }
-    void updateInfo()
-    {
-        const auto ch = all();
-        // APLICAR: si hi ha alguna targeta marcada i ha canviat alguna cosa
-        const bool changedNow = cols[0].order != appliedIn || cols[1].order != appliedOut || (ch.size() >= 2 && clockUid() != appliedClock);
-        joinBtn.setEnabled (! ch.empty() && changedNow);
-        clockBox.setEnabled (ch.size() >= 2);
-        clockLabel.setEnabled (ch.size() >= 2);
-        const bool active = ses.cards.size() >= 2 && multicard::exists();
-        juce::String t;
-        std::set<long> rates;
-        for (const auto& uid : ch) if (const auto* d = dev (uid)) rates.insert (std::lround (d->rate));
-        if (ch.size() >= 2 && rates.size() > 1) t << U ("Compte: no van a la mateixa freqüència; es posaran a la del rellotge (si poden).\n");
-        if (ch.empty()) t << U ("(marca'n alguna)\n");
-        else if (cols[0].order.empty()) t << U ("(cap a ENTRADES: sense entrades)\n");
-        else if (cols[1].order.empty()) t << U ("(cap a SORTIDES: sense sortides)\n");
-        if (joinBtn.isEnabled()) t << U ("Hi ha canvis: APLICAR per fer-los sonar.\n");
-        // la d'ara
-        if (auto* d = ses.dm.getCurrentAudioDevice())
-        {
-            const auto st = ses.dm.getAudioDeviceSetup();
-            t << U ("Ara: ") << (active ? U ("sonen juntes ") + juce::String ((int) ses.cards.size()) + U (" targetes")
-                                       : st.inputDeviceName == st.outputDeviceName || st.inputDeviceName.isEmpty() ? d->getName()
-                                       : st.inputDeviceName + U (" (entrada) i ") + st.outputDeviceName + U (" (sortida)"))
-              << U (", ") << d->getActiveInputChannels().countNumberOfSetBits() << U (" entrades i ")
-              << d->getActiveOutputChannels().countNumberOfSetBits() << U (" sortides.");
-        }
-        else t << U ("Ara: cap targeta.");
-        // l'entrada i la sortida, targetes diferents (a sota): JUCE les uneix amb un coixí d'un sol buffer, i fa talls
-        // amb poca CPU (--talls-test: una punta d'un bloc al 50 % ja en fa). Un agregat d'aquí no en fa.
-        const auto st = ses.dm.getAudioDeviceSetup();
-        if (! active && st.inputDeviceName.isNotEmpty() && st.outputDeviceName.isNotEmpty() && st.inputDeviceName != st.outputDeviceName)
-            t << U ("\nCompte: l'entrada (") << st.inputDeviceName << U (") i la sortida (") << st.outputDeviceName
-              << U (") són targetes diferents. Així fan talls encara que la CPU vagi baixa. Marca ") << st.inputDeviceName
-              << U (" a ENTRADES i ") << st.outputDeviceName << U (" a SORTIDES, amb ") << st.outputDeviceName << U (" de rellotge.");
-        info.setText (t, juce::dontSendNotification);
-    }
-    void join()
-    {
-        report (ses.setCards (cols[0].order, cols[1].order, clockUid()));
-        rebuild();
-    }
-    void report (const juce::String& err)
-    {
-        if (err.isNotEmpty())
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("Targetes de so"), err);
-    }
-
-    Session& ses;
-    juce::Label title, help, clockLabel, info;
-    Column cols[2];                                  // ENTRADES, SORTIDES
-    juce::ComboBox clockBox;
-    RateBuffer rb;
-    juce::Label rateLabel, bufLabel;
-    juce::TextButton joinBtn, rescanBtn;
-    std::vector<multicard::Device> devs;
-    std::vector<std::string> appliedIn, appliedOut;  // el que sona ara (APLICAR s'encén si canvia)
-    std::string appliedClock;
-};
-
-// ============================================================================================================
-// Configuració -> Targetes de so, a Windows (on no hi ha l'agregat de CoreAudio): el controlador (ASIO, WASAPI,
-// DirectSound), la targeta (o l'entrada i la sortida, si el controlador les separa), el tauler de la targeta (a l'ASIO,
-// el buffer sovint només es tria allà) i, a sota, la freqüència i el buffer. Tots els canals de la targeta, oberts.
-// ============================================================================================================
-class DriverPanel : public juce::Component, private juce::ChangeListener
-{
-public:
-    static constexpr int kWidth = 620;
-
-    explicit DriverPanel (Session& s)
-        : ses (s)
-    {
-        title.setText (U ("Targeta de so"), juce::dontSendNotification);
-        title.setFont (font (14.0f, true));
-        title.setColour (juce::Label::textColourId, text);
-        addAndMakeVisible (title);
-        help.setText (U ("Tria el controlador i la targeta. ASIO és el que va amb menys latència: el de la targeta (o ASIO4ALL, si "
-                         "no en té). Amb ASIO, l'entrada i la sortida són la mateixa targeta i el buffer sovint es tria al tauler "
-                         "de la targeta."),
-                      juce::dontSendNotification);
-        help.setFont (font (11.0f));
-        help.setColour (juce::Label::textColourId, dimText);
-        help.setJustificationType (juce::Justification::topLeft);
-        addAndMakeVisible (help);
-        for (auto* l : { &typeLabel, &outLabel, &inLabel, &rateLabel, &bufLabel })
-        {
-            l->setFont (font (11.0f));
-            l->setColour (juce::Label::textColourId, dimText);
-            addAndMakeVisible (*l);
-        }
-        typeLabel.setText (U ("Controlador"), juce::dontSendNotification);
-        inLabel.setText (U ("Entrada"), juce::dontSendNotification);
-        rateLabel.setText (U ("Freqüència"), juce::dontSendNotification);
-        bufLabel.setText (U ("Buffer"), juce::dontSendNotification);
-        for (auto* b : { &typeBox, &outBox, &inBox, &rb.rate, &rb.buf }) addAndMakeVisible (*b);
-        typeBox.onChange = [this] { setType(); };
-        outBox.onChange = [this] { setDevices(); };
-        inBox.onChange = [this] { setDevices(); };
-        rb.rate.onChange = [this] { report (rb.apply (ses.dm)); done(); };
-        rb.buf.onChange = [this] { report (rb.apply (ses.dm)); done(); };
-        panelBtn.setButtonText (U ("TAULER DE LA TARGETA"));
-        panelBtn.setTooltip (U ("Obre el tauler del controlador de la targeta (buffer, rellotge, entrades...)"));
-        panelBtn.onClick = [this] { openPanel(); };
-        addAndMakeVisible (panelBtn);
-        rescanBtn.setButtonText (U ("TORNA A MIRAR"));
-        rescanBtn.setTooltip (U ("Torna a mirar quines targetes hi ha (si n'has connectat una)"));
-        rescanBtn.onClick = [this] { if (auto* t = ses.dm.getCurrentDeviceTypeObject()) t->scanForDevices(); fill(); };
-        addAndMakeVisible (rescanBtn);
-        info.setFont (font (11.0f));
-        info.setColour (juce::Label::textColourId, text);
-        info.setJustificationType (juce::Justification::topLeft);
-        addAndMakeVisible (info);
-        ses.dm.addChangeListener (this);
-        fill();
-    }
-    ~DriverPanel() override { ses.dm.removeChangeListener (this); }
-
-    void paint (juce::Graphics& g) override
-    {
-        g.fillAll (m32ui::panel);
-        g.setColour (grid);
-        g.drawHorizontalLine (rb.rate.getY() - 8, 10.0f, (float) getWidth() - 10.0f);
-    }
-    void resized() override
-    {
-        auto a = getLocalBounds().reduced (12, 10);
-        title.setBounds (a.removeFromTop (20));
-        help.setBounds (a.removeFromTop (44));
-        a.removeFromTop (4);
-        auto line = [&] (juce::Label& l, juce::ComboBox& b)
-        {
-            auto r = a.removeFromTop (26);
-            l.setBounds (r.removeFromLeft (90));
-            b.setBounds (r.removeFromLeft (340).reduced (0, 1));
-            a.removeFromTop (6);
-        };
-        line (typeLabel, typeBox);
-        line (outLabel, outBox);
-        inLabel.setVisible (separate);
-        inBox.setVisible (separate);
-        if (separate) line (inLabel, inBox);
-        auto row = a.removeFromTop (28);
-        panelBtn.setBounds (row.removeFromLeft (190).reduced (0, 1));
-        rescanBtn.setBounds (row.removeFromRight (110).reduced (0, 1));
-        a.removeFromTop (6);
-        info.setBounds (a.removeFromTop (58));
-        a.removeFromTop (16);
-        row = a.removeFromTop (26);
-        rateLabel.setBounds (row.removeFromLeft (76));
-        rb.rate.setBounds (row.removeFromLeft (130).reduced (0, 1));
-        row.removeFromLeft (24);
-        bufLabel.setBounds (row.removeFromLeft (52));
-        rb.buf.setBounds (row.removeFromLeft (190).reduced (0, 1));
-        repaint();
-    }
-    int idealHeight() const { return 10 + 20 + 44 + 4 + (separate ? 3 : 2) * 32 + 28 + 6 + 58 + 16 + 26 + 14; }
-
-private:
-    // El nom de cada controlador, com el diu JUCE i com el diem aquí
-    static juce::String typeName (const juce::String& t)
-    {
-        if (t == "Windows Audio") return U ("WASAPI (compartit)");
-        if (t == "Windows Audio (Exclusive Mode)") return U ("WASAPI (exclusiu)");
-        if (t == "Windows Audio (Low Latency Mode)") return U ("WASAPI (baixa latència)");
-        return t;
-    }
-    void changeListenerCallback (juce::ChangeBroadcaster*) override { fill(); }
-
-    // Els desplegables, tal com és ara la targeta
-    void fill()
-    {
-        auto& dm = ses.dm;
-        typeBox.clear (juce::dontSendNotification);
-        const auto& types = dm.getAvailableDeviceTypes();
-        for (int k = 0; k < types.size(); ++k)
-        {
-            typeBox.addItem (typeName (types[k]->getTypeName()), k + 1);
-            if (types[k]->getTypeName() == dm.getCurrentAudioDeviceType()) typeBox.setSelectedId (k + 1, juce::dontSendNotification);
-        }
-        auto* t = dm.getCurrentDeviceTypeObject();
-        const bool wasSeparate = separate;
-        separate = t != nullptr && t->hasSeparateInputsAndOutputs();
-        outLabel.setText (separate ? U ("Sortida") : U ("Targeta"), juce::dontSendNotification);
-        const auto st = dm.getAudioDeviceSetup();
-        // (amb entrada i sortida a part, la primera opció és "cap": només sortides, o només entrades)
-        auto list = [&] (juce::ComboBox& b, juce::StringArray& names, bool inputs, const juce::String& cur)
-        {
-            b.clear (juce::dontSendNotification);
-            names.clear();
-            if (t == nullptr) return;
-            if (separate) names.add ({});
-            names.addArray (t->getDeviceNames (inputs));
-            for (int k = 0; k < names.size(); ++k)
-            {
-                b.addItem (names[k].isEmpty() ? U ("(cap)") : names[k], k + 1);
-                if (names[k] == cur) b.setSelectedId (k + 1, juce::dontSendNotification);
-            }
-            b.setTextWhenNothingSelected (U ("(cap targeta)"));
-            b.setTextWhenNoChoicesAvailable (U ("(no n'hi ha cap)"));
-        };
-        list (outBox, outNames, false, st.outputDeviceName);
-        list (inBox, inNames, true, st.inputDeviceName);
-        auto* d = dm.getCurrentAudioDevice();
-        panelBtn.setEnabled (d != nullptr && d->hasControlPanel());
-        rb.fill (dm);
-        updateInfo();
-        if (separate != wasSeparate)
-        {
-            if (auto* w = findParentComponentOfClass<juce::DialogWindow>()) w->setSize (w->getWidth(), idealHeight() + w->getHeight() - getHeight());
-            else setSize (getWidth() > 0 ? getWidth() : kWidth, idealHeight());
-        }
-        resized();
-    }
-    void updateInfo()
-    {
-        juce::String t;
-        const auto& dm = ses.dm;
-        if (dm.getCurrentAudioDeviceType() == "ASIO" && outNames.isEmpty())
-            t << U ("No hi ha cap controlador ASIO instal·lat: el de la targeta (de la web del fabricant) o ASIO4ALL.\n");
-        if (auto* d = dm.getCurrentAudioDevice())
-        {
-            const auto st = dm.getAudioDeviceSetup();
-            const double rate = d->getCurrentSampleRate();
-            const int lat = d->getInputLatencyInSamples() + d->getOutputLatencyInSamples();
-            t << U ("Ara: ") << (separate && st.inputDeviceName.isNotEmpty() && st.inputDeviceName != st.outputDeviceName
-                                     ? st.inputDeviceName + U (" (entrada) i ") + st.outputDeviceName + U (" (sortida)") : d->getName())
-              << U (", ") << d->getActiveInputChannels().countNumberOfSetBits() << U (" entrades i ")
-              << d->getActiveOutputChannels().countNumberOfSetBits() << U (" sortides");
-            if (rate > 0 && lat > 0) t << U (". Latència d'anada i tornada: ") << juce::String (1000.0 * lat / rate, 1).replace (".", ",") << " ms";
-            t << ".";
-            if (separate && st.inputDeviceName.isNotEmpty() && st.outputDeviceName.isNotEmpty() && st.inputDeviceName != st.outputDeviceName)
-                t << U ("\nCompte: l'entrada i la sortida són targetes diferents. Així fan talls encara que la CPU vagi baixa.");
-            if (rb.sizes.size() == 1 && d->hasControlPanel()) t << U ("\nEl buffer d'aquesta targeta es tria al seu tauler.");
-        }
-        else t << U ("Ara: cap targeta.");
-        info.setText (t, juce::dontSendNotification);
-    }
-    void setType()
-    {
-        const auto& types = ses.dm.getAvailableDeviceTypes();
-        const int id = typeBox.getSelectedId();
-        if (id <= 0 || id > types.size()) return;
-        types[id - 1]->scanForDevices();
-        ses.dm.setCurrentAudioDeviceType (types[id - 1]->getTypeName(), true);     // (obre la targeta de sempre d'aquest)
-        done();
-    }
-    void setDevices()
-    {
-        auto name = [] (const juce::ComboBox& b, const juce::StringArray& names) { const int id = b.getSelectedId(); return id > 0 && id <= names.size() ? names[id - 1] : juce::String(); };
-        auto setup = ses.dm.getAudioDeviceSetup();
-        setup.outputDeviceName = name (outBox, outNames);
-        setup.inputDeviceName = separate ? name (inBox, inNames) : setup.outputDeviceName;
-        setup.useDefaultInputChannels = setup.useDefaultOutputChannels = true;
-        report (ses.dm.setAudioDeviceSetup (setup, true));
-        done();
-    }
-    // El tauler del controlador (és del sistema: mentre és obert, l'app no respon). Si hi ha canviat res, la targeta es
-    // torna a obrir (com fa el selector de JUCE)
-    void openPanel()
-    {
-        auto* d = ses.dm.getCurrentAudioDevice();
-        if (d == nullptr || ! d->hasControlPanel()) return;
-        bool reopen = false;
-        {
-            juce::Component modal;
-            modal.setOpaque (true);
-            modal.addToDesktop (0);
-            modal.enterModalState();
-            reopen = d->showControlPanel();
-        }
-        if (reopen) { ses.dm.closeAudioDevice(); ses.dm.restartLastAudioDevice(); }
-        if (auto* top = getTopLevelComponent()) top->toFront (true);
-        done();
-    }
-    void done() { ses.saveState(); fill(); }
-    void report (const juce::String& err)
-    {
-        if (err.isNotEmpty())
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("Targeta de so"), err);
-    }
-
-    Session& ses;
-    juce::Label title, help, typeLabel, outLabel, inLabel, rateLabel, bufLabel, info;
-    juce::ComboBox typeBox, outBox, inBox;
-    juce::StringArray outNames, inNames;             // (les de outBox i inBox; "" és "cap")
-    RateBuffer rb;
-    juce::TextButton panelBtn, rescanBtn;
-    bool separate = false;                           // el controlador té entrades i sortides a part (WASAPI, DirectSound)
-};
-
 // ============================================================================================================
 // Canal -> Crea una llista de canals...: files (què i quants), en l'ordre que es crearan (▲ ▼), i CREA. Es creen totes
 // alhora (un sol pas de desfer), cada una al final del seu grup (Model::addStrip: el model va per grups), així que dins de
@@ -5565,12 +4011,6 @@ private:
     juce::TextButton addBtn, createBtn, cancelBtn;
 };
 
-// A Windows (i on no hi ha l'agregat), el panell del controlador
-#if JUCE_MAC
-using SoundCardPanel = CardsPanel;
-#else
-using SoundCardPanel = DriverPanel;
-#endif
 
 // ============================================================================================================
 // L'aplicació: finestra i menús
@@ -5647,16 +4087,32 @@ private:
     double pr = -1.0, phase = 0.0;
 };
 
+// Un motor dins d'aquesta app, per a les captures i les proves: el motor (sense targeta), el seu servidor (en un port
+// lliure, sense anunciar-se) i un control connectat per TCP. Són al mateix fil: mentre el control espera, el fa córrer.
+struct LocalMotor
+{
+    motor::Session motor { true };
+    std::unique_ptr<motor::Server> serverPtr = std::make_unique<motor::Server> (motor, "prova", 0, false);
+    motor::Server& server = *serverPtr;
+    Session ses { true };
+    bool ok = false;
+    LocalMotor() { ok = server.listening() && ses.connectNow ("127.0.0.1", server.port(), [this] { if (serverPtr != nullptr) serverPtr->pump(); }); }
+    // Tot el que és en camí, d'anada i tornada (una ordre que no fa res: la resposta arriba després de tot)
+    void sync() { ses.call ("ping"); }
+    // El pla nou al motor (els mesuradors, la latència), i l'estat que en surt
+    void publish() { sync(); motor.publishNow(); sync(); }
+};
+
 class MixerApp : public juce::JUCEApplication, public juce::MenuBarModel
 {
 public:
     const juce::String getApplicationName() override    { return "Console Lab Mixer"; }
     const juce::String getApplicationVersion() override { return JUCE_APPLICATION_VERSION_STRING; }
-    // (les captures i la prova dels plugins poden córrer amb el mesclador obert: no toquen la targeta ni desen res)
+    // (les captures i les proves poden córrer amb el control obert: porten el seu motor i no desen res)
     bool moreThanOneInstanceAllowed() override
     {
         const auto p = getCommandLineParameters();
-        return p.contains ("--shot") || p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info") || p.contains ("--multicard-test") || p.contains ("--talls-test") || p.contains ("--record-test") || p.contains ("--template-test") || p.contains ("--scene-test") || p.contains ("--check-open") || p.contains ("--render") || p.contains ("--params");
+        return p.contains ("--shot") || p.contains ("--template-test") || p.contains ("--link-test");
     }
 
     void initialise (const juce::String& cmd) override
@@ -5665,69 +4121,28 @@ public:
         const auto args = juce::StringArray::fromTokens (cmd, true);
         const int k = args.indexOf ("--shot");
         if (k >= 0) { shots (juce::File::getCurrentWorkingDirectory().getChildFile (args[k + 1].unquoted())); quit(); return; }
-        // --plugin-selftest: obre plugins AU del sistema com a inserts i comprova el so, la latència i l'estat
-        if (args.contains ("--plugin-selftest")) { setApplicationReturnValue (pluginSelftest() ? 0 : 1); quit(); return; }
-        // --scan-test [VST3|AU]: la cerca de plugins de la finestra, sencera i amb una llista nova (en una carpeta
-        // temporal: no toca la de l'app); quan acaba, escriu el registre i surt
-        if (const int st = args.indexOf ("--scan-test"); st >= 0) { scanTest (args[st + 1].unquoted()); return; }
-        // --latency-info: obre la targeta de la configuració i diu la latència que dona (entrada, sortida, buffer)
-        if (args.contains ("--latency-info")) { latencyInfo(); quit(); return; }
-        // --multicard-test: fa un agregat amb dues targetes del Mac, l'obre (sense tocar la configuració), mira que hi
-        // hagi tots els canals i que soni, i el treu (MultiCard.h)
-        if (args.contains ("--multicard-test")) { setApplicationReturnValue (multiCardTest() ? 0 : 1); quit(); return; }
-        // --talls-test [segons] [carrega=%] [punta=%] [agregat]: obre la targeta de la configuració (sense el mesclador:
-        // surt silenci) i compta els talls: els avisos del controlador i els que se senten (l'hora dels blocs, com el
-        // mesurador). carrega: cada bloc gasta aquest tant del buffer; punta: un bloc cada segon en gasta aquest altre (com
-        // en cridar una escena). agregat: si l'entrada i la sortida són targetes diferents, en fa un agregat (MultiCard.h;
-        // la de sortida fa de rellotge) i ho prova també així.
-        if (const int tt = args.indexOf ("--talls-test"); tt >= 0) { setApplicationReturnValue (tallsTest (args, tt) ? 0 : 1); quit(); return; }
-        // --record-test: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, sense targeta, i llegeix els WAV
-        if (args.contains ("--record-test")) { setApplicationReturnValue (recordTest() ? 0 : 1); quit(); return; }
         // --template-test: les plantilles (en una carpeta temporal): desar-ne una no toca el xou, el xou nou que en surt no
         // té fitxer (Desa no la trepitja), i "Obre..." d'una plantilla fa el mateix
         if (args.contains ("--template-test")) { setApplicationReturnValue (templateTest() ? 0 : 1); quit(); return; }
-        // --scene-test: les escenes amb el MIDI (Program Change, MSC, MTC) i l'LTC, com si arribessin (sense targeta ni
-        // dispositius MIDI, i amb una configuració a part)
-        if (args.contains ("--scene-test")) { setApplicationReturnValue (sceneTest() ? 0 : 1); quit(); return; }
-        // --check-open [text] [quants]: obre els plugins de la llista de l'app (els que contenen el text) un per un, i diu
-        // si s'obre el que diu el nom (Waves: vegeu PluginRack::createChecked). Els deixa oberts, com els inserts.
-        // --render "plugin" entrada.wav sortida.wav ["Nom=valor" ...]: fa passar un fitxer per un plugin de la llista de l'app
-        // (com un insert: estèreo, a la freqüència del fitxer) i desa el que en surt (WAV de 32 bits). El valor és el
-        // text del plugin ("50", "8.00 ms") o normalitzat ("n:0.5"). Per mesurar plugins amb senyals propis (transitoris).
-        if (const int rd = args.indexOf ("--render"); rd >= 0)
-        {
-            juce::StringArray sets;
-            for (int i = rd + 4; i < args.size() && ! args[i].startsWith ("--"); ++i) sets.add (args[i].unquoted());
-            setApplicationReturnValue (renderPlugin (args[rd + 1].unquoted(), args[rd + 2].unquoted(), args[rd + 3].unquoted(), sets) ? 0 : 1);
-            quit(); return;
-        }
-        // --render-batch "plugin" entrada.wav feines.txt: moltes sortides amb el plugin obert una sola vegada (renderBatch)
-        if (const int rb = args.indexOf ("--render-batch"); rb >= 0)
-        {
-            setApplicationReturnValue (renderBatch (args[rb + 1].unquoted(), args[rb + 2].unquoted(), args[rb + 3].unquoted()) ? 0 : 1);
-            quit(); return;
-        }
-        // --params "plugin": la llista dels paràmetres (per a --render)
-        if (const int pp = args.indexOf ("--params"); pp >= 0) { setApplicationReturnValue (listParams (args[pp + 1].unquoted()) ? 0 : 1); quit(); return; }
-        if (const int co = args.indexOf ("--check-open"); co >= 0)
-        {
-            setApplicationReturnValue (checkOpen (args[co + 1].unquoted(), args[co + 2].getIntValue()) ? 0 : 1);
-            quit(); return;
-        }
-        // la pantalla de càrrega primer (obrir la targeta atura el fil de missatges una estona): la sessió, quan ja s'ha
-        // pintat
+        // --link-test: un motor i dos controls (aquí mateix, per TCP): el que fa un arriba a l'altre, les ordres, els
+        // mesuradors i l'estat
+        if (args.contains ("--link-test")) { linkTest(); return; }
+        // (les proves del motor: --plugin-selftest, --record-test, --scene-test... són a l'app del motor)
+        // la pantalla de càrrega primer; la finestra es veu quan el motor ha enviat el xou
         starting = true;
         loadingSince = juce::Time::getMillisecondCounterHiRes();
         loading = std::make_unique<LoadingScreen>();
-        loading->set (U ("Console Lab Mixer"), U ("Obrint la targeta de so..."), {}, -1.0);
+        loading->set (U ("Console Lab Mixer"), U ("Connectant amb el motor..."), {}, -1.0);
         loading->show (nullptr);
-        juce::Timer::callAfterDelay (120, [this] { startSession(); });
+        juce::Timer::callAfterDelay (60, [this] { startSession(); });
     }
     void startSession()
     {
         ses = std::make_unique<Session>();
         ses->openScenes = [this] { openScenes(); };
         ses->onLoad = [this] { updateLoading(); };
+        ses->onConnection = [this] { connectionChanged(); };
+        ses->discover (true);                                               // (els motors de la xarxa, per al menú)
         window = std::make_unique<Window> (*ses, false);                    // (es veu quan el xou és a punt)
         // les dreceres de teclat (⌘N, ⌘O, ⌘S, ⇧⌘S, ⇧⌘C, ⇧⌘V): ordres de l'app, als menús i a la finestra
         commands.registerAllCommandsForTarget (this);
@@ -5739,7 +4154,21 @@ public:
        #else
         window->setMenuBar (this);
        #endif
-        updateLoading();
+        ses->connectToLast();
+    }
+    // La connexió amb el motor ha canviat: connectat, la finestra (i la càrrega dels plugins); si no, la pantalla d'espera
+    void connectionChanged()
+    {
+        if (ses == nullptr) return;
+        menuItemsChanged();
+        if (window != nullptr) window->setName (U ("Console Lab Mixer") + (ses->connected() ? U ("  ·  motor: ") + ses->motorName() : juce::String()));
+        if (ses->connected()) { updateLoading (true); return; }
+        ++loadingGen;
+        if (loading == nullptr) { loading = std::make_unique<LoadingScreen>(); loadingSince = juce::Time::getMillisecondCounterHiRes(); }
+        loading->set (starting ? U ("Console Lab Mixer") : U ("Sense motor"),
+                      ses->isLocalMotor() ? U ("Esperant el motor d'aquest Mac...") : U ("Connectant amb el motor de ") + ses->host() + "...",
+                      ses->lastError + U ("   ·   Motor → Connecta't a un altre motor"), -1.0);
+        if (! loading->isShowing()) loading->show (window != nullptr && window->isVisible() ? window.get() : nullptr);
     }
     void shutdown() override
     {
@@ -5749,12 +4178,7 @@ public:
        #endif
         setApplicationCommandManagerToWatch (nullptr);          // (abans que s'esborri commands)
         if (window != nullptr) window->removeKeyListener (commands.getKeyMappings());
-        scanWindow = nullptr;
         scenesWindow = nullptr;
-        pluginWindow = nullptr;
-        testWin = nullptr;
-        testRack = nullptr;
-        testProps = nullptr;
         window = nullptr;
         ses = nullptr;
     }
@@ -5838,7 +4262,7 @@ public:
         }
     }
 
-    juce::StringArray getMenuBarNames() override { return { "Arxiu", "Edita", U ("Visualització"), "Canal", "Escenes", U ("Configuració") }; }
+    juce::StringArray getMenuBarNames() override { return { "Arxiu", "Edita", U ("Visualització"), "Canal", "Escenes", "Motor" }; }
     juce::PopupMenu getMenuForIndex (int idx, const juce::String&) override
     {
         juce::PopupMenu m;
@@ -5928,16 +4352,35 @@ public:
         }
         else if (idx == 5)
         {
-            m.addItem (20, U ("Targetes de so..."));
-            m.addItem (22, U ("Cerca plugins..."));
-            m.addItem (21, U ("Llista de plugins..."));
+            // el motor: on és, les seves finestres (s'obren a la seva pantalla), els fils, i connectar-se a un altre
+            m.addSectionHeader (ses->connected() ? U ("Motor: ") + ses->motorName() + (ses->isLocalMotor() ? U (" (aquest Mac)") : U (" (") + ses->host() + ")")
+                                                 : U ("Sense motor (") + ses->host() + ")");
+            if (ses->connected() && ses->controlsConnected > 1) m.addItem (29, juce::String (ses->controlsConnected) + U (" controls connectats"), false);
+            m.addItem (23, U ("Mostra la finestra del motor"), ses->connected());
+            m.addItem (20, U ("Targetes de so..."), ses->connected());
+            m.addItem (22, U ("Cerca plugins..."), ses->connected());
+            m.addItem (21, U ("Llista de plugins..."), ses->connected());
             juce::PopupMenu th;
             const int set = ses->threadSetting();
             th.addItem (30, U ("Automàtic (segons la feina: ara ") + juce::String (ses->activeThreads()) + ")", true, set < 0);
             th.addItem (31, U ("Cap (tot al fil de la targeta)"), true, set == 0);
             for (int n : { 1, 2, 4, 6, 8 })
                 if (n <= ses->maxThreads()) th.addItem (31 + n, juce::String (n), true, set == n);
-            m.addSubMenu (U ("Fils de càlcul"), th);
+            m.addSubMenu (U ("Fils de càlcul"), th, ses->connected());
+            m.addSeparator();
+            juce::PopupMenu to;
+            to.addItem (60, U ("Aquest Mac"), true, ses->isLocalMotor());
+            found = ses->found();
+            if (! found.empty()) to.addSeparator();
+            for (int k = 0; k < (int) found.size() && k < 30; ++k)
+                to.addItem (61 + k, found[(size_t) k].name + U ("   —   ") + found[(size_t) k].host, true,
+                            found[(size_t) k].host == ses->host() && found[(size_t) k].port == ses->port());
+            if (found.empty()) to.addItem (58, U ("(no se'n veu cap altre a la xarxa)"), false);
+            to.addSeparator();
+            to.addItem (59, U ("Una adreça..."));
+            m.addSubMenu (U ("Connecta't a un altre motor"), to);
+            m.addSeparator();
+            m.addItem (24, U ("Tanca el motor..."), ses->connected());
         }
         return m;
     }
@@ -5948,6 +4391,13 @@ public:
         {
             const juce::File f (s.recentShows()[id - 200]);
             if (f.existsAsFile()) askToSave ([this, f] { ses->open (f); });
+            return;
+        }
+        if (id >= 61 && id < 61 + (int) found.size())
+        {
+            const auto f = found[(size_t) (id - 61)];
+            s.autoLaunch = false;
+            s.connectTo (f.host, f.port);
             return;
         }
         if (id >= 300 && id < 300 + kTemplateMax)
@@ -6005,37 +4455,36 @@ public:
             case 44: openScenes (2); break;
             case 30: s.setThreadSetting (-1); break;
             case 31: case 32: case 33: case 35: case 37: case 39: s.setThreadSetting (id - 31); break;
-            case 20:
-            {
-                auto* sel = new SoundCardPanel (s);
-                sel->setSize (SoundCardPanel::kWidth, sel->idealHeight());
-                juce::DialogWindow::LaunchOptions o;
-                o.content.setOwned (sel);
-                o.dialogTitle = "Targetes de so";
-                o.dialogBackgroundColour = m32ui::panel;
-                o.escapeKeyTriggersCloseButton = true;
-                o.useNativeTitleBar = true;
-                o.resizable = false;
-                o.launchAsync();
+            // les finestres del motor (a la pantalla del motor)
+            case 20: s.showMotorPanel ("audio"); break;
+            case 21: s.showMotorPanel ("pluginList"); break;
+            case 22: s.showMotorPanel ("plugins"); break;
+            case 23: s.showMotorPanel ("window"); break;
+            case 24:
+                juce::AlertWindow::showOkCancelBox (juce::MessageBoxIconType::QuestionIcon, U ("Tanca el motor"),
+                                                    U ("El so s'aturarà (per a tots els controls connectats). El xou es queda desat al motor i, quan torni a engegar, hi serà."),
+                                                    U ("Tanca'l"), U ("Cancel·la"), nullptr,
+                                                    juce::ModalCallbackFunction::create ([this] (int ok) { if (ok != 0 && ses != nullptr) { ses->autoLaunch = false; ses->quitMotor(); } }));
                 break;
-            }
-            case 21:
+            case 60: s.autoLaunch = true; s.connectTo ("127.0.0.1"); break;
+            case 59:
             {
-                // La llista de plugins: "Options..." -> "Scan for new or updated..." per buscar-los
-                if (pluginWindow != nullptr) { pluginWindow->toFront (true); break; }
-                if (scanWindow != nullptr) { scanWindow->toFront (true); break; }      // (no dues cerques alhora)
-                auto* list = new juce::PluginListComponent (s.rack->formats, s.rack->known, s.rack->deadMansPedal(), s.settings.get(), true);
-                list->setSize (760, 520);
-                pluginWindow = std::make_unique<PluginWindow> (list, [this] { juce::MessageManager::callAsync ([this] { pluginWindow = nullptr; ses->changed(); }); });
-                break;
-            }
-            case 22:
-            {
-                // La cerca pròpia: un fitxer cada vegada al fil de missatges (com el FxProbe), dient per on va (vegeu PluginScan.h)
-                if (scanWindow != nullptr) { scanWindow->toFront (true); break; }
-                if (pluginWindow != nullptr) pluginWindow = nullptr;
-                scanWindow = std::make_unique<PluginScanWindow> (*s.rack, [this] { ses->changed(); },
-                                                                 [this] { juce::MessageManager::callAsync ([this] { scanWindow = nullptr; }); });
+                auto* w = new juce::AlertWindow (U ("Connecta't a un motor"), U ("L'adreça del Mac del motor (IP o nom), i el port si no és el ") + juce::String (clink::kPort) + ".",
+                                                 juce::MessageBoxIconType::NoIcon);
+                w->addTextEditor ("host", s.isLocalMotor() ? juce::String() : s.host(), U ("Adreça:"));
+                w->addTextEditor ("port", juce::String (s.port()), U ("Port:"));
+                w->addButton (U ("Connecta"), 1, juce::KeyPress (juce::KeyPress::returnKey));
+                w->addButton (U ("Cancel·la"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
+                w->enterModalState (true, juce::ModalCallbackFunction::create ([this, w] (int ok)
+                {
+                    if (ok != 0 && ses != nullptr)
+                    {
+                        const auto h = w->getTextEditorContents ("host").trim();
+                        const int pt = w->getTextEditorContents ("port").getIntValue();
+                        ses->autoLaunch = false;
+                        ses->connectTo (h, pt > 0 ? pt : clink::kPort);
+                    }
+                }), true);
                 break;
             }
             default: break;
@@ -6049,9 +4498,9 @@ private:
     double loadingSince = 0.0;
     int loadingGen = 0;
     bool starting = false;                                                   // (en engegar: la finestra encara no es veu)
-    void updateLoading()
+    void updateLoading (bool justConnected = false)
     {
-        if (ses == nullptr) return;
+        if (ses == nullptr || ! ses->connected()) return;
         const auto& l = ses->load;
         if (l.on)
         {
@@ -6067,7 +4516,7 @@ private:
             if (! loading->isShowing()) loading->show (window != nullptr && window->isVisible() ? window.get() : nullptr);
             return;
         }
-        if (loading == nullptr) return;
+        if (loading == nullptr) { if (justConnected && starting && window != nullptr) { starting = false; window->setVisible (true); window->toFront (true); } return; }
         loading->set (ses->sceneName(), U ("A punt"), {}, 1.0);
         const int gen = ++loadingGen;
         const double minMs = starting ? 1200.0 : 450.0;                      // (que es pugui llegir)
@@ -6163,7 +4612,9 @@ private:
     void shots (const juce::File& dir)
     {
         dir.createDirectory();
-        Session s (true);
+        LocalMotor lm;
+        if (! lm.ok) { std::printf ("No s'ha pogut engegar el motor de les captures\n"); return; }
+        Session& s = lm.ses;
         auto& m = s.model;
         std::vector<int> ids;                                             // (el main primer, i després els canals)
         for (int id : m.stripIds()) if (m.kind (id) == Kind::Main) ids.push_back (id);
@@ -6185,7 +4636,7 @@ private:
         m.setSolo (ids[2], true);
         m.addFxInsert (ids[2], "shot-fx", "HALL");
         m.addFxInsert (ids[2], "shot-fx2", "ST-DL");
-        s.publishNow();
+        lm.publish();
         MixerView v (s);
         v.setSize (1400, 820);
         auto snap = [&] (const juce::String& name)
@@ -6223,12 +4674,13 @@ private:
             m.setSafeMods (ids[3], MM::ModEq | MM::ModMute);
             m.setGlobalSafeMods (MM::ModName);
             s.recallCue (0, 1);
-            s.prepareLtc (48000.0);
+            lm.sync();
+            lm.motor.prepareLtc (48000.0);
             mixer::tc::Time t0; mixer::tc::parse ("01:00:40:00", t0);
             const auto x = mixer::tc::ltcSignal (t0, 5, 48000.0, 0.3f);
-            s.feedLtc (x.data(), (int) x.size());
-            s.pollCues();
-            s.publishNow();
+            lm.motor.feedLtc (x.data(), (int) x.size());
+            lm.motor.pollCues();
+            lm.publish();
         }
         s.selected = ids[1];
         m.setColour (ids[1], "E0412B"); m.setColour (ids[2], "3F6FE0"); m.setColour (bus, "3FBF6A");
@@ -6242,18 +4694,18 @@ private:
             m.setGangStrips (gt, { ids[6], ids[7] });
         }
         v.setPage (0); v.setBank (0); snap ("mixer_canals");
-        m.moveInAll (bus, 2); m.moveInAll (mtx, 4); s.publishNow();       // TOTS: busos i matrius entre els canals
+        m.moveInAll (bus, 2); m.moveInAll (mtx, 4); lm.publish();       // TOTS: busos i matrius entre els canals
         v.setOrdering (true); snap ("mixer_canals_tots_lliure"); v.setOrdering (false);
-        m.clearAllOrder(); s.publishNow();
+        m.clearAllOrder(); lm.publish();
         v.setOrdering (true); snap ("mixer_canals_ordena"); v.setOrdering (false);
         v.setSof (bus); snap ("mixer_canals_sof");
         {
             const int sub = m.addStrip (Kind::Bus, true);
             m.setText (sub, "name", "SUBGRUP BAT."); m.setText (sub, "mode", "sub");
             m.addSend (ids[1], sub, -144.0f); m.addSend (ids[2], sub, -144.0f); m.setFlag (ids[2], m.sendPath (ids[2], sub) + "/on", false);
-            s.publishNow(); v.step();
+            lm.publish(); v.step();
             v.setSof (sub); snap ("mixer_canals_sof_subgrup");
-            m.removeStrip (sub); s.publishNow();
+            m.removeStrip (sub); lm.publish();
         }
         v.setSof (-1);
         v.setBank (2); snap ("mixer_canals_busos");
@@ -6265,13 +4717,13 @@ private:
         {   // el Wave Designer al COMP i el Transient Designer (circuit) al GATE (fxkit/dyn)
             m.setDynModel (ids[3], "dyn", "WAVE"); m.setFlag (ids[3], "dyn/on", true); m.setNum (ids[3], "dyn/att", 60);
             m.setDynModel (ids[3], "gate", "SPLTD-C"); m.setFlag (ids[3], "gate/on", true); m.setNum (ids[3], "gate/sust", -40);
-            s.publishNow(); s.selected = ids[3]; s.changed(); snap ("mixer_canal_wave");
+            lm.publish(); s.selected = ids[3]; s.changed(); snap ("mixer_canal_wave");
         }
         {   // un plugin al GATE (abans de l'EQ) i un altre a la DINÀMICA (aquí no s'obren: no hi ha descripció)
             m.setDynPlugin (ids[4], "gate", { { "uid", "shot-g" }, { "type", "plugin" }, { "name", "Pro-Q 3" }, { "maker", "FabFilter" }, { "format", "VST3" } });
             m.setDynPlugin (ids[4], "dyn", { { "uid", "shot-d" }, { "type", "plugin" }, { "name", "UADx LA-2A Gray Compressor" }, { "maker", "Universal Audio" }, { "format", "VST3" } });
             m.setFlag (ids[4], "gate/on", true); m.setFlag (ids[4], "dyn/on", true);
-            s.publishNow(); s.selected = ids[4]; s.changed(); snap ("mixer_canal_plugin_llocs");
+            lm.publish(); s.selected = ids[4]; s.changed(); snap ("mixer_canal_plugin_llocs");
         }
         v.setPage (2); snap ("mixer_es");
         {   // CANAL en una finestra a part: aquí, CANALS (a la pestanya de CANAL, el símbol); a la finestra, el canal triat
@@ -6329,8 +4781,8 @@ private:
             sp.showTab (2); shotOf ("mixer_escenes_midi");
         }
         {
-            // Configuració -> Targetes de so (la part de diverses targetes; la targeta de la captura no s'obre)
-            CardsPanel cp (s);
+            // Motor -> Targetes de so (la part de diverses targetes; la targeta de la captura no s'obre)
+            motor::CardsPanel cp (lm.motor);
             // (a ENTRADES, dues targetes, la segona primer; a SORTIDES, una altra, i després la primera; no s'hi fa l'agregat)
             std::vector<juce::ToggleButton*> ins, outs;
             for (auto* c : cp.getChildren())
@@ -6338,7 +4790,7 @@ private:
                     (t->getComponentID().startsWith ("in:") ? ins : outs).push_back (t);
             if (ins.size() >= 2) for (auto* t : { ins[1], ins[0] }) t->setToggleState (true, juce::sendNotificationSync);
             if (outs.size() >= 2) for (auto* t : { outs[outs.size() - 1], outs[0] }) t->setToggleState (true, juce::sendNotificationSync);
-            cp.setSize (CardsPanel::kWidth, cp.idealHeight());
+            cp.setSize (motor::CardsPanel::kWidth, cp.idealHeight());
             juce::File f = dir.getChildFile ("mixer_targetes.png");
             f.deleteFile();
             juce::FileOutputStream out (f);
@@ -6346,8 +4798,8 @@ private:
         }
         {
             // el de Windows (el controlador i la targeta; aquí, els controladors d'aquest sistema)
-            DriverPanel dp (s);
-            dp.setSize (DriverPanel::kWidth, dp.idealHeight());
+            motor::DriverPanel dp (lm.motor);
+            dp.setSize (motor::DriverPanel::kWidth, dp.idealHeight());
             juce::File f = dir.getChildFile ("mixer_controlador.png");
             f.deleteFile();
             juce::FileOutputStream out (f);
@@ -6382,7 +4834,7 @@ private:
         {
             // La finestra d'un plugin: la barra (ON / OFF, MIX) sobre l'editor (aquí, el de JUCE de l'AUPeakLimiter d'Apple)
             juce::OwnedArray<juce::PluginDescription> found;
-            for (auto* fmt : s.rack->formats.getFormats())
+            for (auto* fmt : lm.motor.rack->formats.getFormats())
                 if (fmt->getName() == "AudioUnit")
                     for (const auto& pid : fmt->searchPathsForPlugins ({}, true, false))
                         if (pid.contains ("appl") && pid.contains ("lmtr")) fmt->findAllTypesForFile (found, pid);
@@ -6392,25 +4844,25 @@ private:
                 const int k = m.insertCount (ids[1]) - 1;
                 const std::string uid = m.getText (ids[1], "ins/" + std::to_string (k) + "/uid");
                 m.setNum (ids[1], "ins/" + std::to_string (k) + "/mix", 65);
-                s.publishNow();
-                s.rack->openEditor (uid, true);
-                if (auto* c = s.rack->editorContent (uid))
+                lm.publish();
+                lm.motor.rack->openEditor (uid, true);
+                if (auto* c = lm.motor.rack->editorContent (uid))
                 {
                     juce::File f = dir.getChildFile ("mixer_plugin_finestra.png");
                     f.deleteFile();
                     juce::FileOutputStream out (f);
                     juce::PNGImageFormat().writeImageToStream (c->createComponentSnapshot (c->getLocalBounds(), true, 1.0f), out);
                 }
-                s.rack->closeEditors();
+                lm.motor.rack->closeEditors();
                 m.removeInsert (ids[1], k);
-                s.publishNow();
+                lm.publish();
             }
         }
         // La finestra d'un efecte (fxkit): uns quants models, un de cada mena de pantalla
         for (const char* code : { "HALL", "ST-DL", "C5-CMB", "GEQ", "*EVEN*", "RACKAMP", "PSA1-C", "LA2A-C", "1176-C", "SPLTD-C", "CHORUS" })
         {
             m.setFxModel (ids[2], 0, code);
-            s.publishNow();
+            lm.publish();
             fxkit::ui::FxEditor fe (fxBinding (s, ids[2], "shot-fx"));
             const auto w = fe.wanted();
             fe.setSize (w.x, w.y);
@@ -6422,6 +4874,7 @@ private:
             juce::PNGImageFormat().writeImageToStream (fe.createComponentSnapshot (fe.getLocalBounds(), true, 1.0f), out);
         }
         m.setFxModel (ids[2], 0, "HALL");
+        s.fetchPlugins();
         for (const char* q : { "", "pro q" })                              // "+ PLUGIN": la llista sencera i una cerca
         {
             juce::PropertiesFile::Options po;                             // (una còpia: no toca els recents de l'app)
@@ -6443,7 +4896,7 @@ private:
             juce::PNGImageFormat().writeImageToStream (ls.createComponentSnapshot (ls.getLocalBounds(), true, 2.0f), out);
         }
         {
-            PluginScanView sv (*s.rack, {});                              // (sense cercar: només l'aspecte)
+            PluginScanView sv (*lm.motor.rack, {});                       // (sense cercar: només l'aspecte)
             sv.setSize (820, 560);
             juce::File f = dir.getChildFile ("mixer_cerca_plugins.png");
             f.deleteFile();
@@ -6454,226 +4907,6 @@ private:
 
     // Prova dels plugins: els AU d'Apple (sempre hi són al Mac). Escriu el resultat i torna si tot és correcte.
     // Un plugin de la llista de l'app, obert per mesurar-lo (--render, --render-batch, --params)
-    std::unique_ptr<juce::AudioPluginInstance> openForMeasure (const juce::String& name, double fs)
-    {
-        juce::PropertiesFile::Options po;
-        po.applicationName = "Console Lab Mixer"; po.folderName = "Console Lab Mixer"; po.filenameSuffix = "settings";
-        po.osxLibrarySubFolder = "Application Support";
-        juce::PropertiesFile app (po);                                        // (només es llegeix)
-        juce::PropertiesFile tmp (juce::File::createTempFile ("settings"), juce::PropertiesFile::Options());
-        PluginRack rack (tmp);
-        if (auto xml = app.getXmlValue ("knownPlugins")) rack.known.recreateFromXml (*xml);
-        rack.setRate (fs);
-        // "Nom [AU]" o "Nom [VST3]": d'aquest format (si no, el primer que hi hagi)
-        juce::String want = name, format;
-        if (name.endsWith ("]") && name.containsChar ('['))
-        {
-            format = name.fromLastOccurrenceOf ("[", false, false).dropLastCharacters (1).trim();
-            want = name.upToLastOccurrenceOf ("[", false, false).trim();
-        }
-        juce::PluginDescription d;                                           // (getTypes() torna una còpia: es copia)
-        for (const auto& t : rack.known.getTypes())
-            if (t.name == want && (format.isEmpty() || t.pluginFormatName == format)) { d = t; break; }
-        if (d.name.isEmpty()) { std::printf ("No hi ha \"%s\" a la llista de plugins de l'app\n", name.toRawUTF8()); return nullptr; }
-        juce::String err, note;
-        juce::PluginDescription used;
-        auto inst = rack.createChecked (d, used, err, note);
-        if (inst == nullptr) std::printf ("No s'obre: %s\n", err.toRawUTF8());
-        else if (note.isNotEmpty()) std::printf ("(%s)\n", note.toRawUTF8());
-        tmp.getFile().deleteFile();
-        return inst;
-    }
-    // "Nom=valor": el valor és el text del plugin ("50", "8.00 ms") o normalitzat ("n:0.5")
-    static bool applySets (juce::AudioPluginInstance& inst, const juce::StringArray& sets, bool verbose)
-    {
-        for (const auto& kv : sets)
-        {
-            const juce::String key = kv.upToFirstOccurrenceOf ("=", false, false).trim(), val = kv.fromFirstOccurrenceOf ("=", false, false).trim();
-            juce::AudioProcessorParameter* par = nullptr;
-            for (auto* p : inst.getParameters()) if (p->getName (100).trim() == key) { par = p; break; }
-            if (par == nullptr) { std::printf ("No hi ha el paràmetre \"%s\"\n", key.toRawUTF8()); return false; }
-            const float v = val.startsWith ("n:") ? val.substring (2).getFloatValue() : par->getValueForText (val);
-            par->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, v));
-            if (verbose) std::printf ("  %s = %s\n", key.toRawUTF8(), par->getCurrentValueAsText().toRawUTF8());
-        }
-        return true;
-    }
-    static bool writeWav (const juce::File& out, const juce::AudioBuffer<float>& buf, double fs)
-    {
-        out.deleteFile();
-        juce::WavAudioFormat wav;
-        std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (new juce::FileOutputStream (out), fs, 2, 32, {}, 0));
-        return w != nullptr && w->writeFromAudioSampleBuffer (buf, 0, buf.getNumSamples());
-    }
-    // mono: com en una tira mono (R = nullptr); la sortida, als dos canals del fitxer
-    static void renderThrough (PluginInsert& p, juce::AudioBuffer<float>& buf, bool mono = false)
-    {
-        const int n = buf.getNumSamples();
-        for (int off = 0; off < n; off += mixer::Engine::kChunk)
-            p.process (buf.getWritePointer (0, off), mono ? nullptr : buf.getWritePointer (1, off), std::min (mixer::Engine::kChunk, n - off));
-        if (mono) buf.copyFrom (1, 0, buf, 0, 0, n);
-    }
-    // Un fitxer mono fa sonar el plugin com en una tira mono (inputMono)
-    bool inputMono = false;
-    bool readInput (const juce::String& inPath, juce::AudioBuffer<float>& buf, double& fs)
-    {
-        juce::AudioFormatManager fm; fm.registerBasicFormats();
-        std::unique_ptr<juce::AudioFormatReader> rd (fm.createReaderFor (juce::File::getCurrentWorkingDirectory().getChildFile (inPath)));
-        if (rd == nullptr) { std::printf ("No es pot llegir %s\n", inPath.toRawUTF8()); return false; }
-        fs = rd->sampleRate;
-        const int n = (int) rd->lengthInSamples;
-        buf.setSize (2, n);
-        rd->read (&buf, 0, n, 0, true, true);
-        if (rd->numChannels == 1) buf.copyFrom (1, 0, buf, 0, 0, n);
-        inputMono = rd->numChannels == 1;
-        return true;
-    }
-
-    bool renderPlugin (const juce::String& name, const juce::String& inPath, const juce::String& outPath, const juce::StringArray& sets)
-    {
-        juce::AudioBuffer<float> buf; double fs = 0;
-        if (! readInput (inPath, buf, fs)) return false;
-        auto inst = openForMeasure (name, fs);
-        if (inst == nullptr || ! applySets (*inst, sets, true)) return false;
-        const juce::String used = inst->getName();
-        PluginInsert p (std::move (inst), fs);
-        renderThrough (p, buf, inputMono);
-        const juce::File out = juce::File::getCurrentWorkingDirectory().getChildFile (outPath);
-        if (! writeWav (out, buf, fs)) return false;
-        std::printf ("%s (%s; el plugin: %d entrades, %d sortides): %d mostres a %.0f Hz, latència %d mostres -> %s\n", used.toRawUTF8(),
-                     inputMono ? "tira mono" : U ("tira estèreo").toRawUTF8(), p.inst->getMainBusNumInputChannels(), p.inst->getMainBusNumOutputChannels(),
-                     buf.getNumSamples(), fs, p.latency(), out.getFullPathName().toRawUTF8());
-        return true;
-    }
-    // Moltes sortides d'una vegada: cada línia de feines.txt és "sortida.wav<TAB>Nom=valor<TAB>..." (la sortida, al costat
-    // de feines.txt). Abans de cada una, els paràmetres tornen als d'en obrir-lo i el plugin es buida (reset).
-    bool renderBatch (const juce::String& name, const juce::String& inPath, const juce::String& jobsPath)
-    {
-        juce::AudioBuffer<float> in; double fs = 0;
-        if (! readInput (inPath, in, fs)) return false;
-        auto inst = openForMeasure (name, fs);
-        if (inst == nullptr) return false;
-        std::vector<float> defaults;
-        for (auto* p : inst->getParameters()) defaults.push_back (p->getValue());
-        auto* raw = inst.get();
-        PluginInsert p (std::move (inst), fs);
-        const juce::File jobs = juce::File::getCurrentWorkingDirectory().getChildFile (jobsPath);
-        int done = 0;
-        for (const auto& line : juce::StringArray::fromLines (jobs.loadFileAsString()))
-        {
-            auto parts = juce::StringArray::fromTokens (line, "\t", "");
-            parts.removeEmptyStrings();
-            if (parts.isEmpty()) continue;
-            const juce::String out = parts[0];
-            parts.remove (0);
-            for (int i = 0; i < (int) defaults.size(); ++i) raw->getParameters()[i]->setValueNotifyingHost (defaults[(size_t) i]);
-            if (! applySets (*raw, parts, false)) return false;
-            raw->reset();
-            juce::AudioBuffer<float> buf (in);
-            renderThrough (p, buf, inputMono);
-            if (! writeWav (jobs.getSiblingFile (out), buf, fs)) return false;
-            ++done;
-        }
-        std::printf ("%s: %d sortides a %.0f Hz (latència %d mostres)\n", raw->getName().toRawUTF8(), done, fs, p.latency());
-        return true;
-    }
-    // Els paràmetres d'un plugin: número, nom, valor (text i normalitzat), passos
-    bool listParams (const juce::String& name)
-    {
-        auto inst = openForMeasure (name, 48000.0);
-        if (inst == nullptr) return false;
-        int i = 0;
-        for (auto* p : inst->getParameters())
-            std::printf ("%3d  %-40s %-16s n:%.4f  passos %d\n", i++, p->getName (100).toRawUTF8(), p->getCurrentValueAsText().toRawUTF8(), p->getValue(), p->getNumSteps());
-        return true;
-    }
-
-    bool checkOpen (const juce::String& text, int most)
-    {
-        juce::PropertiesFile::Options po;
-        po.applicationName = "Console Lab Mixer"; po.folderName = "Console Lab Mixer"; po.filenameSuffix = "settings";
-        po.osxLibrarySubFolder = "Application Support";
-        juce::PropertiesFile app (po);                                        // (només es llegeix)
-        juce::PropertiesFile tmp (juce::File::createTempFile ("settings"), juce::PropertiesFile::Options());
-        PluginRack rack (tmp);
-        if (auto xml = app.getXmlValue ("knownPlugins")) rack.known.recreateFromXml (*xml);
-        rack.setRate (48000.0);
-        std::vector<std::unique_ptr<juce::AudioPluginInstance>> open;
-        int n = 0, firstWrong = 0, fixed = 0, wrong = 0, failed = 0;
-        for (const auto& d : rack.known.getTypes())
-        {
-            if (text.isNotEmpty() && ! (d.name + " " + d.manufacturerName + " " + d.pluginFormatName).containsIgnoreCase (text)) continue;
-            if (most > 0 && n >= most) break;
-            ++n;
-            juce::String err, note;
-            juce::PluginDescription used;
-            auto inst = rack.createChecked (d, used, err, note);
-            if (inst == nullptr) { ++failed; std::printf ("NO S'OBRE  %s [%s]: %s\n", d.name.toRawUTF8(), d.pluginFormatName.toRawUTF8(), err.toRawUTF8()); continue; }
-            const bool ok = PluginRack::namesMatch (inst->getName(), d.name);
-            if (note.isNotEmpty()) ++firstWrong;
-            if (note.isNotEmpty() && ok) ++fixed;
-            if (! ok) ++wrong;
-            std::printf ("%s  %s [%s]%s%s\n", ok ? (note.isEmpty() ? "ok        " : "ARREGLAT  ") : "MALAMENT  ", d.name.toRawUTF8(), d.pluginFormatName.toRawUTF8(),
-                         note.isNotEmpty() ? "  ·  " : "", note.toRawUTF8());
-            open.push_back (std::move (inst));                                // (oberts, com els inserts d'una escena)
-        }
-        std::printf ("%d plugins: %d a la primera, %d arreglats (%d a la primera s'obria un altre), %d malament, %d no s'obren\n",
-                     n, n - firstWrong - failed, fixed, firstWrong, wrong, failed);
-        open.clear();
-        tmp.getFile().deleteFile();
-        return wrong == 0;
-    }
-
-    bool recordTest()
-    {
-        int fails = 0;
-        auto check = [&] (bool ok, const juce::String& what) { std::printf ("%s  %s\n", ok ? "ok   " : "FALLA", what.toRawUTF8()); if (! ok) ++fails; };
-        const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clmixer_record_test");
-        dir.deleteRecursively();
-        {
-            Session s (true);
-            s.recDir = dir;
-            s.model.newScene (2);
-            std::vector<int> ids;
-            for (int id : s.model.stripIds()) if (s.model.kind (id) == Kind::Main) ids.push_back (id);
-            for (int id : s.model.stripIds()) if (s.model.kind (id) != Kind::Main) ids.push_back (id);
-            const int mainId = ids[0], ch1 = ids[1];
-            s.model.setRecSources ({ { mainId, mixer::TapPost }, { ch1, mixer::TapInput } });
-            const juce::String err = s.startRecording();
-            check (err.isEmpty() && s.recording, U ("comença a gravar") + (err.isEmpty() ? juce::String() : ": " + err));
-            std::vector<float> in0 (256), in1 (256, 0.0f), o0 (256), o1 (256);
-            const float* ins[2] = { in0.data(), in1.data() };
-            float* outs[2] = { o0.data(), o1.data() };
-            for (int b = 0; b < 48000 / 256; ++b)
-            {
-                for (int i = 0; i < 256; ++i) in0[(size_t) i] = 0.5f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 1000.0 * (b * 256 + i) / 48000.0);
-                s.engine.process (ins, 2, outs, 2, 256);
-            }
-            s.stopRecording();
-            check (! s.recording, "para");
-        }
-        juce::Array<juce::File> files = dir.findChildFiles (juce::File::findFiles, true, "*.wav");
-        files.sort();
-        check (files.size() == 2, "dos fitxers: " + [&] { juce::StringArray n; for (auto& f : files) n.add (f.getFileName()); return n.joinIntoString (", "); }());
-        juce::AudioFormatManager fm; fm.registerBasicFormats();
-        for (const auto& f : files)
-        {
-            std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (f));
-            if (r == nullptr) { check (false, "es llegeix " + f.getFileName()); continue; }
-            juce::AudioBuffer<float> b ((int) r->numChannels, (int) r->lengthInSamples);
-            r->read (&b, 0, (int) r->lengthInSamples, 0, true, true);
-            const bool input = f.getFileName().contains ("entrada");
-            const float pk = b.getMagnitude (0, b.getNumSamples() / 2, b.getNumSamples() / 2);
-            check (r->sampleRate == 48000.0 && r->bitsPerSample == 24 && (int) r->numChannels == (input ? 1 : 2) && r->lengthInSamples >= 47000 && pk > 0.05f
-                       && (! input || std::abs (pk - 0.5f) < 0.01f),
-                   f.getFileName() + ": " + juce::String ((int) r->numChannels) + " canal(s), " + juce::String (r->lengthInSamples) + " mostres a "
-                       + juce::String (r->sampleRate, 0) + " Hz, " + juce::String (r->bitsPerSample) + " bits, pic " + juce::String (pk, 3));
-        }
-        dir.deleteRecursively();
-        std::printf ("%s\n", fails == 0 ? "TOT CORRECTE" : "HI HA ERRORS");
-        return fails == 0;
-    }
-
     bool templateTest()
     {
         int fails = 0;
@@ -6682,7 +4915,9 @@ private:
         dir.deleteRecursively();
         dir.createDirectory();
         {
-            Session s (true);
+            LocalMotor lm;
+            check (lm.ok, "el motor de la prova");
+            Session& s = lm.ses;
             s.tplDir = dir.getChildFile ("Plantilles");
             auto& m = s.model;
             const auto recents = s.recentShows();
@@ -6708,701 +4943,115 @@ private:
         return fails == 0;
     }
 
-    bool sceneTest()
+    // Un motor i dos controls per TCP (aquí mateix): el que fa un arriba a l'altre (també en canviar l'estructura), les
+    // ordres, els mesuradors i l'estat del motor, i el que passa quan un control se'n va
+    // (després, amb el bucle de missatges de l'app: un control que es connecta sol, i que es torna a connectar quan el
+    // motor cau i torna)
+    struct LinkStage : juce::Timer
     {
-        int fails = 0;
-        auto check = [&] (bool ok, const juce::String& what) { std::printf ("%s  %s\n", ok ? "ok   " : "FALLA", what.toRawUTF8()); if (! ok) ++fails; };
-        namespace tc = mixer::tc;
-        namespace sc = mixer::scenes;
-        const auto cfg = juce::File::createTempFile ("clmixer_scene_test.settings");
-        {
-            Session s (true, cfg);
-            auto& m = s.model;
-            m.newScene (2);
-            std::vector<int> ids;
-            for (int id : m.stripIds()) if (m.kind (id) == Kind::Main) ids.push_back (id);
-            for (int id : m.stripIds()) if (m.kind (id) != Kind::Main) ids.push_back (id);
-            const int a = ids[1];
-            auto fdr = [&] { return m.getNum (a, "fdr"); };
-            // dues escenes: 1 (parts 1.1 a -5 dB i 1.2 a -20 dB, amb timecode) i 2 (2.1 a -30 dB)
-            m.setNum (a, "fdr", -5); s.addSong();
-            m.setNum (a, "fdr", -20); s.addPart (0, 0);
-            m.setNum (a, "fdr", -30); s.addSong();
-            sc::setTc (m, 0, 0, "01:00:00:00"); sc::setTc (m, 0, 1, "01:00:02:00");
-            check (sc::scope (m, 0, 1).mods == 0 && ! sc::scope (m, 0, 1).outs, "una part nova, sense res a l'abast");
-            for (auto [k, j] : { std::pair { 0, 0 }, { 0, 1 }, { 1, 0 } }) sc::setScope (m, k, j, {});   // (les proves: tot)
-            check (sc::count (m) == 2 && sc::subCount (m, 0) == 2 && s.cueSong == 1 && s.cueSub == 0, "dues escenes (la primera amb dues parts); l'actual, la 2.1");
-            s.setPcOn (true); s.setMscOn (true); s.setTcFollow (true);
-
-            // Program Change 1 (el número 0 del MIDI) -> l'escena 1
-            s.midiForTest (juce::MidiMessage::programChange (1, 0));
-            s.pollCues();
-            check (s.cueSong == 0 && s.cueSub == 0 && std::abs (fdr() + 5) < 1e-6, "Program Change 1: l'escena 1, la primera part (" + juce::String (fdr()) + " dB)");
-            // el canal: només el 3
-            s.setMidiChannel (3);
-            s.midiForTest (juce::MidiMessage::programChange (1, 1));
-            s.pollCues();
-            check (s.cueSong == 0, "amb el canal 3, un Program Change pel canal 1 no fa res");
-            s.midiForTest (juce::MidiMessage::programChange (3, 1));
-            s.pollCues();
-            check (s.cueSong == 1 && std::abs (fdr() + 30) < 1e-6, "pel canal 3, el Program Change 2: l'escena 2");
-            s.setMidiChannel (0);
-            // MSC GO "1.2"
-            const juce::uint8 go[] = { 0x7F, 0x01, 0x02, 0x01, 0x01, '1', '.', '2' };
-            s.midiForTest (juce::MidiMessage::createSysExMessage (go, (int) sizeof go));
-            s.pollCues();
-            check (s.cueSong == 0 && s.cueSub == 1 && std::abs (fdr() + 20) < 1e-6, "MSC GO 1.2: la part 2 de l'escena 1");
-            // el desfer: cridar és un pas
-            s.undo();
-            check (std::abs (fdr() + 30) < 1e-6, U ("Desfés torna a abans de cridar-la (") + juce::String (fdr()) + " dB)");
-            s.recallCue (0, 0);
-
-            // l'LTC (per l'entrada 1): a 01:00:02:05 salta a la 1.2; si torna enrere, a la 1.1
-            s.setLtcInput (0);
-            s.prepareLtc (48000.0);
-            auto ltcAt = [&] (const char* t, int frames)
-            {
-                tc::Time t0; tc::parse (t, t0); t0.rate = tc::R25;
-                const auto x = tc::ltcSignal (t0, frames, 48000.0, 0.3f);
-                s.feedLtc (x.data(), (int) x.size());
-                s.pollCues();
-            };
-            ltcAt ("01:00:01:00", 10);
-            check (s.tcRunning() && s.tcSource == 1 && s.cueSub == 0, "LTC a 01:00:01:10: corre, i es queda a la 1.1 (" + S (tc::text (s.tcNow)) + ")");
-            ltcAt ("01:00:02:00", 10);
-            check (s.cueSong == 0 && s.cueSub == 1 && std::abs (fdr() + 20) < 1e-6, "LTC a 01:00:02:10: salta a la 1.2");
-            ltcAt ("01:00:00:05", 6);
-            check (s.cueSub == 0 && std::abs (fdr() + 5) < 1e-6, "el timecode torna enrere (01:00:00:11): la 1.1");
-            // a mà mana fins que el timecode arriba a una altra part
-            s.recallCue (0, 1);
-            ltcAt ("01:00:00:11", 10);
-            check (s.cueSub == 1, U ("cridada a mà la 1.2 amb el timecode a la 1.1: no hi torna"));
-            ltcAt ("01:00:02:00", 4);
-            ltcAt ("01:00:00:00", 4);
-            check (s.cueSub == 0, "quan el timecode passa per una altra part, torna a manar");
-            // SEGUEIX EL TIMECODE apagat: no salta
-            s.setTcFollow (false);
-            ltcAt ("01:00:02:00", 10);
-            check (s.cueSub == 0, "SEGUEIX EL TIMECODE apagat: no salta");
-            s.setTcFollow (true);
-            // l'MTC (quarts de fotograma): 01:00:02:10 a 25 fps -> 1.2
-            const int f = 10, sec = 2, mn = 0, hr = 1;
-            const int nib[8] = { f & 15, f >> 4, sec & 15, sec >> 4, mn & 15, mn >> 4, hr & 15, (hr >> 4) | (tc::R25 << 1) };
-            for (int rep = 0; rep < 2; ++rep) for (int p = 0; p < 8; ++p) s.midiForTest (juce::MidiMessage::quarterFrame (p, nib[p]));
-            s.pollCues();
-            check (s.tcSource == 2 && s.cueSub == 1 && S (tc::text (s.tcNow)) == "01:00:02:12", "MTC a 01:00:02:10 (+2): salta a la 1.2 (" + S (tc::text (s.tcNow)) + ")");
-            // RECALL SAFE
-            m.setSafe (a, true);
-            s.recallCue (1, 0);
-            check (std::abs (fdr() + 20) < 1e-6, "una tira SAFE no canvia");
-            m.setSafe (a, false);
-            m.setSafeMods (a, mixer::Model::ModFader);
-            m.setFlag (a, "mute", true);
-            s.recallCue (1, 0);
-            check (std::abs (fdr() + 20) < 1e-6 && ! m.getFlag (a, "mute"), "SAFE només el FADER: el fader es queda i el mute torna");
-            m.setSafeMods (a, 0);
-            // GO i ANTERIOR
-            s.recallCue (0, 0); s.go();
-            check (s.cueSong == 0 && s.cueSub == 1, "GO: 1.1 -> 1.2");
-            s.go();
-            check (s.cueSong == 1 && s.cueSub == 0, "GO: 1.2 -> 2.1");
-            s.back();
-            check (s.cueSong == 0 && s.cueSub == 1, "ANTERIOR: 2.1 -> 1.2");
-            {   // a la finestra, la triada segueix el GO (i DESA AQUÍ desa a la cridada)
-                ScenesPanel sp (s);
-                sp.selectCue (0, 0);
-                s.go(); sp.syncForTest();
-                check (sp.selectedCue() == std::pair<int, int> { 1, 0 }, U ("GO: la triada de la finestra passa a la 2.1"));
-                s.back(); sp.syncForTest();
-                check (sp.selectedCue() == std::pair<int, int> { 0, 1 }, U ("ANTERIOR: la triada torna a la 1.2"));
-            }
-            // s'ordenen per l'hora: la 1.1 passa a 01:00:03:00 (darrere de la 1.2); l'actual la segueix
-            s.recallCue (0, 0);
-            sc::setTc (m, 0, 0, "01:00:03:00");
-            check (s.sortCues() && sc::subName (m, 0, 1) == "Part 1" && s.cueSong == 0 && s.cueSub == 1 && ! s.sortCues(),
-                   U ("per l'hora: la part passa darrere i l'actual la segueix"));
-            sc::setTc (m, 0, 1, "01:00:00:00");
-            s.sortCues();
-            // es desa i s'obre amb el xou
-            const auto f2 = juce::File::createTempFile ("clmix");
-            s.saveTo (f2);
-            Session t (true, cfg);
-            check (t.open (f2) && sc::count (t.model) == 2 && sc::tcText (t.model, 0, 1) == "01:00:02:00" && t.cueSong < 0, "el xou desat porta les escenes");
-            f2.deleteFile();
-        }
-        cfg.deleteFile();
-        std::printf ("%s\n", fails == 0 ? "TOT CORRECTE" : "HI HA ERRORS");
-        return fails == 0;
-    }
-
-    bool multiCardTest()
+        std::function<bool()> step;                   // true: ja està
+        void timerCallback() override { if (step()) stopTimer(); }
+    };
+    std::unique_ptr<LinkStage> linkStage;
+    std::unique_ptr<LocalMotor> linkMotor;
+    std::unique_ptr<Session> linkC;
+    int linkFails = 0;
+    void linkTest()
     {
-        int fails = 0;
-        auto check = [&] (bool ok, const juce::String& what) { std::printf ("%s  %s\n", ok ? "ok   " : "FALLA", what.toRawUTF8()); if (! ok) ++fails; };
-        const auto devs = multicard::list();
-        for (const auto& d : devs) std::printf ("       %s: IN %d, OUT %d, %.0f Hz\n", d.name.c_str(), d.ins, d.outs, d.rate);
-        // en acabar (passi el que passi), cada targeta torna a la freqüència que tenia (els agregats de la prova la canvien)
-        struct Restore
-        {
-            std::vector<multicard::Device> was;
-            ~Restore()
-            {
-                for (const auto& now : multicard::list())
-                    for (const auto& w : was)
-                        if (w.uid == now.uid && w.rate > 0 && std::abs (w.rate - now.rate) >= 1.0)
-                            std::printf ("       %s torna a %.0f Hz: %s\n", w.name.c_str(), w.rate, multicard::setRate (w.uid, w.rate) ? "ok" : "NO HA POGUT");
-            }
-        } restore { devs };
-        // dues targetes: la primera (el rellotge) i una altra
-        if (devs.size() < 2) { std::printf ("Calen dues targetes per provar-ho\n"); return false; }
-        // entrades i sortides, cadascuna en el seu ordre (channelMap): BH (4 canals) i UMC (2) a l'agregat
-        {
-            using V = std::vector<int>;
-            const std::vector<std::pair<std::string, int>> agg { { "bh", 4 }, { "umc", 2 } };
-            check (multicard::channelMap (agg, { "umc", "bh" }) == V { 2, 3, 4, 5, 0, 1 }, U ("en un altre ordre: UMC a 1-2, BlackHole a 3-6"));
-            check (multicard::channelMap (agg, { "bh", "umc" }) == V { 0, 1, 2, 3, 4, 5 }, U ("en el de l'agregat: els mateixos"));
-            check (multicard::channelMap (agg, { "umc" }) == V { -1, -1, -1, -1, 0, 1 } && multicard::channelMap (agg, {}) == V (6, -1),
-                   U ("una que no és a la columna: els seus canals no es fan servir (-1)"));
-            check (multicard::channelMap ({ { "a", 2 }, { "mic", 0 }, { "b", 2 } }, { "b", "x", "mic", "a" }) == V { 2, 3, 0, 1 },
-                   U ("una sense canals i una que no és a l'agregat: no compten"));
-            check (multicard::aggregateOrder ({ "bh", "mic" }, { "umc", "bh" }) == std::vector<std::string> { "bh", "mic", "umc" },
-                   U ("l'agregat: les de les entrades i, després, les que només són de sortida"));
-        }
-        // la primera i una altra a la mateixa freqüència (amb freqüències diferents, el Mac pot no voler-ne fer l'agregat), i
-        // si pot ser amb sortides (per provar-ne l'ordre)
-        const auto& a = devs[0];
-        size_t bi = 1;
-        for (size_t k = 1; k < devs.size(); ++k) if (std::abs (devs[k].rate - a.rate) < 1.0) { bi = k; break; }
-        for (size_t k = 1; k < devs.size(); ++k) if (std::abs (devs[k].rate - a.rate) < 1.0 && devs[k].outs > 0 && a.outs > 0) { bi = k; break; }   // (millor amb sortides)
-        const auto& b = devs[bi];
-        std::string err;
-        // l'ordre és el de la llista, no el del sistema ni el del rellotge: primer la segona, amb la primera de rellotge
-        {
-            const bool madeRev = multicard::create ({ b.uid, a.uid }, a.uid, err, multicard::kTestUid);
-            const auto ord = multicard::order (multicard::kTestUid);
-            check (madeRev && ord == std::vector<std::string> { b.uid, a.uid },
-                   "l'ordre de la llista: " + S (b.name) + U (" primer (el rellotge, ") + S (a.name) + U (", segon)") + (madeRev ? juce::String() : ": " + S (err)));
-            if (madeRev)
-            {
-                juce::AudioDeviceManager dr;
-                dr.initialise (mixer::Engine::kMaxPhys, mixer::Engine::kMaxPhys, nullptr, false);
-                Session::openAggregate (dr, multicard::kTestName);
-                if (auto* dev = dr.getCurrentAudioDevice())
-                {
-                    const auto in = dev->getInputChannelNames(), out = dev->getOutputChannelNames();
-                    std::printf ("       canals: IN 1 \"%s\", IN %d \"%s\"; OUT 1 \"%s\", OUT %d \"%s\"\n",
-                                 in[0].toRawUTF8(), b.ins + 1, in[b.ins].toRawUTF8(), out[0].toRawUTF8(), b.outs + 1, out[b.outs].toRawUTF8());
-                }
-                dr.closeAudioDevice();
-            }
-        }
-        // la freqüència: una targeta a una altra freqüència que la del rellotge s'hi posa (syncRates), i després es torna on era
-        {
-            size_t ci = 0;
-            for (size_t k = 1; k < devs.size(); ++k) if (std::abs (devs[k].rate - a.rate) >= 1.0 && devs[k].rate > 0) { ci = k; break; }
-            for (size_t k = 1; k < devs.size(); ++k)                     // (millor una amb entrades i sortides: el BlackHole)
-                if (std::abs (devs[k].rate - a.rate) >= 1.0 && devs[k].rate > 0 && devs[k].ins > 0 && devs[k].outs > 0) { ci = k; break; }
-            if (ci == 0) std::printf ("       (cap targeta a una altra freqüència que %s: no es prova igualar-la)\n", a.name.c_str());
-            else
-            {
-                const auto& c = devs[ci];
-                if (multicard::create ({ a.uid, c.uid }, a.uid, err, multicard::kTestUid))
-                {
-                    std::vector<std::string> failed;
-                    const int n = multicard::syncRates (a.rate, failed, multicard::kTestUid);
-                    double now = 0;
-                    for (const auto& d : multicard::list()) if (d.uid == c.uid) now = d.rate;
-                    const bool cantDo = std::find (failed.begin(), failed.end(), c.name) != failed.end();
-                    check (n >= 1 && (std::abs (now - a.rate) < 1.0 || cantDo),
-                           U ("igualar la freqüència: ") + S (c.name) + " " + juce::String (c.rate, 0) + U (" Hz -> ") + juce::String (now, 0)
-                           + U (" Hz (la del rellotge, ") + S (a.name) + U (": ") + juce::String (a.rate, 0) + U (" Hz)")
-                           + (cantDo ? U (" · no la pot fer") : juce::String()));
-                    multicard::destroy (multicard::kTestUid);
-                    check (multicard::setRate (c.uid, c.rate), U ("i tornar-la on era (") + juce::String (c.rate, 0) + U (" Hz)"));
-                    juce::Thread::sleep (1500);                           // (que el HAL s'assenti abans del següent agregat)
-                }
-                else check (false, U ("l'agregat per igualar la freqüència: ") + S (err));
-            }
-        }
-        // de punta a punta: la sessió obre l'agregat (a, b) amb les sortides de b primer
-        if (a.outs > 0 && b.outs > 0)
-        {
-            const auto cfg = juce::File::createTempFile ("clmixer_multicard_test.settings");
-            {
-                Session s (true, cfg);
-                s.cards = { a.uid, b.uid }; s.inOrder = { a.uid }; s.outOrder = { b.uid, a.uid };   // (les entrades de b, no)
-                s.updateRemap();
-                if (multicard::create (s.cards, a.uid, err, multicard::kTestUid))
-                {
-                    s.dm.initialise (mixer::Engine::kMaxPhys, mixer::Engine::kMaxPhys, nullptr, false);
-                    s.dm.addAudioCallback (&s);
-                    Session::openAggregate (s.dm, multicard::kTestName);
-                    const auto& o = s.outputsNow();
-                    const bool ok = (int) o.size() == a.outs + b.outs && o.front() == b.outs && o[(size_t) a.outs] == 0 && s.numOuts() == a.outs + b.outs;
-                    check (ok, U ("les sortides en un altre ordre: ") + S (b.name) + U (" a OUT 1, ") + S (a.name) + U (" a OUT ") + juce::String (b.outs + 1)
-                                 + " (" + juce::String (o.empty() ? -1 : o.front()) + ", " + juce::String ((int) o.size()) + ")");
-                    const auto& in = s.inputsNow();
-                    bool inOk = (int) in.size() == a.ins + b.ins && s.numIns() == a.ins;
-                    for (int k = 0; k < (int) in.size() && inOk; ++k) inOk = in[(size_t) k] == (k < a.ins ? k : -1);
-                    check (inOk, U ("les entrades només de ") + S (a.name) + U (" (IN 1-") + juce::String (a.ins) + U ("); les de ") + S (b.name)
-                                 + U (", no (") + juce::String (s.numIns()) + ")");
-                    s.dm.removeAudioCallback (&s);
-                    s.dm.closeAudioDevice();
-                }
-                else check (false, U ("l'agregat per a les sortides: ") + S (err));
-            }
-            cfg.deleteFile();
-        }
-        else std::printf ("       (sense dues targetes amb sortides a la mateixa freqüència: no es prova l'ordre de punta a punta)\n");
-        const bool made = multicard::create ({ a.uid, b.uid }, a.uid, err, multicard::kTestUid);
-        check (made && multicard::order (multicard::kTestUid) == std::vector<std::string> { a.uid, b.uid },
-               "l'agregat amb " + S (a.name) + " i " + S (b.name) + (made ? juce::String() : ": " + S (err)));
-        if (! made) return false;
-        juce::AudioDeviceManager dm;
-        dm.initialise (mixer::Engine::kMaxPhys, mixer::Engine::kMaxPhys, nullptr, false);
-        const juce::String e = Session::openAggregate (dm, multicard::kTestName);
-        auto* dev = dm.getCurrentAudioDevice();
-        if (dev != nullptr)                                               // (com l'app: totes a la freqüència de l'agregat)
-        {
-            std::vector<std::string> failed;
-            multicard::syncRates (dev->getCurrentSampleRate(), failed, multicard::kTestUid);
-            for (const auto& f : failed) std::printf ("       %s no pot anar a %.0f Hz\n", f.c_str(), dev->getCurrentSampleRate());
-        }
-        const int ins = dev ? dev->getActiveInputChannels().countNumberOfSetBits() : -1, outs = dev ? dev->getActiveOutputChannels().countNumberOfSetBits() : -1;
-        check (e.isEmpty() && dev != nullptr && dev->getName() == multicard::kTestName && ins == a.ins + b.ins && outs == a.outs + b.outs,
-               "JUCE l'obre: " + (dev ? dev->getName() : juce::String ("cap")) + ", IN " + juce::String (ins) + " (" + juce::String (a.ins + b.ins)
-                   + "), OUT " + juce::String (outs) + " (" + juce::String (a.outs + b.outs) + ")" + (e.isEmpty() ? juce::String() : ": " + e));
-        struct Count : juce::AudioIODeviceCallback
-        {
-            std::atomic<int> blocks { 0 };
-            void audioDeviceIOCallbackWithContext (const float* const*, int, float* const* out, int nOut, int n, const juce::AudioIODeviceCallbackContext&) override
-            {
-                for (int c = 0; c < nOut; ++c) if (out[c] != nullptr) std::fill (out[c], out[c] + n, 0.0f);
-                ++blocks;
-            }
-            void audioDeviceAboutToStart (juce::AudioIODevice*) override {}
-            void audioDeviceStopped() override {}
-        } count;
-        dm.addAudioCallback (&count);
-        juce::Thread::sleep (600);
-        dm.removeAudioCallback (&count);
-        check (count.blocks.load() > 10, "sona: " + juce::String (count.blocks.load()) + " blocs en 0,6 s");
-        dm.closeAudioDevice();
-        multicard::destroy (multicard::kTestUid);
-        check (multicard::order (multicard::kTestUid).empty(), "treure l'agregat");
-        std::printf ("%s\n", fails == 0 ? "TOT CORRECTE" : "HI HA ERRORS");
-        return fails == 0;
-    }
+        linkFails = 0;
+        auto check = [this] (bool ok, const juce::String& what) { std::printf ("%s  %s\n", ok ? "ok   " : "FALLA", what.toRawUTF8()); if (! ok) ++linkFails; };
+        linkMotor = std::make_unique<LocalMotor>();
+        LocalMotor& lm = *linkMotor;
+        check (lm.ok && lm.ses.connected(), U ("el control A es connecta al motor (port ") + juce::String (lm.server.port()) + ")");
+        Session& a = lm.ses;
+        auto b = std::make_unique<Session> (true);
+        check (b->connectNow ("127.0.0.1", lm.server.port(), [&] { lm.server.pump(); }), "el control B es connecta al mateix motor");
+        auto both = [&] { lm.sync(); b->call ("ping"); a.pumpOnce(); b->pumpOnce(); };
+        both();
+        check (b->model.stripIds() == a.model.stripIds() && (int) a.model.stripIds().size() == (int) lm.motor.model.stripIds().size(),
+               U ("tots tres tenen el mateix xou (") + juce::String ((int) a.model.stripIds().size()) + " tires)");
+        const int ch = a.model.stripIds()[1];
+        a.model.setNum (ch, "fdr", -12.5); a.changed();
+        both();
+        check (lm.motor.model.getNum (ch, "fdr") == -12.5 && b->model.getNum (ch, "fdr") == -12.5, "un fader d'A arriba al motor i a B");
+        const int bus = b->model.addStrip (Kind::Bus, true); b->model.addSend (ch, bus, -6.0f); b->changed();
+        both();
+        check (a.model.strip (bus) != nullptr && a.model.sendIndex (ch, bus) >= 0 && lm.motor.model.strip (bus) != nullptr, "un bus i un envio fets a B arriben a A i al motor");
+        a.model.setNum (ch, "pan", -30); b->model.setNum (ch, "pan", 40); a.flushOps(); b->flushOps();
+        both(); both();
+        const double pm = lm.motor.model.getNum (ch, "pan");
+        check (a.model.getNum (ch, "pan") == pm && b->model.getNum (ch, "pan") == pm, U ("el mateix pan des dels dos alhora: tots acaben igual (") + juce::String (pm) + ")");
+        const int song = a.addSong();
+        both();
+        check (song == 0 && mixer::scenes::count (b->model) == 1 && b->cueSong == 0 && a.cueSong == 0, U ("una ordre (escena nova, a A): B veu l'escena i que és l'actual"));
+        mixer::scenes::setScope (b->model, 0, 0, {});                      // (l'abast: tot; des de B, com a la finestra d'escenes)
+        b->model.setNum (ch, "fdr", -40); b->changed(); b->call ("ping");   // (que arribi al motor abans de cridar-la)
+        a.recallCue (0, 0);
+        both();
+        check (a.model.getNum (ch, "fdr") == -12.5 && b->model.getNum (ch, "fdr") == -12.5, U ("cridar-la (des d'A) torna el fader a tots dos"));
+        check (a.hasUnsaved() && b->hasUnsaved(), "els dos saben que hi ha canvis sense desar");
+        lm.publish();
+        if (auto mt = lm.motor.engine.meters (ch)) { mt->postL = 0.5f; mt->dynGr = 3.0f; }
+        lm.server.tickNow();
+        both();
+        auto ma = a.engine.meters (ch), mb = b->engine.meters (ch);
+        check (ma != nullptr && mb != nullptr && ma->postL.load() >= 0.49f && mb->dynGr.load() >= 2.9f, "els mesuradors arriben als dos controls");
+        check (a.controlsConnected == 2, U ("l'estat del motor: ") + juce::String (a.controlsConnected) + " controls connectats");
+        b = nullptr;
+        for (int k = 0; k < 100 && lm.server.controls().size() > 1; ++k) juce::Thread::sleep (10);
+        lm.sync();
+        check (lm.server.controls().size() == 1 && a.controlsConnected == 1, U ("B se'n va: en queda un"));
 
-    // --talls-test: vegeu initialise
-    bool tallsTest (const juce::StringArray& args, int at)
-    {
-        double secs = 20.0, load = 0.0, peak = 0.0;
-        bool aggregate = false;
-        for (int i = at + 1; i < args.size() && ! args[i].startsWith ("--"); ++i)
+        // ---- amb el bucle de missatges: C es connecta sol (connectTo), canvia un fader, el motor cau i torna
+        linkC = std::make_unique<Session> (true);
+        linkC->autoLaunch = false;
+        linkC->pumpLocal = [this] { if (linkMotor != nullptr && linkMotor->serverPtr != nullptr) linkMotor->serverPtr->pump(); };   // (el motor és aquí mateix)
+        linkC->connectTo ("127.0.0.1", lm.server.port());
+        const int port = lm.server.port();
+        const double t0 = juce::Time::getMillisecondCounterHiRes();
+        auto stage = std::make_shared<int> (0);
+        auto finish = [this]
         {
-            const auto a = args[i].unquoted();
-            if (a.startsWith ("carrega=")) load = a.fromFirstOccurrenceOf ("=", false, false).getDoubleValue() / 100.0;
-            else if (a.startsWith ("punta=")) peak = a.fromFirstOccurrenceOf ("=", false, false).getDoubleValue() / 100.0;
-            else if (a == "agregat") aggregate = true;
-            else if (a.getDoubleValue() > 0.0) secs = a.getDoubleValue();
-        }
-        juce::PropertiesFile::Options po;
-        po.applicationName = "Console Lab Mixer"; po.folderName = "Console Lab Mixer"; po.filenameSuffix = "settings";
-        po.osxLibrarySubFolder = "Application Support";
-        juce::PropertiesFile props (po);
-        const auto cards = Session::splitCards (props.getValue ("multiCards"));
-        bool testAgg = false;
-        // diverses targetes: un agregat igual, amb un altre nom (el de l'app, si és oberta, és d'ella)
-        if (cards.size() >= 2)
-        {
-            std::string err;
-            if (! multicard::create (cards, props.getValue ("multiClock").toStdString(), err, multicard::kTestUid)) { std::printf ("Diverses targetes: %s\n", err.c_str()); return false; }
-            testAgg = true;
-        }
-        juce::AudioDeviceManager dm;
-        auto xml = props.getXmlValue ("audioDevice");
-        auto err = dm.initialise (mixer::Engine::kMaxPhys, mixer::Engine::kMaxPhys, xml.get(), true);
-        if (testAgg)
-        {
-            const double rate = xml != nullptr ? xml->getDoubleAttribute ("audioDeviceRate") : 0.0;
-            const int buf = xml != nullptr ? xml->getIntAttribute ("audioDeviceBufferSize") : 0;
-            err = Session::openAggregate (dm, multicard::kTestName);
-            auto s2 = dm.getAudioDeviceSetup();
-            if (rate > 0.0) s2.sampleRate = rate;
-            if (buf > 0) s2.bufferSize = buf;
-            dm.setAudioDeviceSetup (s2, true);
-        }
-        if (dm.getCurrentAudioDevice() == nullptr) { std::printf ("Sense targeta: %s\n", err.toRawUTF8()); if (testAgg) multicard::destroy (multicard::kTestUid); return false; }
-
-        struct Probe : juce::AudioIODeviceCallback
-        {
-            AudioBlockLoad blocks;
-            double fs = 48000.0, load = 0.0, peak = 0.0;
-            std::atomic<int> nBlocks { 0 }, peakEvery { 0 };
-            std::atomic<float> worst { 0.0f };
-            void audioDeviceIOCallbackWithContext (const float* const*, int, float* const* out, int nOut, int n, const juce::AudioIODeviceCallbackContext& ctx) override
-            {
-                const juce::int64 t0 = juce::Time::getHighResolutionTicks();
-                blocks.timeline (ctx.hostTimeNs, n, fs);
-                for (int c = 0; c < nOut; ++c) if (out[c] != nullptr) std::fill (out[c], out[c] + n, 0.0f);
-                const int k = nBlocks.fetch_add (1);
-                const double busy = (peakEvery > 0 && k % peakEvery == peakEvery - 1 ? peak : load) * n / fs;
-                while (juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0) < busy) {}
-                const float w = (float) (juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0) * fs / n);
-                if (w > worst.load()) worst = w;
-            }
-            void audioDeviceAboutToStart (juce::AudioIODevice* d) override
-            {
-                fs = d->getCurrentSampleRate();
-                const int buf = juce::jmax (1, d->getCurrentBufferSizeSamples());
-                peakEvery = peak > 0.0 ? juce::jmax (1, (int) std::lround (fs / buf)) : 0;     // (una punta cada segon)
-                blocks.fresh = true;
-            }
-            void audioDeviceStopped() override {}
+            std::printf ("%s\n", linkFails == 0 ? "TOT CORRECTE" : "HI HA ERRORS");
+            setApplicationReturnValue (linkFails == 0 ? 0 : 1);
+            juce::MessageManager::callAsync ([this] { linkStage = nullptr; linkC = nullptr; linkMotor = nullptr; quit(); });
         };
-
-        auto run = [&] (const juce::String& what)
+        linkStage = std::make_unique<LinkStage>();
+        linkStage->step = [this, check, stage, t0, port, ch, finish]
         {
-            auto* d = dm.getCurrentAudioDevice();
-            const auto st = dm.getAudioDeviceSetup();
-            const bool comb = st.inputDeviceName.isNotEmpty() && st.outputDeviceName.isNotEmpty() && st.inputDeviceName != st.outputDeviceName;
-            std::printf ("%s: %s  (entrada %s, sortida %s%s)  %.0f Hz, buffer %d\n", what.toRawUTF8(), d->getName().toRawUTF8(),
-                         st.inputDeviceName.toRawUTF8(), st.outputDeviceName.toRawUTF8(), comb ? U (": dues targetes, unides per JUCE").toRawUTF8() : "",
-                         d->getCurrentSampleRate(), d->getCurrentBufferSizeSamples());
-            Probe p; p.load = load; p.peak = peak;
-            const int x0 = juce::jmax (0, d->getXRunCount());
-            dm.addAudioCallback (&p);
-            juce::Thread::sleep (500);                                    // (que s'assenti)
-            const int x1 = juce::jmax (0, d->getXRunCount());
-            p.blocks.clearTalls(); p.worst = 0.0f;
-            const int b0 = p.nBlocks.load();
-            for (int s = 0; s < (int) std::ceil (secs); ++s) juce::Thread::sleep (1000);
-            const int xr = juce::jmax (0, d->getXRunCount()) - x1;
-            const int blocksRun = p.nBlocks.load() - b0;
-            dm.removeAudioCallback (&p);
-            std::printf ("       %.0f s, %d blocs, carrega %.0f %%%s; el bloc mes lent %.0f %%\n", secs, blocksRun, 100.0 * load,
-                         peak > 0.0 ? (U (", una punta del ") + juce::String (juce::roundToInt (100.0 * peak)) + U (" % cada segon")).toRawUTF8() : "",
-                         100.0 * p.worst.load());
-            std::printf ("       avisos del controlador: %d (en obrir: %d)\n", xr, x1 - x0);
-            std::printf ("       talls que se senten: %d (l'ultim %d mostres, el mes llarg %d); d'una o dues mostres: %d\n",
-                         p.blocks.audible.load(), p.blocks.lastLost.load(), p.blocks.maxLost.load(), p.blocks.small.load());
-            return std::pair<int, int> { xr, p.blocks.audible.load() };
+            LocalMotor& m = *linkMotor;
+            Session& c = *linkC;
+            const double ms = juce::Time::getMillisecondCounterHiRes() - t0;
+            if (*stage == 0)
+            {
+                if (! c.connected() && ms < 5000) return false;
+                check (c.connected() && c.model.stripIds() == m.motor.model.stripIds(), U ("C es connecta sol (en un altre fil) i rep el xou (") + juce::String (ms, 0) + " ms)");
+                c.model.setNum (ch, "fdr", -3.0);                           // (sense changed: el temporitzador ho envia)
+                *stage = 1;
+                return false;
+            }
+            if (*stage == 1)
+            {
+                if ((m.motor.model.getNum (ch, "fdr") != -3.0 || m.ses.model.getNum (ch, "fdr") != -3.0) && ms < 8000) return false;
+                check (m.motor.model.getNum (ch, "fdr") == -3.0 && m.ses.model.getNum (ch, "fdr") == -3.0, U ("un fader de C arriba al motor i a A sense esperar res"));
+                m.serverPtr = nullptr;                                     // el motor cau
+                *stage = 2;
+                return false;
+            }
+            if (*stage == 2)
+            {
+                if (c.connected() && ms < 10000) return false;
+                check (! c.connected(), U ("el motor cau: C ho sap"));
+                m.serverPtr = std::make_unique<motor::Server> (m.motor, "prova", port, false);
+                *stage = 3;
+                return false;
+            }
+            if (! c.connected() && ms < 15000) return false;
+            check (c.connected() && c.model.getNum (ch, "fdr") == -3.0, U ("el motor torna: C s'hi torna a connectar sol (") + juce::String (ms / 1000.0, 1) + " s)");
+            finish();
+            return true;
         };
-        run ("Targeta");
-
-        // agregat: la de sortida fa de rellotge
-        const auto st = dm.getAudioDeviceSetup();
-        if (aggregate && ! testAgg && st.inputDeviceName.isNotEmpty() && st.outputDeviceName.isNotEmpty() && st.inputDeviceName != st.outputDeviceName)
-        {
-            std::string inUid, outUid;
-            for (const auto& c : multicard::list())
-            {
-                if (S (c.name) == st.inputDeviceName) inUid = c.uid;
-                if (S (c.name) == st.outputDeviceName) outUid = c.uid;
-            }
-            std::string e;
-            if (inUid.empty() || outUid.empty() || ! multicard::create ({ inUid, outUid }, outUid, e, multicard::kTestUid)) { std::printf ("No surt l'agregat: %s\n", e.c_str()); return false; }
-            testAgg = true;
-            const double rate = st.sampleRate;
-            const int buf = st.bufferSize;
-            const juce::String ae = Session::openAggregate (dm, multicard::kTestName);
-            auto s2 = dm.getAudioDeviceSetup();
-            s2.sampleRate = rate; s2.bufferSize = buf;
-            dm.setAudioDeviceSetup (s2, true);
-            if (ae.isNotEmpty() || dm.getCurrentAudioDevice() == nullptr) std::printf ("No s'obre l'agregat: %s\n", ae.toRawUTF8());
-            else run ("Agregat (rellotge: " + st.outputDeviceName + ")");
-        }
-        dm.closeAudioDevice();
-        if (testAgg) multicard::destroy (multicard::kTestUid);
-        return true;
-    }
-
-    void latencyInfo()
-    {
-        juce::PropertiesFile::Options po;
-        po.applicationName = "Console Lab Mixer"; po.folderName = "Console Lab Mixer"; po.filenameSuffix = "settings";
-        po.osxLibrarySubFolder = "Application Support";
-        juce::PropertiesFile props (po);
-        juce::AudioDeviceManager dm;
-        auto xml = props.getXmlValue ("audioDevice");
-        const auto err = dm.initialise (mixer::Engine::kMaxPhys, mixer::Engine::kMaxPhys, xml.get(), true);
-        auto* d = dm.getCurrentAudioDevice();
-        if (d == nullptr) { std::printf ("Sense targeta: %s\n", err.toRawUTF8()); return; }
-        const double r = d->getCurrentSampleRate();
-        const int in = d->getInputLatencyInSamples(), out = d->getOutputLatencyInSamples(), buf = d->getCurrentBufferSizeSamples();
-        std::printf ("%s  %.0f Hz  buffer %d\n", d->getName().toRawUTF8(), r, buf);
-        std::printf ("entrada %d mostres (%.2f ms), sortida %d mostres (%.2f ms): total %.2f ms\n", in, 1000.0 * in / r, out, 1000.0 * out / r, 1000.0 * (in + out) / r);
-    }
-
-    void scanTest (const juce::String& only)
-    {
-        const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clmixer_scan_test");
-        dir.deleteRecursively();
-        dir.createDirectory();
-        juce::PropertiesFile::Options po;
-        testProps = std::make_unique<juce::PropertiesFile> (dir.getChildFile ("prova.settings"), po);
-        testRack = std::make_unique<PluginRack> (*testProps);
-        auto* view = new PluginScanView (*testRack, {});
-        view->onFinishedText = [this] (const juce::String& text)
-        {
-            std::printf ("%s\n", text.toRawUTF8());
-            std::fflush (stdout);
-            setApplicationReturnValue (testRack->known.getNumTypes() > 0 ? 0 : 1);
-            quit();
-        };
-        view->setSize (820, 560);
-        testWin = std::make_unique<juce::DocumentWindow> ("Cerca (prova)", wingui::bg, 0);
-        testWin->setUsingNativeTitleBar (true);
-        testWin->setContentOwned (view, true);
-        testWin->centreWithSize (820, 560);
-        testWin->setVisible (true);
-        view->autoStart (only.isNotEmpty() && ! only.startsWith ("-") ? juce::StringArray (only) : juce::StringArray());
-    }
-    std::unique_ptr<juce::PropertiesFile> testProps;
-    std::unique_ptr<PluginRack> testRack;
-    std::unique_ptr<juce::DocumentWindow> testWin;
-
-    bool pluginSelftest()
-    {
-        int fails = 0;
-        auto check = [&] (bool ok, const juce::String& what) { std::printf ("%s  %s\n", ok ? "ok   " : "FALLA", what.toRawUTF8()); if (! ok) ++fails; };
-        Session s (true);
-        // els AU del sistema
-        juce::AudioPluginFormat* au = nullptr;
-        for (auto* f : s.rack->formats.getFormats()) if (f->getName() == "AudioUnit") au = f;
-        if (au == nullptr) { check (false, "no hi ha el format AudioUnit"); return false; }
-        juce::OwnedArray<juce::PluginDescription> found;
-        juce::PluginDescription delay, limiter;
-        for (const auto& id : au->searchPathsForPlugins ({}, true, false))
-        {
-            if (! (id.contains ("appl"))) continue;
-            found.clear();
-            au->findAllTypesForFile (found, id);
-            for (auto* d : found)
-            {
-                if (d->name == "AUDelay") delay = *d;
-                if (d->name == "AUPeakLimiter") limiter = *d;
-            }
-        }
-        check (delay.name.isNotEmpty() && limiter.name.isNotEmpty(), "AUDelay i AUPeakLimiter (Apple) trobats");
-        if (delay.name.isEmpty() || limiter.name.isEmpty()) return false;
-
-        auto& m = s.model;
-        m.newScene (2);
-        std::vector<int> ids;                                             // (el main primer, i després els canals)
-        for (int id : m.stripIds()) if (m.kind (id) == Kind::Main) ids.push_back (id);
-        for (int id : m.stripIds()) if (m.kind (id) != Kind::Main) ids.push_back (id);
-        const int ch1 = ids[1], ch2 = ids[2];
-        m.addInsert (ch1, PluginRack::fieldsFor (limiter));
-        m.setOut (2, ch2, mixer::TapPre, 0);                         // sortida directa del canal 2 (per veure l'alineació)
-        s.engine.prepare (48000.0);
-        s.rack->setRate (48000.0);
-        s.publishNow();
-        const std::string uid = m.getText (ch1, "ins/0/uid");
-        PluginInsert* p = s.rack->find (uid);
-        check (p != nullptr, "AUPeakLimiter obert com a insert del canal 1" + (p ? juce::String() : "  (" + s.rack->error (uid) + ")"));
-        if (p == nullptr) return false;
-        const int lat = p->latency();
-        // un impuls a les entrades 1 i 2; el main ha de tenir els dos canals alineats
-        const int N = 256;
-        std::vector<float> in1 (N), in2 (N), o1 (N), o2 (N), o3 (N);
-        const float* ip[2] = { in1.data(), in2.data() };
-        float* op[3] = { o1.data(), o2.data(), o3.data() };
-        std::vector<float> L, D;
-        for (int b = 0; b < 40; ++b)
-        {
-            std::fill (in1.begin(), in1.end(), 0.0f); std::fill (in2.begin(), in2.end(), 0.0f);
-            if (b == 4) { in1[10] = 0.25f; in2[10] = 0.25f; }
-            s.engine.process (ip, 2, op, 3, N);
-            if (b >= 4) { L.insert (L.end(), o1.begin(), o1.end()); D.insert (D.end(), o3.begin(), o3.end()); }
-        }
-        auto peakAt = [] (const std::vector<float>& v) { int k = 0; for (int i = 0; i < (int) v.size(); ++i) if (std::abs (v[(size_t) i]) > std::abs (v[(size_t) k])) k = i; return k; };
-        const int pl = peakAt (L), pd = peakAt (D);
-        check (s.engine.latency() == lat, U ("latència del pla = la del plugin (") + juce::String (lat) + " mostres)");
-        check (std::abs (L[(size_t) pl]) > 0.2f && pl == 10 + lat, "el so passa pel plugin i el main arriba alineat (pic a " + juce::String (pl) + ", " + juce::String (L[(size_t) pl], 3) + ")");
-        check (pd == pl, "la sortida directa del canal 2 (sense plugin) s'alinea amb el main (pic a " + juce::String (pd) + ")");
-        // La barra de la finestra del plugin: MIX i ON / OFF (PluginRack::Host). Un impuls només a l'entrada 1: al 0 %,
-        // el sec, retardat la latència del plugin; al 50 %, la meitat de cada un, sense cap pic al lloc del sec sense retard.
-        {
-            auto pulse = [&] (double pct)
-            {
-                s.rack->host.setMix (uid, pct);
-                s.publishNow();
-                std::vector<float> out;
-                for (int b = 0; b < 40; ++b)
-                {
-                    std::fill (in1.begin(), in1.end(), 0.0f); std::fill (in2.begin(), in2.end(), 0.0f);
-                    if (b == 20) in1[10] = 0.25f;                                // (abans, temps perquè el MIX arribi: 20 ms)
-                    s.engine.process (ip, 2, op, 3, N);
-                    if (b >= 20) out.insert (out.end(), o1.begin(), o1.end());
-                }
-                return out;
-            };
-            const auto w100 = pulse (100), w0 = pulse (0), w50 = pulse (50);
-            float errDry = 0.0f, errHalf = 0.0f;
-            const float dryPk = w0[(size_t) (10 + lat)];                         // (al main: 0,25 amb el pan del centre, -3 dB)
-            for (size_t i = 0; i < w0.size(); ++i)
-            {
-                errDry = std::max (errDry, std::abs (w0[i] - (i == (size_t) (10 + lat) ? 0.25f * 0.70710678f : 0.0f)));
-                errHalf = std::max (errHalf, std::abs (w50[i] - 0.5f * (w0[i] + w100[i])));
-            }
-            check (errDry < 1e-6f, U ("MIX 0 %: només el sec, alineat amb el plugin (pic a ") + juce::String (peakAt (w0)) + ", " + juce::String (dryPk, 4) + U (", error ")
-                                   + juce::String (errDry, 7) + ")");
-            check (errHalf < 1e-4f && std::abs (w50[10]) < 1e-6f && peakAt (w50) == 10 + lat,
-                   U ("MIX 50 %: la meitat del sec i la del processat, al mateix lloc (error ") + juce::String (errHalf, 6) + ")");
-            check (m.getNum (ch1, "ins/0/mix", -1) == 50.0 && std::abs (p->mix() - 0.5f) < 1e-6f, U ("el MIX es desa a l'escena (ins/0/mix = 50)"));
-            const juce::String where = s.rack->host.where (uid);
-            s.rack->host.setOn (uid, false);
-            const bool off = ! m.getFlag (ch1, "ins/0/on") && s.rack->host.on (uid) == 0;
-            s.rack->host.setOn (uid, true);
-            check (off && m.getFlag (ch1, "ins/0/on") && s.rack->host.on (uid) == 1 && s.rack->host.on ("no-hi-es") == -1 && where.contains ("insert 1"),
-                   U ("l'ON / OFF de la finestra és el de l'insert (") + where + ")");
-            s.rack->host.setMix (uid, 100);
-            s.publishNow();
-        }
-        // la latència es recorda per al cercador; i se'n pot mesurar un sense posar-lo al canal
-        check (std::abs (s.rack->latencyMs (limiter) - 1000.0 * lat / 48000.0) < 1e-6 && s.engine.stripLatency (ch1) == lat,
-               U ("la latència es recorda (cercador: ") + latui::text (s.rack->latencyMs (limiter)) + U ("; canal 1: ") + juce::String (s.engine.stripLatency (ch1)) + " mostres)");
-        const int ld = s.rack->measureLatency (delay);
-        check (ld >= 0 && std::abs (s.rack->latencyMs (delay) - 1000.0 * ld / 48000.0) < 1e-6,
-               U ("mesurar la latència sense posar-lo al canal (AUDelay: ") + juce::String (ld) + " mostres)");
-        // l'estat es desa a l'escena i es torna a obrir
-        s.rack->captureStates (m);
-        const std::string scene = m.save();
-        check (! m.getText (ch1, "ins/0/state").empty(), "l'estat del plugin es desa al xou (" + juce::String ((int) m.getText (ch1, "ins/0/state").size()) + U (" caràcters)"));
-        // una escena crida l'estat del plugin (Scenes.h, PluginRack::applyStates)
-        if (const auto& prm = p->inst->getParameters(); ! prm.isEmpty())
-        {
-            prm[0]->setValueNotifyingHost (0.2f);
-            s.addSong();
-            mixer::scenes::setScope (m, 0, 0, {});                                  // (una part nova no té res a l'abast)
-            prm[0]->setValueNotifyingHost (0.8f);
-            s.recallCue (0, 0);
-            check (std::abs (prm[0]->getValue() - 0.2f) < 0.02f && s.rack->find (uid) == p,
-                   U ("una escena torna el paràmetre del plugin (") + prm[0]->getName (40) + ": " + juce::String (prm[0]->getValue(), 3) + U (", el mateix plugin)"));
-            mixer::scenes::removeSong (m, 0);
-        }
-        // un segon plugin, i treure'n un
-        m.addInsert (ch2, PluginRack::fieldsFor (delay));
-        s.publishNow();
-        check (s.rack->find (m.getText (ch2, "ins/0/uid")) != nullptr, "AUDelay al canal 2");
-        // copiar el canal 2 i enganxar-ne els inserts a un canal nou: un altre AUDelay, amb els mateixos paràmetres
-        if (PluginInsert* d2 = s.rack->find (m.getText (ch2, "ins/0/uid")); d2 != nullptr && d2->inst->getParameters().size() > 1)
-        {
-            auto* par = d2->inst->getParameters()[1];
-            par->setValueNotifyingHost (0.37f);
-            const float want = par->getValue();
-            s.rack->captureStates (m, ch2);                              // (com copyStripToClipboard, sense tocar el porta-retalls)
-            const int ch3 = m.addStrip (Kind::Channel, false);
-            m.pasteStrip (ch3, m.copyStrip (ch2), mixer::Model::ModInserts, [] { return juce::Uuid().toString().toStdString(); });
-            s.publishNow();
-            PluginInsert* d3 = s.rack->find (m.getText (ch3, "ins/0/uid"));
-            const float got = d3 != nullptr && d3->inst->getParameters().size() > 1 ? d3->inst->getParameters()[1]->getValue() : -1.0f;
-            check (d3 != nullptr && d3 != d2 && std::abs (got - want) < 1e-3f && s.rack->find (m.getText (ch2, "ins/0/uid")) == d2,
-                   U ("enganxar el canal: un AUDelay nou amb els mateixos paràmetres (") + par->getName (40) + " = " + juce::String (got, 3)
-                   + U ("; l'original continua)"));
-        }
-        else check (false, "AUDelay amb paràmetres");
-        m.removeInsert (ch1, 0);
-        s.publishNow();
-        s.engine.process (ip, 2, op, 3, N);
-        s.engine.collect();
-        check (s.rack->find (uid) == nullptr, "treure el plugin el tanca");
-        mixer::Model m2;
-        check (m2.load (scene) && m2.insertCount (ch1) == 1 && m2.getText (ch1, "ins/0/name") == "AUPeakLimiter", "el xou amb el plugin es torna a obrir");
-        // desfer / refer (⌘Z): un fader, i un plugin tret i tornat a posar amb el seu estat d'ara
-        {
-            s.resetHistory();
-            m.setNum (ch1, "fdr", -10); s.changed();
-            s.undo();
-            const double back = m.getNum (ch1, "fdr", 99);
-            s.redo();
-            check (back == 0.0 && m.getNum (ch1, "fdr", 99) == -10.0, U ("desfer i refer un fader (0 dB <-> -10 dB)"));
-            const std::string uid2 = m.getText (ch2, "ins/0/uid");
-            PluginInsert* d2 = s.rack->find (uid2);
-            if (d2 != nullptr && d2->inst->getParameters().size() > 1)
-            {
-                d2->inst->getParameters()[1]->setValueNotifyingHost (0.21f);
-                const float want = d2->inst->getParameters()[1]->getValue();
-                m.removeInsert (ch2, 0);
-                s.publishNow(); s.engine.process (ip, 2, op, 3, N); s.engine.collect();
-                const bool gone = s.rack->find (uid2) == nullptr;
-                s.undo();
-                s.publishNow();
-                PluginInsert* again = s.rack->find (uid2);
-                const float got = again != nullptr ? again->inst->getParameters()[1]->getValue() : -1.0f;
-                check (gone && m.insertCount (ch2) == 1 && again != nullptr && std::abs (got - want) < 1e-3f,
-                       U ("treure un plugin i desfer-ho: torna amb el seu estat (Delay Time ") + juce::String (got, 3) + ")");
-            }
-            else check (false, "AUDelay per desfer");
-        }
-        // un plugin al lloc GATE (abans de l'EQ): sona, la latència es compensa i l'estat es desa; copiar-lo en fa un altre
-        {
-            const int ch = ids[1];
-            m.clearOut (2);
-            m.setDynPlugin (ch, "gate", PluginRack::fieldsFor (limiter));
-            m.setFlag (ch, "gate/on", true);
-            s.publishNow(); s.engine.process (ip, 2, op, 3, N);        // (la latència del pla es publica quan sona)
-            const std::string gu = m.getText (ch, "gate/plugin/uid");
-            PluginInsert* g = s.rack->find (gu);
-            check (g != nullptr && s.engine.stripLatency (ch) == g->latency() && s.engine.latency() >= g->latency(),
-                   U ("AUPeakLimiter al GATE del canal 1: obert, amb la latència compensada (") + juce::String (g != nullptr ? g->latency() : -1) + U (" mostres)"));
-            s.rack->host.setOn (gu, false);
-            const bool gOff = ! m.getFlag (ch, "gate/on") && s.rack->host.on (gu) == 0;
-            s.rack->host.setOn (gu, true);
-            s.rack->host.setMix (gu, 30);
-            check (gOff && m.getFlag (ch, "gate/on") && m.getNum (ch, "gate/plugin/mix", -1) == 30.0 && s.rack->host.where (gu).contains ("GATE"),
-                   U ("la finestra del plugin del GATE: l'ON és el del lloc (gate/on) i el MIX, gate/plugin/mix"));
-            s.rack->host.setMix (gu, 100);
-            if (g != nullptr && g->inst->getParameters().size() > 0)
-            {
-                g->inst->getParameters()[0]->setValueNotifyingHost (0.3f);
-                const float want = g->inst->getParameters()[0]->getValue();
-                s.rack->captureStates (m, ch);
-                const int ch4 = m.addStrip (Kind::Channel, false);
-                m.pasteSection (ch4, "gate", m.copySection (ch, "gate"));
-                s.publishNow();
-                PluginInsert* g4 = s.rack->find (m.getText (ch4, "gate/plugin/uid"));
-                const float got = g4 != nullptr ? g4->inst->getParameters()[0]->getValue() : -1.0f;
-                check (! m.getText (ch, "gate/plugin/state").empty() && g4 != nullptr && g4 != g && std::abs (got - want) < 1e-3f,
-                       U ("l'estat del plugin del GATE es desa; enganxar el GATE en obre un altre amb els mateixos paràmetres (") + juce::String (got, 3) + ")");
-            }
-            else check (false, "AUPeakLimiter amb paràmetres");
-            m.setDynModel (ch, "gate", "GATE");
-            s.publishNow(); s.engine.process (ip, 2, op, 3, N); s.engine.collect();
-            check (s.rack->find (gu) == nullptr, U ("un altre model al GATE tanca el plugin"));
-        }
-        // obrir un xou (la pantalla de càrrega): els plugins s'obren de nou, d'un en un, amb l'estat del fitxer (encara que
-        // ja fossin oberts amb el mateix uid)
-        {
-            const std::string du = m.getText (ch2, "ins/0/uid");
-            PluginInsert* before = s.rack->find (du);
-            if (before != nullptr && before->inst->getParameters().size() > 1)
-            {
-                auto* par = before->inst->getParameters()[1];
-                par->setValueNotifyingHost (0.6f);
-                const float want = par->getValue();
-                const auto f = juce::File::createTempFile (".clmix");
-                const bool saved = s.saveTo (f);
-                par->setValueNotifyingHost (0.1f);
-                int plugins = 0;
-                for (int id : m.stripIds()) plugins += (int) m.pluginPaths (id).size();
-                const bool opened = s.open (f);
-                s.beginLoad (true);
-                int steps = 0;
-                while (s.load.on && steps < 100) { s.stepLoad(); ++steps; }
-                PluginInsert* after = s.rack->find (du);
-                const float got = after != nullptr ? after->inst->getParameters()[1]->getValue() : -1.0f;
-                check (saved && opened && ! s.load.on && steps == plugins + 1 && after != nullptr && after != before && std::abs (got - want) < 1e-3f,
-                       U ("obrir el xou: ") + juce::String (plugins) + U (" plugins carregats d'un en un, i el mateix uid torna amb l'estat del fitxer (")
-                       + juce::String (got, 3) + ")");
-                f.deleteFile();
-            }
-            else check (false, U ("AUDelay per obrir el xou"));
-        }
-        std::printf (fails == 0 ? "TOT CORRECTE\n" : "HI HA ERRORS (%d)\n", fails);
-        return fails == 0;
+        linkStage->startTimer (20);
     }
 
     class Window : public juce::DocumentWindow
@@ -7428,27 +5077,9 @@ private:
         }
         void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
     };
-    class PluginWindow : public juce::DocumentWindow
-    {
-    public:
-        PluginWindow (juce::Component* c, std::function<void()> onClose)
-            : juce::DocumentWindow ("Plugins", m32ui::panel, juce::DocumentWindow::closeButton), closed (std::move (onClose))
-        {
-            setUsingNativeTitleBar (true);
-            setContentOwned (c, true);
-            setResizable (true, false);
-            centreWithSize (getWidth(), getHeight());
-            setVisible (true);
-        }
-        void closeButtonPressed() override { if (closed) closed(); }
-    private:
-        std::function<void()> closed;
-    };
-
     std::unique_ptr<Session> ses;
     std::unique_ptr<Window> window;
-    std::unique_ptr<PluginWindow> pluginWindow;
-    std::unique_ptr<PluginScanWindow> scanWindow;
+    std::vector<Session::Found> found;                        // (els motors del menú)
     std::unique_ptr<ScenesWindow> scenesWindow;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::ApplicationCommandManager commands;

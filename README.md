@@ -4,6 +4,40 @@ Un mesclador de directe per al Mac, amb la targeta de so: tantes tires com calgu
 AU als inserts i l'aspecte de la WING. Fa servir els processadors de dinàmica de Console Lab (els 32 models de la WING i
 els circuits del LA-2A i el 1176).
 
+Són dues apps: el **motor** (Console Lab Mixer Motor: el so, la targeta, els plugins) i el **control** (Console Lab
+Mixer: la interfície). A un motor s'hi poden connectar diversos controls alhora, des del mateix Mac o des d'altres de la
+xarxa (vegeu "Motor i controls").
+
+## Motor i controls
+
+- **Console Lab Mixer Motor** fa el so: el xou, la targeta (o les targetes), els plugins i els efectes, el MIDI i el
+  timecode, la gravació, les escenes i el desfer. Desa el xou sol (cada ~10 s si hi ha canvis) i, en tornar a engegar,
+  hi torna. La seva finestra diu l'adreça (IP i port), el xou, la targeta, la latència, la CPU, els plugins que carrega
+  i els **controls connectats**, i té els botons de les seves finestres: **Targetes de so...**, **Cerca plugins...**,
+  **Llista de plugins...** i **Obre el control**. Tancar la finestra només l'amaga (el so continua); per tancar el motor,
+  ⌘Q o Motor → Tanca el motor... des d'un control.
+- **Console Lab Mixer** és la interfície de sempre (CANALS, CANAL, E/S, escenes, menús). Quan s'obre es connecta al
+  motor de l'última vegada (la primera, el d'aquest Mac) i, si és aquest Mac i no n'hi ha cap d'engegat, l'engega sol
+  (sense la seva finestra). Mentre no hi és, la pantalla d'espera ho diu; si la connexió es talla, s'hi torna a
+  connectar sol i continua on era.
+- **Diversos controls alhora:** tots veuen i toquen el mateix xou. El que fa un (un fader, un canal nou, cridar una
+  escena) apareix als altres de seguida; si dos toquen el mateix control alhora, guanya l'últim que arriba al motor, i
+  tots acaben igual. Cada control té la seva vista: la pàgina, el canal obert, les finestres a part, "Sense gràfics".
+- **Si el control es tanca o es penja, el so no s'atura** (el motor és una altra app).
+- **El menú Motor** (al control): quin motor és i on (i quants controls hi ha connectats), **Mostra la finestra del
+  motor**, **Targetes de so...**, **Cerca plugins...** i **Llista de plugins...** (s'obren a la pantalla del motor), els
+  **Fils de càlcul**, **Connecta't a un altre motor** (aquest Mac, els que es veuen a la xarxa, o una adreça) i **Tanca el
+  motor...**.
+- **A la xarxa:** el motor escolta al port TCP 52710 i s'anuncia per UDP (52711), de manera que els controls de la
+  mateixa xarxa el troben sols (Motor → Connecta't a un altre motor). Per una xarxa on no arribi l'anunci: "Una
+  adreça..." (la IP que diu la finestra del motor). El Mac pot demanar permís per acceptar connexions al motor.
+- **Els fitxers són de l'ordinador del control:** Obre, Desa, les plantilles i els recents fan servir el disc d'aquell
+  Mac; el xou viatja al motor. Si el xou d'ara es va desar en un altre ordinador, Desa demana on (no trepitja res).
+- **Les finestres dels plugins** (VST3 / AU) **s'obren al Mac del motor** (és on sonen): clic al nom d'un insert, des de
+  qualsevol control. Les dels efectes nostres s'obren al control, però sense els mesuradors IN / OUT ni el SOLO del
+  C5-Combinator (són al motor).
+- L'RTA de l'EQ: n'hi ha un al motor; si dos controls el miren alhora, mana l'últim que ha canviat de canal.
+
 ## Què fa
 
 - **Canals sense límit**, de quatre menes: **canal** (mono o estèreo), **bus**, **matriu** i **main**. Tots tenen el
@@ -153,12 +187,12 @@ els circuits del LA-2A i el 1176).
     passa de 10 ms, en vermell. La d'un plugin només se sap quan s'ha obert alguna vegada: es recorda cada cop que
     se'n posa un. **Mesura la latència (N)** (al cercador) obre un per un els N de la llista que encara no se saben
     (filtra abans per fabricant o amb la cerca: cada un triga una mica) i la recorda.
-  - **Configuració → Cerca plugins...:** diu per on va: el nom de cada plugin o fitxer abans d'obrir-lo, i després
+  - **Motor → Cerca plugins...** (a la pantalla del motor)**:** diu per on va: el nom de cada plugin o fitxer abans d'obrir-lo, i després
     què hi ha trobat i quant ha trigat. Obre un fitxer cada vegada al fil principal, com el FxProbe: els de Waves (les
     WaveShell en VST3) creen una finestra mentre s'obren i, des d'un altre fil, es pengen o peten. Entre fitxer i fitxer
     la finestra respon (Atura); mentre n'obre un de gros, es queda quieta una estona (el so continua). Una WaveShell en
     porta centenars i els diu tots quan acaba (en AU, cada plugin de Waves surt per separat). Els que es van penjar
-    l'última vegada queden apartats; es poden tornar a provar. **Configuració → Llista
+    l'última vegada queden apartats; es poden tornar a provar. **Motor → Llista
     de plugins...:** la llista de JUCE (treure'n, ordenar...).
 - **Solo i monitor:** botó **SOLO** a cada tira (pàgines CANALS i CANAL). El monitor (cascos, falca de l'operador)
   escolta la suma dels solos o, si no n'hi ha cap, la seva font (el main). Els canals fan el solo en **PFL**
@@ -175,7 +209,7 @@ els circuits del LA-2A i el 1176).
 - **Tots els nuclis:** els canals que no depenen l'un de l'altre es calculen alhora en diversos fils. 128 canals amb
   GATE i COMP a 96 kHz: ~12 % amb 8 fils (en un sol fil serien ~50 %). Els fils van en temps real, amb el període de
   la targeta, i units al *workgroup* d'àudio del Mac (el sistema els tracta com el fil de la targeta). Quants hi
-  treballen ho diu **Configuració → Fils de càlcul**: Automàtic, cap o un nombre fix (s'aplica a l'acte, sense
+  treballen ho diu **Motor → Fils de càlcul**: Automàtic, cap o un nombre fix (s'aplica a l'acte, sense
   reiniciar). En **Automàtic** es mesura el que costa de debò cada tira (un plugin pesat compta més que un de
   lleuger) i es posa el mínim de fils que dona gairebé el millor temps: puja de seguida si cal i baixa quan fa ~2 s que
   en sobren. Amb poques tires i buffers petits, menys fils van més regulars (amb 96 kHz / 64 mostres, el BUFFER passa
@@ -294,7 +328,7 @@ els circuits del LA-2A i el 1176).
   un **auxiliar** (a Logic, en una pista d'àudio sense regions no sona: Logic no la processa). Diu que té la **cua infinita**: si no, Logic (i d'altres) deixa de cridar els efectes
   quan l'entrada és en silenci (una pista sense regions) i no en sortia res. Després de recompilar-lo, cal tancar i
   tornar a obrir el DAW.
-- **Targetes de so** (Configuració → Targetes de so...): dues columnes, **ENTRADES** (d'on venen) i **SORTIDES** (per on
+- **Targetes de so** (Motor → Targetes de so..., a la pantalla del motor): dues columnes, **ENTRADES** (d'on venen) i **SORTIDES** (per on
   surten). A cada una, marca les targetes que hi vols i posa-les en ordre amb ▲ ▼ (les marcades van a dalt, amb el
   número i els canals que els tocaran: "1 · BlackHole 64ch IN 1-64"). Una targeta pot ser a totes dues columnes o
   només a una: p. ex. BlackHole només a ENTRADES (IN 1-64) i la UMC només a SORTIDES (OUT 1-4). **APLICAR** (s'encén
@@ -343,7 +377,7 @@ els circuits del LA-2A i el 1176).
     coixí d'un sol buffer, i cada una va amb el seu rellotge. Patina molt abans del 100 %: amb 64 mostres, un sol bloc
     al 50 % (en cridar una escena, o el DAW que treballa) ja fa talls, i al 70 % s'hi pot quedar enganxat (milers en
     10 s). Aquests talls no surten a l'hora dels blocs: el mesurador compta els avisos del controlador, i el text
-    d'ajuda (i Configuració → Targetes de so) diu com treure'ls: marcar l'una a ENTRADES i l'altra a SORTIDES i
+    d'ajuda (i Motor → Targetes de so) diu com treure'ls: marcar l'una a ENTRADES i l'altra a SORTIDES i
     APLICAR (en fa un agregat), amb la de sortida de rellotge. Amb l'agregat, la mateixa punta del 50 % no fa cap tall.
 - Els textos d'ajuda (deixant el ratolí sobre un botó) ara surten: abans l'app no en mostrava cap.
 
@@ -356,7 +390,9 @@ Cal Xcode i CMake. JUCE (8.0.13) es baixa sol la primera vegada.
 cmake --build build                       # les vegades següents
 ```
 
-L'app: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el nostre codi va optimitzat també en Debug).
+Les apps, l'una al costat de l'altra: `build/ConsoleLabMixer_artefacts/Debug/Console Lab Mixer.app` (el control) i
+`Console Lab Mixer Motor.app` (el motor). Compilar el control compila també el motor. El nostre codi va optimitzat
+també en Debug. Si es mouen (a Aplicacions, p. ex.), que vagin juntes: el control busca el motor al seu costat.
 
 **Windows** (per provar; no s'hi ha compilat mai encara): Visual Studio 2022 o 2026 amb "Desenvolupament per a
 l'escriptori amb C++" (porta CMake; per al 2026 cal CMake 4.2 o més) i Git. Des del "Developer PowerShell for VS". Compileu en **Release**: a MSVC el Debug no optimitza el nostre codi i no arriba a temps.
@@ -366,8 +402,8 @@ cmake -B build -A x64                     # (agafa el Visual Studio més nou)
 cmake --build build --config Release --target ConsoleLabMixer
 ```
 
-L'app: `build\ConsoleLabMixer_artefacts\Release\Console Lab Mixer.exe`. Targetes: ASIO (recomanat), WASAPI o DirectSound.
-A Windows, Configuració -> Targetes de so és més senzill: el controlador (ASIO, WASAPI o DirectSound), la targeta (o
+Les apps: `build\ConsoleLabMixer_artefacts\Release\Console Lab Mixer.exe` i `Console Lab Mixer Motor.exe`. Targetes: ASIO (recomanat), WASAPI o DirectSound.
+A Windows, Motor -> Targetes de so és més senzill: el controlador (ASIO, WASAPI o DirectSound), la targeta (o
 l'entrada i la sortida, si el controlador les separa), TAULER DE LA TARGETA (el de l'ASIO: sovint el buffer només es tria
 allà), la freqüència, el buffer i la latència d'anada i tornada. La primera vegada, si hi ha algun controlador ASIO,
 l'obre. Els fils de les tires van en temps real amb MMCSS ("Pro Audio", com els de l'ASIO).
@@ -383,21 +419,30 @@ El plugin LTC no es copia sol a la carpeta de VST3.
   drop-frame; el generador d'LTC del plugin). Ha de dir TOT CORRECTE.
 - El plugin generador d'LTC: el so (`LtcWriter`) és a les proves de `mixer_tests` (les sis freqüències a 44,1, 48 i
   96 kHz, salts, polaritat, flancs). El plugin passa `auval -v aufx Ltcg Dvsd`.
-- `"Console Lab Mixer" --plugin-selftest`: obre plugins AU d'Apple com a inserts (so, latència, estat, enganxar-los a un
+- Les proves del motor són de l'app del motor (`"Console Lab Mixer Motor" --plugin-selftest`, `--scene-test`,
+  `--record-test`, `--multicard-test`, `--talls-test`, `--scan-test`, `--check-open`, `--render`, `--render-batch`,
+  `--params`, `--latency-info`); les de la interfície, del control (`"Console Lab Mixer" --shot`, `--template-test`,
+  `--link-test`), que porta un motor a dins per a les proves (sense targeta, per TCP al mateix Mac).
+- `"Console Lab Mixer" --link-test`: un motor i dos controls (aquí mateix, per TCP): un fader, un bus i un envio d'un
+  arriben al motor i a l'altre; el mateix pan des dels dos alhora (tots acaben igual); una ordre (escena nova) i
+  cridar-la; els canvis sense desar; els mesuradors; quants controls hi ha i quan un se'n va. Després, amb el bucle de
+  missatges de l'app: un control que es connecta sol, un fader seu que arriba als altres sense fer res més, i el motor
+  que cau i torna (el control s'hi torna a connectar sol).
+- `"Console Lab Mixer Motor" --plugin-selftest`: obre plugins AU d'Apple com a inserts (so, latència, estat, enganxar-los a un
   altre canal amb els mateixos paràmetres, una escena que en torna el paràmetre, el MIX i l'ON / OFF de la finestra:
   al 0 % només el sec, alineat amb el plugin; al 50 %, la meitat de cada un; i tornar a obrir el xou desat: els plugins
   es carreguen d'un en un, com amb la pantalla de càrrega, i tornen amb l'estat del fitxer).
-- `"Console Lab Mixer" --scene-test`: les escenes pel camí de l'app, com si arribessin el MIDI i l'LTC: Program Change
-  (i el canal), MSC GO, l'LTC (salta, torna enrere, a mà mana, SEGUEIX apagat), l'MTC, SAFE (també d'un sol paràmetre), GO / ANTERIOR (la triada de
-  la finestra el segueix), desfer i desar. Sense targeta ni dispositius MIDI, amb una configuració a part.
+- `"Console Lab Mixer Motor" --scene-test`: les escenes pel camí de l'app, com si arribessin el MIDI i l'LTC: Program Change
+  (i el canal), MSC GO, l'LTC (salta, torna enrere, a mà mana, SEGUEIX apagat), l'MTC, SAFE (també d'un sol paràmetre), GO / ANTERIOR,
+  desfer i desar. Sense targeta ni dispositius MIDI, amb una configuració a part.
 - `"Console Lab Mixer" --shot carpeta`: captures de les pàgines (CANAL també sense gràfics) i dels diàlegs de targetes, de gravació i d'escenes, i
-  la finestra d'un plugin amb la barra, la pantalla de càrrega, i el de GANGS (no obre la targeta ni desa res).
-- `"Console Lab Mixer" --record-test`: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, pel mateix camí
+  la finestra d'un plugin amb la barra, la pantalla de càrrega, i el de GANGS (amb un motor a dins, sense targeta: no desa res).
+- `"Console Lab Mixer Motor" --record-test`: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, pel mateix camí
   que el botó GRAVA, i llegeix els WAV (canals, mostres, format, nivell).
 - `"Console Lab Mixer" --template-test`: les plantilles, en una carpeta temporal: desar-ne una no toca el xou (ni el
   fitxer ni els canvis sense desar), el xou nou que en surt té les tires de la plantilla i no té fitxer, i Obre... d'una
   plantilla fa el mateix.
-- `"Console Lab Mixer" --multicard-test`: fa un agregat amb la primera targeta del Mac i una altra a la mateixa
+- `"Console Lab Mixer Motor" --multicard-test`: fa un agregat amb la primera targeta del Mac i una altra a la mateixa
   freqüència, l'obre (sense tocar la configuració), mira que hi hagi tots els canals i que soni, i el treu. També mira
   que l'ordre dels canals sigui el de la llista i no el del rellotge (la segona primer, amb la primera de rellotge), i
   les entrades i les sortides cadascuna en el seu ordre (`channelMap`, `aggregateOrder` i, de punta a punta, la sessió
@@ -405,25 +450,25 @@ El plugin LTC no es copia sol a la carpeta de VST3.
   També iguala la freqüència: una targeta a una altra freqüència que la del rellotge (millor amb entrades i sortides,
   com el BlackHole) s'hi posa. En acabar, cada targeta torna a la freqüència que tenia.
   L'agregat de les proves té un altre nom (`multicard::kTestUid`): es poden passar amb l'app oberta.
-- `"Console Lab Mixer" --talls-test [segons] [carrega=%] [punta=%] [agregat]`: obre la targeta de la configuració (sense
+- `"Console Lab Mixer Motor" --talls-test [segons] [carrega=%] [punta=%] [agregat]`: obre la targeta de la configuració (sense
   el mesclador: surt silenci) i compta els talls: els avisos del controlador i els que se senten (com el mesurador).
   `carrega`: cada bloc gasta aquest tant del buffer; `punta`: un bloc cada segon en gasta aquest altre (com en cridar
   una escena); `agregat`: si l'entrada i la sortida són targetes diferents, ho torna a provar amb un agregat de les dues
   (la de sortida, de rellotge). P. ex. `--talls-test 10 carrega=30 punta=50 agregat`. Si l'app és oberta i fa servir
   les mateixes targetes, totes dues hi treballen alhora: per a una mesura neta, tanca-la.
-- `"Console Lab Mixer" --scan-test [VST3|AU]`: la cerca de plugins sencera, amb una llista nova en una carpeta temporal
+- `"Console Lab Mixer Motor" --scan-test [VST3|AU]`: la cerca de plugins sencera, amb una llista nova en una carpeta temporal
   (no toca la de l'app); escriu el registre i surt.
-- `"Console Lab Mixer" --check-open [text] [quants]`: obre els plugins de la llista de l'app que contenen el text (els
+- `"Console Lab Mixer Motor" --check-open [text] [quants]`: obre els plugins de la llista de l'app que contenen el text (els
   deixa oberts, com els inserts) i diu de cada un si s'ha obert el bo, si s'ha arreglat (Waves) o si és un altre.
-- `"Console Lab Mixer" --render "plugin" entrada.wav sortida.wav ["Nom=valor" ...]`: fa passar un fitxer per un plugin
+- `"Console Lab Mixer Motor" --render "plugin" entrada.wav sortida.wav ["Nom=valor" ...]`: fa passar un fitxer per un plugin
   de la llista de l'app, com un insert, amb els paràmetres que es diguin (el text del plugin o `n:0.5`), i en desa la
   sortida. Serveix per mesurar plugins amb senyals propis (el Smack Attack: `fxkit/dyn/wave/`). Un WAV mono el fa
   sonar com en una tira mono. `"Nom [AU]"` o `"Nom [VST3]"` tria el format (si no, el primer de la llista). Diu
   quants canals té el plugin.
-- `"Console Lab Mixer" --render-batch "plugin" entrada.wav feines.txt`: el mateix per a moltes sortides, amb el plugin
+- `"Console Lab Mixer Motor" --render-batch "plugin" entrada.wav feines.txt`: el mateix per a moltes sortides, amb el plugin
   obert una sola vegada. Cada línia de feines.txt és `sortida.wav<TAB>Nom=valor<TAB>...`; abans de cada una, els
   paràmetres tornen als d'en obrir-lo. Així s'ha mesurat la Pro-Q 3, també les bandes dinàmiques (`tools/proq3/`).
-- `"Console Lab Mixer" --params "plugin"`: la llista dels paràmetres d'un plugin (nom, valor, passos), per a --render.
+- `"Console Lab Mixer Motor" --params "plugin"`: la llista dels paràmetres d'un plugin (nom, valor, passos), per a --render.
 
 ## D'on ve el nucli
 
@@ -442,15 +487,24 @@ i després compilar i passar les proves. `ui/Graphs.*`, `ui/WingLook.h`, `ui/M32
 ## Estructura
 
 ```
-src/MixerMain.cpp    l'app: sessió (xou, motor, fils, targeta, MIDI i LTC), pàgines CANALS / CANAL / E/S, menús,
-                     plantilles, --shot, --plugin-selftest, --scene-test, --template-test
+src/MixerMain.cpp    el control (la interfície): pàgines CANALS / CANAL / E/S, diàlegs, menús, --shot, --template-test,
+                     --link-test
+src/ControlSession.h la sessió del control: la còpia del xou (Sync.h), els mesuradors i l'estat del motor, les ordres,
+                     els fitxers, la connexió (i engegar el motor)
+src/MotorMain.cpp    el motor (l'app Console Lab Mixer Motor): la seva finestra i les proves del motor (--plugin-selftest,
+                     --scene-test, --record-test, --multicard-test...)
+src/MotorSession.h   la sessió del motor: xou, motor, fils, targeta, plugins, MIDI i LTC, gravar, escenes, desfer
+src/MotorServer.h    el motor escolta els controls: el protocol, l'estat ("t") i els mesuradors
+src/MotorPanels.h    les finestres de la targeta del motor (diverses targetes; el controlador a Windows)
+src/Link.h           la connexió (TCP, el port i l'anunci a la xarxa; els mesuradors en binari)
 src/ScenesWindow.h   la finestra de les escenes (menú Escenes) i l'indicador ESCENA / TC de la barra
 src/PluginRack.h     els plugins VST3 / AU dels inserts (obrir, estat, latència, MIX, finestres amb ON / OFF i MIX)
 src/PluginScan.h     la cerca de plugins (al fil principal, dient per on va)
 src/PluginBrowser.h  "+ PLUGIN": la finestra per triar-ne un (cerca, fabricants, plugins, recents)
 src/MultiCard.*      diverses targetes a la vegada: l'agregat de CoreAudio (Mac)
 plugins/ltcgen/      el plugin CLM Generador LTC (VST3, AU, app autònoma)
-core/mixer/          el nucli del mesclador (vegeu core/mixer/README.md): MixerModel (el xou), MixerEngine (motor),
+core/mixer/          el nucli del mesclador (vegeu core/mixer/README.md): MixerModel (el xou), Sync (el xou entre el
+                     motor i els controls), MixerEngine (motor),
                      TaskPool (fils), FxInsert (els efectes nostres als inserts), MixerState, ProEq (l'EQ: la Pro-Q 3),
                      Shown (els models dels menús), Scenes (les escenes), Timecode (LTC, MTC, MSC; el
                      generador d'LTC)

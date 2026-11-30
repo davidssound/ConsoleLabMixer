@@ -102,7 +102,7 @@ public:
         for (int k = 0; k < channels; ++k) addStrip (Kind::Channel, false);
         groupOrder();
         ensureMon();
-        solos.clear(); ++soloVer;
+        solos.clear(); ++soloVer; ++showVer;
         changed();
     }
     bool load (const std::string& text, std::string* err = nullptr)
@@ -126,7 +126,7 @@ public:
         ensureMon();
         busModes();
         for (auto& x : strips()->items) if (JValue* e = x.child ("eq")) migrateEq (*e);
-        solos.clear(); ++soloVer;
+        solos.clear(); ++soloVer; ++showVer;
         changed();
         return true;
     }
@@ -221,6 +221,21 @@ public:
     }
     uint64_t version() const { return ver; }                 // puja a cada canvi de l'escena
     uint64_t stateVersion() const { return ver + soloVer; }  // també amb els solos (cal un pla nou)
+    uint64_t soloVersion() const { return soloVer; }         // només els solos
+    uint64_t showVersion() const { return showVer; }         // només les escenes (show(); touchShow)
+
+    // ---- La rèplica (Sync.h): el motor i cada control (la interfície) tenen el seu Model, i es passen els canvis -----
+    // L'arbre del xou (sense les escenes) per escriure-hi el que arriba de l'altre costat; després, remoteChanged.
+    JValue& tree() { return root; }
+    // Hi ha arribat un canvi de l'altre costat (de l'arrel i, si show, de les escenes)
+    void remoteChanged (bool show) { changed(); if (show) ++showVer; }
+    // Els solos que diu l'altre costat (les tires que no hi són, fora)
+    void setSoloed (const std::vector<int>& ids)
+    {
+        std::vector<int> v;
+        for (int id : ids) if (strip (id) != nullptr && std::find (v.begin(), v.end(), id) == v.end()) v.push_back (id);
+        if (v != solos) { solos = std::move (v); ++soloVer; }
+    }
 
     // ---- Tires --------------------------------------------------------------------------------------------
     // L'ordre dels grups: canals, busos, mains, matrius
@@ -879,7 +894,7 @@ public:
     // desaran), sense ser un canvi de la taula.
     JValue& show() { return scenes; }
     const JValue& show() const { return scenes; }
-    void touchShow() { changed(); }
+    void touchShow() { changed(); ++showVer; }
     // La foto que es desa a una sub-escena: tot el xou menys les escenes
     const JValue& picture() const { return root; }
     // RECALL SAFE: el que les escenes no toquen. Per tira, uns mòduls ("safe" a la tira: true, tots; o [ "mute", ... ]);
@@ -1248,7 +1263,7 @@ public:
 private:
     JValue root;
     JValue scenes;                                           // les escenes del xou (show(); Scenes.h)
-    uint64_t ver = 0, soloVer = 0;
+    uint64_t ver = 0, soloVer = 0, showVer = 0;
     std::vector<int> solos;                                  // (en l'ordre que s'han encès)
 
     // Un gang (nullptr: no hi és)

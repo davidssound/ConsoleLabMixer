@@ -18,6 +18,17 @@
 #include "mixer/MixerModel.h"
 #include "mixer/MixerEngine.h"
 
+// El que fa servir la finestra "+ PLUGIN" (PluginBrowser.h): la llista de plugins, la freqüència i la latència de cada
+// un. Al motor, PluginRack; a un control, la llista que li passa el motor (ControlSession.h: el motor la mesura).
+struct PluginCatalog
+{
+    virtual ~PluginCatalog() = default;
+    juce::KnownPluginList known;
+    virtual double sampleRate() const = 0;
+    virtual double latencyMs (const juce::PluginDescription& d) const = 0;     // -1: no se sap
+    virtual int measureLatency (const juce::PluginDescription& d) = 0;          // l'obre i la mesura (mostres; -1: no s'obre)
+};
+
 class PluginInsert : public mixer::InsertProcessor
 {
 public:
@@ -131,7 +142,7 @@ private:
     std::atomic<float> mixTarget { 1.0f };
 };
 
-class PluginRack : private juce::ChangeListener
+class PluginRack : public PluginCatalog, private juce::ChangeListener
 {
 public:
     explicit PluginRack (juce::PropertiesFile& s) : settings (s)
@@ -152,23 +163,23 @@ public:
     }
 
     juce::AudioPluginFormatManager formats;
-    juce::KnownPluginList known;
+    int listVersion = 0;                                        // puja quan canvia la llista (els controls la tornen a demanar)
     juce::File deadMansPedal() const { return settings.getFile().getSiblingFile ("plugins_scan.txt"); }
 
     void setRate (double fs) { rate = fs; }
-    double sampleRate() const { return rate; }
+    double sampleRate() const override { return rate; }
 
     // ---- La latència de cada plugin ----------------------------------------------------------------------
     // Només se sap quan s'obre: es desa (a la configuració, "pluginLatency") cada vegada que se n'obre un al canal o
     // quan es mesura (measureLatency). -1: no se sap.
-    double latencyMs (const juce::PluginDescription& d) const
+    double latencyMs (const juce::PluginDescription& d) const override
     {
         auto it = lats.find (d.createIdentifierString());
         return it == lats.end() || it->second.rate <= 0 ? -1.0 : 1000.0 * it->second.samples / it->second.rate;
     }
     // L'obre (fil de missatges: els de Waves no es deixen obrir des d'un altre fil), l'escalfa com al canal, en llegeix
     // la latència i el tanca. Torna les mostres (-1: no s'ha pogut obrir).
-    int measureLatency (const juce::PluginDescription& d)
+    int measureLatency (const juce::PluginDescription& d) override
     {
         juce::String err, note;
         juce::PluginDescription used;
@@ -383,6 +394,7 @@ private:
     {
         if (auto xml = known.createXml()) settings.setValue ("knownPlugins", xml.get());
         settings.saveIfNeeded();
+        ++listVersion;
     }
 
     // El contingut de la finestra: la barra (ON / OFF, MIX, on és) i, a sota, l'editor del plugin (que mana la mida,

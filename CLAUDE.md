@@ -21,7 +21,9 @@ El manual és README.md; el nucli, core/mixer/README.md. Aquí, només com treba
 
 ## On és cada cosa
 
-- `src/MixerMain.cpp`: l'app (Session, pàgines, diàlegs, menús, modes de prova `--...`).
+- Dues apps: el control (`src/MixerMain.cpp`: pàgines, diàlegs, menús, `--shot`, `--template-test`, `--link-test`; la
+  seva sessió, `src/ControlSession.h`) i el motor (`src/MotorMain.cpp`, `MotorSession.h`, `MotorServer.h`, `MotorPanels.h`:
+  el so, la targeta, els plugins i les proves del motor). Entre els dos: `src/Link.h` (xarxa) i `core/mixer/Sync.h`.
 - `src/PluginRack.h`, `PluginScan.h`, `PluginBrowser.h`: plugins. `src/MultiCard.*`: diverses targetes (CoreAudio).
 - `core/mixer/`: model, motor, EQ (`ProEq.h`, la Pro-Q 3), fils. `fxkit/`: efectes. `ui/`: aspecte i gràfics.
 - `plugins/ltcgen/`: el plugin generador d'LTC (el so, `LtcWriter`, és a `core/mixer/Timecode.h`). Prova: `auval -v aufx Ltcg Dvsd`.
@@ -30,7 +32,8 @@ El manual és README.md; el nucli, core/mixer/README.md. Aquí, només com treba
 ## Proves (han de dir "TOT CORRECTE")
 
 - `mixer_tests` (des de `tests/`). Si toques MixerEngine o TaskPool, també amb `-fsanitize=thread` (net).
-- App: `--plugin-selftest`, `--record-test`, `--multicard-test` (cal tenir dues targetes).
+- Motor (`Console Lab Mixer Motor`): `--plugin-selftest`, `--record-test`, `--scene-test`, `--multicard-test` (cal tenir
+  dues targetes). Control (`Console Lab Mixer`): `--link-test`, `--template-test`.
 - Captures: `--shot carpeta`.
 
 ## Regles del motor

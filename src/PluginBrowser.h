@@ -31,7 +31,7 @@ namespace latui
 class PluginBrowser : public juce::Component, private juce::KeyListener, private juce::Timer
 {
 public:
-    PluginBrowser (PluginRack& r, juce::PropertiesFile& s, std::function<void (const juce::PluginDescription&)> picked,
+    PluginBrowser (PluginCatalog& r, juce::PropertiesFile& s, std::function<void (const juce::PluginDescription&)> picked,
                    std::function<void()> cancelled)
         : rack (r), settings (s), onPick (std::move (picked)), onCancel (std::move (cancelled))
     {
@@ -126,7 +126,7 @@ public:
         if (shown.empty())
         {
             g.setFont (wingui::font (13.0f));
-            g.drawFittedText (all.isEmpty() ? juce::String::fromUTF8 ("No hi ha plugins: Configuració → Cerca plugins...")
+            g.drawFittedText (all.isEmpty() ? juce::String::fromUTF8 ("No hi ha plugins: Motor → Cerca plugins...")
                                             : juce::String::fromUTF8 ("Cap plugin no hi coincideix."),
                               plugins.getBounds().reduced (16), juce::Justification::centredTop, 2);
         }
@@ -368,7 +368,7 @@ private:
         void selectedRowsChanged (int) override { owner->addBtn.setEnabled (owner->plugins.getSelectedRow() >= 0); }
     };
 
-    PluginRack& rack;
+    PluginCatalog& rack;
     juce::PropertiesFile& settings;
     std::function<void (const juce::PluginDescription&)> onPick;
     std::function<void()> onCancel;
@@ -395,7 +395,7 @@ private:
 class PluginBrowserWindow : public juce::DocumentWindow
 {
 public:
-    PluginBrowserWindow (const juce::String& title, PluginRack& r, juce::PropertiesFile& s,
+    PluginBrowserWindow (const juce::String& title, PluginCatalog& r, juce::PropertiesFile& s,
                          std::function<void (const juce::PluginDescription&)> picked, std::function<void()> closed)
         : juce::DocumentWindow (title, wingui::bg, juce::DocumentWindow::closeButton), onClosed (std::move (closed))
     {

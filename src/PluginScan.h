@@ -1,4 +1,4 @@
-// PluginScan.h - La cerca de plugins (Configuració → Cerca plugins...), dient per on va.
+// PluginScan.h - La cerca de plugins (Motor → Cerca plugins...: la finestra del motor), dient per on va.
 //
 // Es fa al fil de missatges, un fitxer cada vegada (com al FxProbe de M32Emu): els plugins de Waves (les WaveShell en
 // VST3) es pengen si s'obren des d'un altre fil. Entre fitxer i fitxer la finestra respon (Atura, el registre); mentre

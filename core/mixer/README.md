@@ -7,6 +7,7 @@ Sense JUCE: es prova amb `mixer_tests` (des de `tests/`). Fa servir el nucli cop
 |---|---|
 | `MixerState.h` | L'estat que fa servir el motor: `StripCfg` (una tira), `SendCfg`, `OutCfg`, `MixState`; `InsertProcessor` (la interfície dels plugins, que allotja l'app) |
 | `MixerModel.h` | El xou en JSON (`.clmix`) i els canvis: crear i esborrar tires, valors per camí (`"gate/thr"`, `"eq/bands/2/g"`, `"sends/0/lvl"`), envios sense bucles (`canSend`), sortides físiques, `state()` |
+| `Sync.h` | Un motor, diversos controls: cada control té una còpia del xou (un altre `Model`) i es passen els canvis (ops), no el xou sencer: `diff` / `apply`, `Mirror`, `Hub` (el motor) i `Control` (un control) |
 | `MixerEngine.h` | El so: el pla (ordre i nivells del graf, retards), el processat de cada tira i el pas del pla al fil d'àudio |
 | `TaskPool.h` | Reparteix les tires d'un nivell entre fils (els nuclis), sense memòria nova ni bloquejos al fil d'àudio |
 | `FxInsert.h` | Els efectes de Console Lab com a inserts: `FxInsert` (una `fxkit::Unit` com a `InsertProcessor`) i `FxRack` (per uid) |
@@ -158,7 +159,7 @@ deixa alineada amb la que arriba més tard (com les sortides: `tapT`), i un buff
 d'àudio les passa a un `Engine::RecordSink` (`record (k, L, R, n)`; `R` nullptr si la presa és mono: una tira mono
 abans del fader). `setRecordSink` (fil de missatges) canvia el sink i espera que el fil d'àudio hagi acabat el tros
 (`sinkBusy`): quan torna, el sink vell ja no rep res (la prova ho fa 300 vegades mentre sona; net amb TSan). L'app hi
-posa `Session::Recorder`: un `AudioFormatWriter::ThreadedWriter` (WAV) per font, que escriu al disc des d'un altre fil.
+posa `motor::Session::Recorder` (`src/MotorSession.h`): un `AudioFormatWriter::ThreadedWriter` (WAV) per font, que escriu al disc des d'un altre fil.
 
 ## Latència
 
@@ -227,10 +228,46 @@ tira, apagat).
   Mesurat (96 kHz / 64, una escena de 22 tires amb 4 plugins): el pitjor bloc passa de 50-230 % (8 fils normals) a
   30-45 %.
 
+## Un motor, diversos controls (Sync.h)
+
+El so és a l'app del motor i la interfície a l'app del control (`src/`): el motor té el xou de debò i cada control en
+té una còpia (un altre `Model`), que les pàgines llegeixen i escriuen com sempre. Es passen els **canvis**:
+
+- **Una op** és un vector JSON: `[ "s", camí, valor ]` (posa), `[ "d", camí ]` (treu la clau), `[ "a", camí, on,
+  quants, [nous] ]` (a un vector: treu i posa elements) i `[ "o", camí, clau, [ordre], [nous], [trets] ]` (a un vector
+  amb clau). El camí: claus, posicions i elements per la clau (`"#id:12"`); el primer segment diu l'arbre: `"r"` (el xou,
+  `Model::tree()`), `"s"` (les escenes, `show()`), `"solos"` (els solos, sencers) o `"t"` (l'estat del motor: `Tree`).
+- **Vectors amb clau:** els d'objectes que tenen, tots, un valor diferent a `id` (les tires), `uid` (els inserts), `to`
+  (els envios) o `phys` (les sortides). Es diuen per la clau, no per la posició: si dos controls n'afegeixen o en treuen
+  alhora, cadascun toca el seu. L'`"o"` porta els nous sencers i els trets; un element que algú ha posat mentrestant es
+  queda on era, i un que algú ha tret no torna.
+- **`diff (a, b, arbre)`** recorre els dos arbres (sense memòria nova pel camí: punters) i fa les ops; **`apply`** les
+  aplica. Moure un fader: ~40 bytes; comparar un xou de 144 tires i 20 escenes, ~0,15 ms (les escenes, només si
+  `showVersion` ha canviat).
+- **`Mirror`**: el model i la base (el que ja sap l'altre costat). `take()` treu els canvis (l'arrel si `version()` ha
+  canviat; `force`, també els que no compten: l'estat dels plugins), `applyOp` / `settle` hi posen els de l'altre costat
+  (`Model::remoteChanged`, `setSoloed`). `full()` / `setFull()`: el xou sencer.
+- **`Hub`** (el motor) mana: aplica les ops de cada control en l'ordre que arriben i les reenvia als altres; al que les
+  ha enviat li diu fins on (ack). Els canvis del motor (una escena, desfer, l'estat dels plugins) surten del seu
+  `local()`. Si els solos que arriben porten una tira que ja no hi és, els torna a dir a tothom (sense).
+- **`Control`** aplica de seguida el que fa i ho envia (`outgoing`). A part guarda el que el motor ja ha confirmat (el
+  que arriba del motor i les seves ops quan arriba l'ack). Si arriba un canvi d'un altre mentre té ops per confirmar,
+  el model es refà: el confirmat i, a sobre, les seves ops en ordre (el que farà el motor quan les rebi). Així tots
+  acaben exactament igual que el motor, també amb canvis d'estructura alhora.
+- `digest()`: un resum del xou (sense l'ordre de les claus), per comparar dos costats.
+
+Al `Model`: `tree()` (l'arrel, per escriure-hi el que arriba), `remoteChanged (escenes)`, `setSoloed`, `soloVersion()`
+i `showVersion()` (puja amb `touchShow`, `load` i `newScene`).
+
+Proves: "Un motor, diversos controls (Sync.h)": 400 canvis a l'atzar (tires noves, esborrades i mogudes, EQ, envios,
+inserts, escenes, solos) passats per text a un altre model; un motor i dos controls, 3.000 passos canviant tots tres
+alhora (també el mateix fader) amb els missatges en camí: acaben igual; el mateix valor des de dos controls (guanya
+l'últim al motor). La resta (la xarxa, les ordres, els mesuradors) és a `"Console Lab Mixer" --link-test`.
+
 ## Desfer
 
 `snapshot()` torna el xou sencer en JSON compacte, menys les escenes, i `restore (text)` hi torna (com `load`, però es
-queden els solos de les tires que encara hi són i les escenes d'ara). La història és de l'app (`Session`: `undo`, `redo`, `watchHistory`): cada pas
+queden els solos de les tires que encara hi són i les escenes d'ara). La història és del motor (`motor::Session`: `undo`, `redo`, `watchHistory`; els controls la demanen): cada pas
 és una foto, i els canvis seguits en fan un de sol (es tanca quan fa 0,4 s que no canvia res i no hi ha cap botó del
 ratolí premut). Un plugin tret guarda el seu últim estat (`PluginRack::closedStates`) perquè desfer el torni igual.
 
@@ -329,12 +366,12 @@ taula, amb l'estat dels plugins). Canviar-les compta com a canvi (`touchShow`: e
   mòduls de totes les tires: `globalSafeMods`, `setGlobalSafeMods`) i `"outs"`, `"mon"`, `"rec"` (`globalSafe`,
   `setGlobalSafe`). `safeOf (id)`: els de la tira i els de totes. Una foto no els canvia mai.
 - **Timecode**: `cueAt (model, escena, hora, totXou)` torna la part amb l'hora més alta que no passa de l'hora (per
-  `Time::key()`: no depèn de la freqüència); `"chase": "song"` només mira l'escena d'ara. L'app (`Session::pollCues`)
+  `Time::key()`: no depèn de la freqüència); `"chase": "song"` només mira l'escena d'ara. El motor (`motor::Session::pollCues`)
   la crida quan canvia (no cada fotograma): així una part cridada a mà mana fins que el timecode arriba a una altra.
 - **Ordre**: `sortByTc (model, posicions)` ordena per l'hora les parts de cada escena i, amb `"chase": "show"`, les
   escenes (per la primera hora). Ordre estable; les que no tenen hora van enganxades a la d'abans (les del principi, al
   principi). Les posicions que se li donen (l'actual, la triada, la del timecode) segueixen el seu element. L'app hi
-  passa en acabar d'escriure una hora, amb ▲ ▼, en canviar on mira el timecode i en obrir un xou (`Session::sortCues`).
+  passa en acabar d'escriure una hora, amb ▲ ▼, en canviar on mira el timecode i en obrir un xou (`motor::Session::sortCues`).
 - `next` / `prev` (GO i ANTERIOR, passant de cançó), `songForProgram` (el Program Change: primer el número posat,
   després la posició), `cue ("3.2")` (el MSC).
 

@@ -8,6 +8,7 @@
 #include "proq3_dyn_refs.h"                 // i amb bandes dinàmiques (tools/proq3/dinamica.py)
 #include "mixer/FxInsert.h"
 #include "mixer/Scenes.h"
+#include "mixer/Sync.h"
 #include "../ui/AudioBlockLoad.h"      // els talls que se senten (el mesurador de CPU)
 #include "../fxkit/dyn/spltd/spl_transient_designer.cpp"   // l'original del David (per comparar SplTdCircuit)
 #include <chrono>
@@ -2103,6 +2104,160 @@ int main()
         CHECK (b.audible == 2, "en tornar a començar no és un tall");
         b.clearTalls();
         CHECK (b.audible == 0 && b.small == 0 && b.maxLost == 0, "clic: a zero");
+    }
+
+    std::printf ("--- Un motor, diversos controls (Sync.h) ---\n");
+    {
+        using sync::JValue;
+        // Canvis a l'atzar d'un model (els que fa la interfície)
+        auto randomEdit = [] (Model& m, std::mt19937& r, bool structure)
+        {
+            const auto ids = m.stripIds();
+            const int id = ids[(size_t) (r() % ids.size())];
+            const int what = (int) (r() % (structure ? 16 : 6));
+            switch (what)
+            {
+                case 0: m.setNum (id, "fdr", -60.0 + (double) (r() % 700) / 10.0); break;
+                case 1: m.setFlag (id, "mute", r() % 2 == 0); break;
+                case 2: m.setNum (id, "pan", (double) (r() % 200) - 100.0); break;
+                case 3: m.setText (id, "name", "T" + std::to_string (r() % 1000)); break;
+                case 4: if (m.eqBandCount (id) > 0) m.setNum (id, "eq/bands/" + std::to_string (r() % (unsigned) m.eqBandCount (id)) + "/g", (double) (r() % 24) - 12.0); break;
+                case 5: m.setSolo (id, r() % 2 == 0); break;
+                case 6: m.addStrip (r() % 2 ? Kind::Channel : Kind::Bus, r() % 2 == 0); break;
+                case 7: if (ids.size() > 4 && m.kind (id) != Kind::Main) m.removeStrip (id); break;
+                case 8: m.moveStrip (id, (int) (r() % ids.size())); break;
+                case 9: if (m.eqBandCount (id) < 6) m.addEqBand (id, 0, 100.0 * (1 + r() % 50), 3.0, 1.0); break;
+                case 10: if (m.eqBandCount (id) > 0) m.removeEqBand (id, 0); break;
+                case 11: { const int to = ids[(size_t) (r() % ids.size())]; if (m.canSend (id, to)) m.addSend (id, to); else m.removeSend (id, to); break; }
+                case 12: m.addFxInsert (id, Model::freshUid(), "HALL"); break;
+                case 13: if (m.insertCount (id) > 0) m.removeInsert (id, 0); break;
+                case 14: m.setDynModel (id, "dyn", r() % 2 ? "COMP" : "LA2A"); break;
+                case 15: m.setNum (kMonitorId, "lvl", -(double) (r() % 30)); break;
+            }
+        };
+        auto sameShow = [] (const Model& a, const Model& b) { return sync::same (a.picture(), b.picture()) && sync::same (a.show(), b.show()) && a.soloed() == b.soloed(); };
+
+        // D'un model a un altre amb les ops (i per text, com per la xarxa)
+        {
+            Model a, b;
+            a.newScene (16); b.load (a.save());
+            sync::Mirror ma (a);
+            std::mt19937 r (7);
+            bool ok = true; size_t faderBytes = 0;
+            for (int k = 0; k < 400 && ok; ++k)
+            {
+                randomEdit (a, r, true);
+                if (k % 37 == 0) { mixer::scenes::addSong (a, "E" + std::to_string (k), "P1"); }
+                const JValue ops = ma.take();
+                JValue back;
+                ok = sync::read (sync::write (ops), back);
+                sync::Mirror mb (b);
+                for (const auto& o : back.items) ok = ok && mb.applyOp (o);
+                mb.settle();
+                ok = ok && sameShow (a, b);
+            }
+            CHECK (ok && sync::digest (a) == sync::digest (b), "400 canvis a l'atzar (tires noves, esborrades i mogudes, EQ, envios, inserts, escenes, solos): l'altre model queda igual");
+            const int ch = a.stripIds().back();
+            a.setNum (ch, "fdr", -3.5);
+            faderBytes = sync::write (ma.take()).size();
+            CHECK (faderBytes < 80, "moure un fader: %d bytes", (int) faderBytes);
+            Model c; c.newScene (4);
+            sync::Mirror mc (c);
+            mc.setFull (sync::Mirror (a).full());
+            CHECK (sameShow (a, c) && sync::digest (a) == sync::digest (c), "el xou sencer (un control que arriba)");
+        }
+
+        // Un motor i dos controls: cada un canvia coses (a vegades el mateix fader) mentre els missatges van i vénen
+        {
+            Model srv; srv.newScene (12);
+            Model cm[2];
+            sync::Hub hub (srv);
+            std::vector<std::unique_ptr<sync::Control>> ctl;
+            for (auto& m : cm) { m.newScene (2); ctl.push_back (std::make_unique<sync::Control> (m)); }
+            std::deque<std::string> up[2], down[2];                         // control -> motor, motor -> control
+            auto msg = [] (const char* t, JValue v) { JValue o = sync::object(); o.members.emplace_back ("t", sync::text (t)); o.members.emplace_back ("v", std::move (v)); return sync::write (o); };
+            for (int c = 0; c < 2; ++c) down[c].push_back (msg ("full", hub.full()));
+            auto flush = [&] (int c) { JValue o = ctl[(size_t) c]->outgoing(); if (o.type != JValue::Null) up[c].push_back (sync::write (o)); };
+            auto serverLocal = [&] { JValue ops = hub.local(); if (! ops.items.empty()) for (auto& d : down) d.push_back (msg ("ops", ops)); };
+            auto serverStep = [&] (int c)
+            {
+                if (up[c].empty()) return;
+                JValue m; sync::read (up[c].front(), m); up[c].pop_front();
+                serverLocal();
+                hub.fromControl (*m.child ("ops"));
+                down[1 - c].push_back (msg ("ops", *m.child ("ops")));
+                down[c].push_back (msg ("ack", *m.child ("seq")));
+            };
+            auto clientStep = [&] (int c)
+            {
+                if (down[c].empty()) return;
+                flush (c);
+                JValue m; sync::read (down[c].front(), m); down[c].pop_front();
+                const std::string t = m.child ("t")->str();
+                if (t == "full") ctl[(size_t) c]->full (*m.child ("v"), 0);
+                else if (t == "ops") ctl[(size_t) c]->incoming (*m.child ("v"));
+                else ctl[(size_t) c]->acked ((uint32_t) m.child ("v")->number());
+            };
+            for (int c = 0; c < 2; ++c) clientStep (c);
+            std::mt19937 r (11);
+            const int fdrId = srv.stripIds()[3];
+            for (int k = 0; k < 3000; ++k)
+            {
+                const int c = (int) (r() % 2);
+                switch (r() % 8)
+                {
+                    case 0: case 1: randomEdit (cm[c], r, r() % 4 == 0); flush (c); break;
+                    case 2: cm[c].setNum (fdrId, "fdr", (double) (r() % 100) - 90.0); flush (c); break;   // (el mateix fader, des dels dos)
+                    case 3: randomEdit (srv, r, false); break;                                          // (el motor: una escena, el MIDI...)
+                    case 4: case 5: serverStep (c); break;
+                    default: clientStep (c); break;
+                }
+                if (k % 500 == 0) serverLocal();
+            }
+            // tot el que queda, fins que no hi hagi res en camí
+            for (int round = 0; round < 1000; ++round)
+            {
+                serverLocal();
+                for (int c = 0; c < 2; ++c) { flush (c); while (! up[c].empty()) serverStep (c); }
+                for (int c = 0; c < 2; ++c) while (! down[c].empty()) clientStep (c);
+                if (up[0].empty() && up[1].empty() && down[0].empty() && down[1].empty()) break;
+            }
+            const bool same0 = sameShow (srv, cm[0]), same1 = sameShow (srv, cm[1]);
+            CHECK (same0 && same1 && ! ctl[0]->waiting() && ! ctl[1]->waiting(),
+                   "3000 passos (dos controls i el motor canviant alhora, també el mateix fader): els dos controls acaben igual que el motor (%d tires)", (int) srv.stripIds().size());
+        }
+
+        // El mateix valor des de dos controls a la vegada: guanya el que arriba l'últim al motor, a tots
+        {
+            Model srv; srv.newScene (2);
+            Model a, b; a.load (srv.save()); b.load (srv.save());
+            sync::Hub hub (srv);
+            sync::Control ca (a), cb (b);
+            ca.full (hub.full(), 0); cb.full (hub.full(), 0);
+            const int ch = srv.stripIds()[1];
+            a.setNum (ch, "fdr", -10); b.setNum (ch, "fdr", -20);
+            JValue ma = ca.outgoing(), mb = cb.outgoing();
+            hub.local(); hub.fromControl (*ma.child ("ops"));             // (arriba la d'A)
+            hub.local(); hub.fromControl (*mb.child ("ops"));             // (i després la de B)
+            cb.incoming (*ma.child ("ops"));                              // B rep la d'A abans de l'ack de la seva: no la posa
+            CHECK (b.getNum (ch, "fdr") == -20, "un control no es mou amb el que arriba d'un altre mentre el seu encara no és confirmat");
+            cb.acked (1);
+            ca.acked (1); ca.incoming (*mb.child ("ops"));                // (A rep el seu ack i després la de B, com ho envia el motor)
+            CHECK (srv.getNum (ch, "fdr") == -20 && a.getNum (ch, "fdr") == -20 && b.getNum (ch, "fdr") == -20, "tots acaben amb el de B (l'últim al motor)");
+        }
+
+        // Rendiment (informatiu): un fader en un xou de 128 canals amb 16 busos i una escena
+        {
+            Model m; m.newScene (128);
+            for (int k = 0; k < 16; ++k) m.addStrip (Kind::Bus, true);
+            for (int k = 0; k < 20; ++k) mixer::scenes::addSong (m, "E", "P");
+            sync::Mirror mm (m);
+            const int ch = m.stripIds()[5];
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int k = 0; k < 200; ++k) { m.setNum (ch, "fdr", -(double) (k % 50)); mm.take(); }
+            const double us = std::chrono::duration<double, std::micro> (std::chrono::steady_clock::now() - t0).count() / 200.0;
+            std::printf ("       moure un fader amb 144 tires i 20 escenes: %.0f us per canvi (comparar i fer les ops)\n", us);
+        }
     }
 
     std::printf ("--- Rendiment (informatiu) ---\n");

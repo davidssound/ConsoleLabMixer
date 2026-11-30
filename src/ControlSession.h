@@ -1,0 +1,769 @@
+// ControlSession.h - La sessió d'un control (l'app Console Lab Mixer): una còpia del xou que la interfície llegeix i
+// canvia com sempre (Sync.h), i el motor (l'app Console Lab Mixer Motor) a l'altra banda de la xarxa (Link.h,
+// MotorServer.h).
+//
+//  - El model és una còpia: les pàgines el llegeixen i l'escriuen directament. Els canvis surten sols (changed(), i el
+//    temporitzador 60 vegades per segon si la versió ha canviat) i el que arriba del motor (d'un altre control, d'una
+//    escena, del desfer...) s'hi aplica.
+//  - Els mesuradors, la latència, l'RTA, l'escena d'ara, el timecode, el MIDI, la gravació, la CPU i la llista de
+//    plugins arriben del motor (l'estat "t" i els blocs binaris). engine i rack fan la mateixa cara que el Motor i el
+//    PluginRack d'abans.
+//  - Les ordres (cridar una escena, gravar, desfer, obrir un xou...) van al motor i s'espera la resposta (call): quan
+//    torna, els canvis que ha fet ja hi són.
+//  - Els fitxers (obrir, desar, plantilles, recents) són d'aquest ordinador: el xou va en text al motor, i el motor diu
+//    on es va desar per últim cop (si el fitxer és aquí, Desa hi escriu).
+//  - La connexió: al motor que es va fer servir l'última vegada (per defecte, aquest Mac). Si es talla, s'hi torna a
+//    connectar sol. Si és aquest Mac i no hi ha cap motor, l'engega (Console Lab Mixer Motor.app).
+#pragma once
+#include <juce_audio_processors/juce_audio_processors.h>
+#include "Link.h"
+#include "PluginRack.h"                                 // PluginCatalog, fieldsFor
+#include "mixer/MixerEngine.h"                          // Engine::Meters
+#include "mixer/Scenes.h"
+#include "mixer/Timecode.h"
+
+namespace control
+{
+inline juce::String U (const char* s) { return juce::String::fromUTF8 (s); }
+inline juce::String S (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
+using wing::JValue;
+
+class Session;
+
+// ---- El motor, vist des del control: mesuradors, latència, RTA ------------------------------------------------------
+class EngineView
+{
+public:
+    explicit EngineView (Session& s) : ses (s) {}
+    using Meters = mixer::Engine::Meters;
+    std::shared_ptr<Meters> meters (int id) const { auto it = strips.find (id); return it != strips.end() ? it->second : nullptr; }
+    Meters& monitorMeters() { return mon; }
+    int latency() const { return lat; }
+    int stripLatency (int id) const { auto it = stripLat.find (id); return it != stripLat.end() ? it->second : 0; }
+    double sampleRate() const { return fs; }
+    void setRta (int id, bool postEq);
+    bool rtaSpectrum (std::vector<float>& db, int bands)
+    {
+        wantBands = bands;
+        if (! rtaFresh) return false;
+        rtaFresh = false;
+        db = rtaLast;
+        db.resize ((size_t) bands, -120.0f);
+        return true;
+    }
+
+    // (la sessió) un bloc de mesuradors
+    void readMeters (const juce::MemoryBlock& b)
+    {
+        juce::MemoryInputStream s (b, false);
+        s.readByte();
+        const int n = s.readInt();
+        auto peak = [] (std::atomic<float>& a, float v) { if (v > a.load (std::memory_order_relaxed)) a.store (v, std::memory_order_relaxed); };
+        for (int k = 0; k < n && ! s.isExhausted(); ++k)
+        {
+            const int id = s.readInt();
+            auto& m = strips[id];
+            if (m == nullptr) m = std::make_shared<Meters>();
+            float v[6];
+            for (auto& x : v) x = s.readFloat();
+            peak (m->inL, v[0]); peak (m->inR, v[1]); peak (m->postL, v[2]); peak (m->postR, v[3]);
+            m->gateGr.store (v[4], std::memory_order_relaxed);
+            peak (m->dynGr, v[5]);
+            const int bands = (int) (juce::uint8) s.readByte();
+            for (int i = 0; i < (int) m->eqDyn.size(); ++i) m->eqDyn[(size_t) i].store (i < bands ? s.readFloat() : 0.0f, std::memory_order_relaxed);
+            for (int i = (int) m->eqDyn.size(); i < bands; ++i) s.readFloat();
+        }
+        peak (mon.postL, s.readFloat());
+        peak (mon.postR, s.readFloat());
+    }
+    void readRta (const juce::MemoryBlock& b)
+    {
+        juce::MemoryInputStream s (b, false);
+        s.readByte();
+        rtaLast.clear();
+        while (! s.isExhausted()) rtaLast.push_back (s.readFloat());
+        rtaFresh = true;
+    }
+    void forgetStrips (const std::vector<int>& alive)
+    {
+        for (auto it = strips.begin(); it != strips.end();)
+            it = std::find (alive.begin(), alive.end(), it->first) == alive.end() ? strips.erase (it) : std::next (it);
+    }
+
+    int lat = 0;
+    double fs = 48000.0;
+    std::map<int, int> stripLat;
+
+private:
+    Session& ses;
+    std::map<int, std::shared_ptr<Meters>> strips;
+    Meters mon;
+    std::vector<float> rtaLast;
+    bool rtaFresh = false;
+    int wantBands = 100, rtaId = -2;
+    bool rtaPost = true;
+};
+
+// ---- Els plugins, vistos des del control: la llista del motor, i on són ---------------------------------------------
+class RackView : public PluginCatalog
+{
+public:
+    explicit RackView (Session& s) : ses (s) {}
+    double sampleRate() const override;
+    double latencyMs (const juce::PluginDescription& d) const override
+    {
+        auto it = lats.find (d.createIdentifierString());
+        return it != lats.end() ? it->second : -1.0;
+    }
+    int measureLatency (const juce::PluginDescription& d) override;
+    juce::String error (const std::string& uid) const { return field (uid, "err"); }
+    juce::String note (const std::string& uid) const { return field (uid, "note"); }
+    // La latència d'un plugin obert (ms; -1: no se sap)
+    double latencyOf (const std::string& uid) const { const JValue* p = plug (uid); const JValue* l = p != nullptr ? p->child ("lat") : nullptr; return l != nullptr ? l->number() : -1.0; }
+    void openEditor (const std::string& uid);
+    // L'estat dels plugins (de tot el xou, o d'una tira) al model: el motor l'hi posa i els canvis arriben abans de tornar
+    void captureStates (mixer::Model&, int only = -1);
+    static std::vector<std::pair<std::string, std::string>> fieldsFor (const juce::PluginDescription& d) { return PluginRack::fieldsFor (d); }
+
+    // (la sessió) la llista del motor
+    void setList (const JValue& v)
+    {
+        known.clear();
+        if (const JValue* x = v.child ("xml"))
+            if (auto xml = juce::parseXML (S (x->str()))) known.recreateFromXml (*xml);
+        lats.clear();
+        if (const JValue* l = v.child ("lat")) for (const auto& [k, ms] : l->members) lats[S (k)] = ms.number();
+    }
+    const JValue* status = nullptr;                  // (la sessió) l'estat del motor: "plug"
+
+private:
+    Session& ses;
+    std::map<juce::String, double> lats;
+    const JValue* plug (const std::string& uid) const
+    {
+        const JValue* p = status != nullptr ? status->child ("plug") : nullptr;
+        return p != nullptr ? p->child (uid) : nullptr;
+    }
+    juce::String field (const std::string& uid, const char* k) const { const JValue* p = plug (uid); const JValue* v = p != nullptr ? p->child (k) : nullptr; return v != nullptr ? S (v->str()) : juce::String(); }
+};
+
+// ---- La sessió ------------------------------------------------------------------------------------------------------
+class Session : private juce::Timer
+{
+public:
+    // shot: les captures i les proves (sense desar res de l'app). own: una configuració a part
+    explicit Session (bool shotMode = false, const juce::File& own = {}) : engine (*this), shot (shotMode)
+    {
+        juce::PropertiesFile::Options opt;
+        opt.applicationName = "Console Lab Mixer Control"; opt.filenameSuffix = ".settings"; opt.folderName = "Console Lab Mixer";
+        opt.osxLibrarySubFolder = "Application Support";
+        settings = own != juce::File() ? std::make_unique<juce::PropertiesFile> (own, opt) : std::make_unique<juce::PropertiesFile> (opt);
+        // (la primera vegada: el que la interfície tenia a la configuració d'abans, la de l'app sencera)
+        if (own == juce::File() && ! settings->getFile().existsAsFile())
+        {
+            juce::PropertiesFile::Options old = opt;
+            old.applicationName = "Console Lab Mixer";
+            juce::PropertiesFile prev (old);
+            for (const auto& k : prev.getAllProperties().getAllKeys()) settings->setValue (k, prev.getValue (k));
+        }
+        rack = std::make_unique<RackView> (*this);
+        rack->status = &status.now;
+        model.newScene (0);
+        sync = std::make_unique<mixer::sync::Control> (model);
+        startTimerHz (60);
+    }
+    ~Session() override
+    {
+        stopTimer();
+        closing = true;
+        *alive = false;
+        if (pipe != nullptr) flushOps();
+        pipe = nullptr;
+    }
+
+    // ---- La connexió ------------------------------------------------------------------------------------------
+    // Al motor d'aquesta adreça ("" o "127.0.0.1": aquest Mac). Torna de seguida; onConnection avisa
+    void connectTo (const juce::String& host, int port = clink::kPort)
+    {
+        motorHost = host.isEmpty() ? juce::String ("127.0.0.1") : host;
+        motorPort = port;
+        if (! shot) { settings->setValue ("motorHost", motorHost); settings->setValue ("motorPort", motorPort); }
+        dropPipe();
+        tryConnect();
+    }
+    // (les captures i les proves: un motor dins de la mateixa app) Es connecta ara mateix i espera el xou; pump fa
+    // córrer el motor mentre s'espera (són al mateix fil)
+    std::function<void()> pumpLocal;
+    bool connectNow (const juce::String& host, int port, std::function<void()> pump, int timeoutMs = 5000)
+    {
+        autoLaunch = false;
+        motorHost = host; motorPort = port; pumpLocal = std::move (pump);
+        dropPipe();
+        auto p = std::make_unique<clink::Pipe>();
+        p->onReceive = [this] { drain(); };
+        if (! p->connectToSocket (host, port, 1500)) return false;
+        pipe = std::move (p);
+        auto m = clink::msg ("hello");
+        clink::put (m, "name", mixer::sync::text ("prova"));
+        clink::put (m, "proto", mixer::sync::number (clink::kProto));
+        pipe->post (m);
+        const double until = juce::Time::getMillisecondCounterHiRes() + timeoutMs;
+        while (! ready && juce::Time::getMillisecondCounterHiRes() < until) pumpOnce (20);
+        return ready;
+    }
+    // (les proves) el que hagi arribat, ara (amb el motor de dins, també el fa córrer)
+    void pumpOnce (int waitMs = 0)
+    {
+        if (pumpLocal) pumpLocal();
+        juce::MemoryBlock b;
+        if (pipe != nullptr && pipe->waitNext (b, waitMs)) handle (b, nullptr, -1);
+        while (pipe != nullptr && pipe->next (b)) handle (b, nullptr, -1);
+    }
+    // La llista de plugins del motor, ara
+    void fetchPlugins() { wantList = false; rack->setList (call ("plugins", {}, 20000)); }
+    void connectToLast() { connectTo (settings->getValue ("motorHost", "127.0.0.1"), settings->getIntValue ("motorPort", clink::kPort)); }
+    bool isLocalMotor() const { return motorHost == "127.0.0.1" || motorHost == "localhost" || motorHost == juce::IPAddress::getLocalAddress().toString(); }
+    bool connected() const { return ready; }
+    juce::String motorName() const { return motorTitle.isNotEmpty() ? motorTitle : motorHost; }
+    juce::String host() const { return motorHost; }
+    int port() const { return motorPort; }
+    juce::String lastError;                          // per què no s'ha pogut connectar (o el motor no ens vol)
+    std::function<void()> onConnection;              // s'ha connectat (connected()) o s'ha tallat
+    bool autoLaunch = true;                          // si és aquest Mac i no hi ha motor, engegar-lo
+    // Els motors que s'anuncien a la xarxa (nom, adreça, port)
+    struct Found { juce::String name, host; int port; };
+    std::vector<Found> found() const
+    {
+        std::vector<Found> v;
+        if (discovery != nullptr)
+            for (const auto& s : discovery->getServices()) v.push_back ({ s.description, s.address.toString(), s.port });
+        return v;
+    }
+    void discover (bool on)
+    {
+        if (on && discovery == nullptr) discovery = std::make_unique<juce::NetworkServiceDiscovery::AvailableServiceList> (clink::kService, clink::kDiscoveryPort);
+        if (! on) discovery = nullptr;
+    }
+
+    // ---- El que la interfície fa servir (com abans) -------------------------------------------------------------
+    mixer::Model model;
+    EngineView engine;
+    std::unique_ptr<RackView> rack;
+    std::unique_ptr<juce::PropertiesFile> settings;
+    std::function<void (int, const std::string&)> openFx;   // la finestra d'un efecte (tira, uid): la posa la vista
+    std::function<void()> openScenes;                // la finestra de les escenes: la posa l'app
+    std::function<void()> onChanged;                 // la interfície es refà (estructura o valors)
+    std::function<void()> onLoad;                    // la pantalla de càrrega (load)
+    int selected = -1;                               // tira oberta a la pàgina TIRA
+    std::string copyToken;                           // l'última tira copiada en aquest xou (copyStripToClipboard)
+
+    void changed() { flushOps(); if (onChanged) onChanged(); }
+    void select (int id) { selected = id; changed(); }
+    bool isShot() const { return shot; }
+
+    // Visualització -> Sense gràfics (de l'app, no del xou)
+    bool noGraphs() const { return shot ? shotNoGraphs : settings->getBoolValue ("noGraphs", false); }
+    void setNoGraphs (bool v)
+    {
+        if (shot) shotNoGraphs = v;
+        else { settings->setValue ("noGraphs", v); settings->saveIfNeeded(); }
+        changed();
+    }
+    bool shotNoGraphs = false;
+
+    int numIns() const { return physIns; }
+    int numOuts() const { return physOuts; }
+    int inChoices() const
+    {
+        int n = std::max (2, numIns());
+        for (int id : model.stripIds()) n = std::max (n, 1 + (int) std::max (model.getNum (id, "in/l", -1), model.getNum (id, "in/r", -1)));
+        return n;
+    }
+    int outChoices() const
+    {
+        int n = std::max (2, numOuts());
+        for (const auto& o : model.outs()) n = std::max (n, o.phys + 1);
+        return n;
+    }
+    double sampleRate() const { return rate; }
+
+    // ---- L'estat del motor (es posa al dia sol) ---------------------------------------------------------------------
+    int cueSong = -1, cueSub = -1, stepSeq = 0;
+    mixer::tc::Time tcNow;
+    int tcSource = 0;
+    juce::String lastMidi;
+    double lastMidiMs = 0.0;
+    bool recording = false;
+    juce::File recTake;
+    juce::Time recStarted;
+    struct { std::atomic<int> drops { 0 }; } recorder;
+    bool unsaved = false;
+    struct Load { bool on = false; int done = 0, total = 0; juce::String what; };
+    Load load;
+    // la CPU i els talls del motor (CpuMeter)
+    struct Cpu { float audio = 0, buffer = 0; int talls = 0, lastLost = 0, maxLost = 0, small = 0, xruns = -1; bool combined = false; };
+    Cpu cpu;
+    // la targeta (LatencyBar): -1 sense targeta
+    double cardInMs = -1.0, cardOutMs = -1.0, cardBufMs = 0.0;
+    juce::String cardName;
+    int controlsConnected = 0;
+    const JValue& motorStatus() const { return status.now; }
+
+    // ---- Les ordres al motor ------------------------------------------------------------------------------------
+    // Escenes
+    void recallCue (int k, int j, bool = true) { call ("recall", pair (k, j)); }
+    void storeCue (int k, int j) { call ("store", pair (k, j)); }
+    int addSong() { return (int) call ("addSong").number (-1); }
+    int addPart (int k, int after) { return (int) call ("addPart", pair (k, after)).number (-1); }
+    bool sortCues (std::pair<int, int>* also = nullptr)
+    {
+        const JValue r = call ("sortCues", also != nullptr ? pair (also->first, also->second) : pair (-1, -1));
+        if (r.items.size() < 3) return false;
+        if (also != nullptr) *also = { (int) r.items[0].number(), (int) r.items[1].number() };
+        return r.items[2].boolean();
+    }
+    void go() { call ("go"); }
+    void back() { call ("back"); }
+    // (la finestra d'escenes, en moure o esborrar-ne) quina és l'actual
+    void setCue (int k, int j) { cueSong = k; cueSub = j; call ("cue", pair (k, j)); }
+    // Gravar
+    juce::String startRecording() { return S (call ("rec", boolean (true)).str()); }
+    void stopRecording() { call ("rec", boolean (false)); }
+    juce::File recFolder() const { return juce::File (statusText ("rec", "folder")); }
+    static juce::String tapLabel (int tap) { return tap == mixer::TapInput ? U ("entrada") : tap == mixer::TapPre ? U ("pre") : U ("post"); }
+    int recBits() const { return (int) statusNum ("rec", "bits", 24); }
+    void setRecFolder (const juce::File& f) { call ("recFolder", mixer::sync::text (f.getFullPathName().toStdString())); }
+    void setRecBits (int b) { call ("recBits", mixer::sync::number (b)); }
+    // Timecode i MIDI
+    bool tcRunning() const { return statusFlag ("tc", "run"); }
+    bool tcFollow() const { return statusFlag ("tc", "follow"); }
+    void setTcFollow (bool on) { call ("tcFollow", boolean (on)); }
+    int ltcInput() const { return (int) statusNum ("tc", "ltcIn", -1); }
+    void setLtcInput (int k) { call ("ltcIn", mixer::sync::number (k)); }
+    juce::String midiInput() const { return statusText ("midi", "in"); }
+    void setMidiInput (const juce::String& id) { call ("midiIn", mixer::sync::text (id.toStdString())); }
+    int midiChannel() const { return (int) statusNum ("midi", "ch", 0); }
+    void setMidiChannel (int ch) { call ("midiCh", mixer::sync::number (ch)); }
+    bool pcOn() const { return statusFlag ("midi", "pc"); }
+    void setPcOn (bool on) { call ("pc", boolean (on)); }
+    bool mscOn() const { return statusFlag ("midi", "msc"); }
+    void setMscOn (bool on) { call ("msc", boolean (on)); }
+    int midiOpen() const { return (int) statusNum ("midi", "open", 0); }
+    // Els dispositius MIDI del motor (identificador, nom)
+    std::vector<std::pair<juce::String, juce::String>> midiDevices()
+    {
+        std::vector<std::pair<juce::String, juce::String>> v;
+        for (const auto& d : call ("midiDevices").items) v.push_back ({ S (Model::text (&d, "id")), S (Model::text (&d, "name")) });
+        return v;
+    }
+    // Fils
+    int threadSetting() const { return (int) statusNum ("thr", "set", -1); }
+    void setThreadSetting (int n) { call ("threads", mixer::sync::number (n)); }
+    int maxThreads() const { return (int) statusNum ("thr", "max", 0); }
+    int activeThreads() const { return (int) statusNum ("thr", "active", 0); }
+    // Desfer
+    bool canUndo() const { const JValue* u = status.now.child ("undo"); return u != nullptr && u->items.size() == 2 && u->items[0].boolean(); }
+    bool canRedo() const { const JValue* u = status.now.child ("undo"); return u != nullptr && u->items.size() == 2 && u->items[1].boolean(); }
+    void undo() { call ("undo"); if (model.strip (selected) == nullptr) selected = -1; changed(); }
+    void redo() { call ("redo"); if (model.strip (selected) == nullptr) selected = -1; changed(); }
+    // Les finestres del motor (a la seva pantalla): "window", "audio", "plugins"
+    void showMotorPanel (const juce::String& which) { call ("panel", mixer::sync::text (which.toStdString())); }
+    void quitMotor() { call ("quit"); }
+    void clearTalls() { call ("clearTalls"); }
+
+    // ---- Arxiu (aquí: els fitxers d'aquest ordinador) ----------------------------------------------------------------
+    juce::File currentFile;
+    juce::String fromTemplate;
+    juce::File tplDir;                               // (les proves: una carpeta de plantilles a part)
+    juce::String sceneName() const
+    {
+        if (currentFile.existsAsFile()) return currentFile.getFileNameWithoutExtension();
+        const juce::String n = statusText ("show", "name");
+        return n.isNotEmpty() ? n : U ("xou sense desar");
+    }
+    bool hasUnsaved() const { flushOpsConst(); return unsaved; }
+    void newScene() { call ("new"); selected = -1; currentFile = juce::File(); fromTemplate.clear(); copyToken.clear(); changed(); }
+    bool open (const juce::File& f)
+    {
+        if (isTemplate (f)) return openTemplate (f);
+        if (! loadFile (f, {})) return false;
+        currentFile = f; fromTemplate.clear();
+        addRecent (f);
+        return true;
+    }
+    static constexpr const char* kTemplateExt = ".clmtpl";
+    static bool isTemplate (const juce::File& f) { return f.hasFileExtension (kTemplateExt); }
+    juce::File templatesDir() const
+    {
+        if (tplDir.getFullPathName().isNotEmpty()) return tplDir;
+        return juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("Console Lab Mixer").getChildFile ("Plantilles");
+    }
+    juce::Array<juce::File> templates() const
+    {
+        auto list = templatesDir().findChildFiles (juce::File::findFiles, false, juce::String ("*") + kTemplateExt);
+        std::sort (list.begin(), list.end(), [] (const juce::File& a, const juce::File& b)
+                   { return a.getFileNameWithoutExtension().compareNatural (b.getFileNameWithoutExtension()) < 0; });
+        return list;
+    }
+    juce::File templateFile (const juce::String& name) const { return templatesDir().getChildFile (juce::File::createLegalFileName (name.trim()) + kTemplateExt); }
+    bool saveTemplate (const juce::String& name)
+    {
+        const juce::File f = templateFile (name);
+        if (name.trim().isEmpty() || ! templatesDir().createDirectory()) return false;
+        rack->captureStates (model);
+        return f.replaceWithText (S (model.save()), false, false, "\n");
+    }
+    bool openTemplate (const juce::File& f)
+    {
+        if (! loadFile (f, f.getFileNameWithoutExtension())) return false;
+        currentFile = juce::File(); fromTemplate = f.getFileNameWithoutExtension();
+        return true;
+    }
+    juce::StringArray recentShows() const { return juce::StringArray::fromTokens (settings->getValue ("recentShows"), "\n", ""); }
+    void addRecent (const juce::File& f)
+    {
+        if (shot) return;
+        auto list = recentShows();
+        list.removeString (f.getFullPathName());
+        list.insert (0, f.getFullPathName());
+        list.removeEmptyStrings();
+        while (list.size() > kRecentMax) list.remove (kRecentMax);
+        settings->setValue ("recentShows", list.joinIntoString ("\n"));
+        juce::RecentlyOpenedFilesList::registerRecentFileNatively (f);
+    }
+    void clearRecent() { settings->removeValue ("recentShows"); juce::RecentlyOpenedFilesList::clearRecentFilesNatively(); }
+    static constexpr int kRecentMax = 10;
+    bool saveTo (const juce::File& f)
+    {
+        rack->captureStates (model);
+        if (! f.replaceWithText (S (model.save()), false, false, "\n")) return false;
+        currentFile = f; fromTemplate.clear();
+        call ("saved", mixer::sync::text (f.getFullPathName().toStdString()));
+        addRecent (f);
+        changed();
+        return true;
+    }
+    void saveState() { if (! shot) settings->saveIfNeeded(); }
+
+    // ---- Cridar el motor ----------------------------------------------------------------------------------------
+    // Una ordre i la resposta (Null si no n'hi ha, o el motor no hi és). Mentre s'espera, el que arriba s'aplica.
+    JValue call (const char* fn, JValue a = {}, int timeoutMs = 8000)
+    {
+        if (pipe == nullptr || ! ready) return {};
+        flushOps();
+        auto m = clink::msg ("call");
+        const int id = ++callSeq;
+        clink::put (m, "id", mixer::sync::number (id));
+        clink::put (m, "fn", mixer::sync::text (fn));
+        if (a.type != JValue::Null) clink::put (m, "a", std::move (a));
+        pipe->post (m);
+        const double until = juce::Time::getMillisecondCounterHiRes() + timeoutMs;
+        while (pipe != nullptr && pipe->up.load())
+        {
+            const double left = until - juce::Time::getMillisecondCounterHiRes();
+            if (left <= 0) break;
+            if (pumpLocal) pumpLocal();
+            juce::MemoryBlock b;
+            if (! pipe->waitNext (b, pumpLocal ? 2 : (int) std::min (left, 200.0))) continue;
+            JValue r;
+            if (handle (b, &r, id)) return r;
+        }
+        return {};
+    }
+    // Una ordre sense esperar: la resposta, quan arribi, a done (fil de missatges; si es talla abans, no arriba)
+    void callLater (const char* fn, JValue a, std::function<void (const JValue&)> done)
+    {
+        if (pipe == nullptr || ! ready) return;
+        flushOps();
+        auto m = clink::msg ("call");
+        const int id = ++callSeq;
+        later[id] = std::move (done);
+        clink::put (m, "id", mixer::sync::number (id));
+        clink::put (m, "fn", mixer::sync::text (fn));
+        if (a.type != JValue::Null) clink::put (m, "a", std::move (a));
+        pipe->post (m);
+    }
+    // (el que no espera) una ordre sense resposta
+    void cast (const char* fn, JValue a = {})
+    {
+        if (pipe == nullptr || ! ready) return;
+        flushOps();
+        auto m = clink::msg ("call");
+        clink::put (m, "id", mixer::sync::number (0));
+        clink::put (m, "fn", mixer::sync::text (fn));
+        if (a.type != JValue::Null) clink::put (m, "a", std::move (a));
+        pipe->post (m);
+    }
+
+    // Els canvis del model d'aquí, cap al motor (també ho fa el temporitzador)
+    void flushOps()
+    {
+        if (pipe == nullptr || ! ready) return;
+        JValue o = sync->outgoing();
+        if (o.type == JValue::Null) return;
+        JValue m = clink::msg ("ops");
+        for (auto& kv : o.members) m.members.push_back (std::move (kv));
+        pipe->post (m);
+    }
+
+private:
+    friend class EngineView;
+    friend class RackView;
+    using Model = mixer::Model;
+    bool shot = false, closing = false, ready = false;
+    std::unique_ptr<clink::Pipe> pipe;
+    std::unique_ptr<mixer::sync::Control> sync;
+    mixer::sync::Tree status;
+    std::unique_ptr<juce::NetworkServiceDiscovery::AvailableServiceList> discovery;
+    juce::String motorHost { "127.0.0.1" }, motorTitle;
+    int motorPort = clink::kPort, callSeq = 0, physIns = 2, physOuts = 2, retryIn = 0, launchTries = 0, plugListSeen = -1, midiSeqSeen = -1;
+    double rate = 48000.0;
+    std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>> (true);
+
+    static JValue pair (int a, int b) { JValue v = mixer::sync::array(); v.items.push_back (mixer::sync::number (a)); v.items.push_back (mixer::sync::number (b)); return v; }
+    static JValue boolean (bool b) { JValue v; v.setBool (b); return v; }
+    const JValue* statusNode (const char* a, const char* b) const { const JValue* x = status.now.child (a); return x != nullptr ? x->child (b) : nullptr; }
+    juce::String statusText (const char* a, const char* b) const { const JValue* v = statusNode (a, b); return v != nullptr ? S (v->str()) : juce::String(); }
+    double statusNum (const char* a, const char* b, double def) const { const JValue* v = statusNode (a, b); return v != nullptr ? v->number (def) : def; }
+    bool statusFlag (const char* a, const char* b) const { const JValue* v = statusNode (a, b); return v != nullptr && v->boolean(); }
+    void flushOpsConst() const { const_cast<Session*> (this)->flushOps(); }
+
+    bool loadFile (const juce::File& f, const juce::String& tpl)
+    {
+        JValue a = mixer::sync::object();
+        a.members.emplace_back ("text", mixer::sync::text (f.loadFileAsString().toStdString()));
+        a.members.emplace_back ("path", mixer::sync::text (tpl.isEmpty() ? f.getFullPathName().toStdString() : std::string()));
+        a.members.emplace_back ("tpl", mixer::sync::text (tpl.toStdString()));
+        const JValue r = call ("open", std::move (a), 60000);
+        if (r.type == JValue::Null || ! r.str().empty())
+        {
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("No s'ha pogut obrir"),
+                                                    r.type == JValue::Null ? U ("El motor no respon.") : S (r.str()));
+            return false;
+        }
+        selected = -1; copyToken.clear();
+        changed();
+        return true;
+    }
+
+    // ---- La connexió ----------------------------------------------------------------------------------------
+    void dropPipe()
+    {
+        const bool was = ready;
+        ready = false;
+        later.clear();
+        // (pot ser que siguem dins d'una crida del mateix Pipe: s'esborra després)
+        if (pipe != nullptr) juce::MessageManager::callAsync ([p = std::shared_ptr<clink::Pipe> (pipe.release())] {});
+        if (was && onConnection) onConnection();
+    }
+    void tryConnect()
+    {
+        if (closing || pipe != nullptr) return;
+        auto p = std::make_unique<clink::Pipe>();
+        p->onReceive = [this] { drain(); };
+        p->onDown = [this] { lastError = U ("S'ha perdut la connexió amb el motor"); dropPipe(); retryIn = 30; };
+        // (connectar pot trigar si l'adreça no hi és: en un altre fil)
+        auto* raw = p.release();
+        const juce::String h = motorHost;
+        const int port = motorPort;
+        auto flag = alive;
+        juce::Thread::launch ([raw, h, port, flag, this]
+        {
+            const bool ok = raw->connectToSocket (h, port, 1500);
+            juce::MessageManager::callAsync ([raw, ok, flag, this]
+            {
+                std::unique_ptr<clink::Pipe> got (raw);
+                if (! flag->load()) return;
+                connecting = false;
+                if (! ok) { onFailed(); return; }
+                pipe = std::move (got);
+                auto m = clink::msg ("hello");
+                clink::put (m, "name", mixer::sync::text (juce::SystemStats::getComputerName().toStdString()));
+                clink::put (m, "proto", mixer::sync::number (clink::kProto));
+                pipe->post (m);
+            });
+        });
+        connecting = true;
+    }
+    bool connecting = false;
+    void onFailed()
+    {
+        lastError = U ("No hi ha cap motor a ") + motorHost + ":" + juce::String (motorPort);
+        retryIn = 60;                                                     // (un altre intent d'aquí a un segon)
+        if (autoLaunch && ! shot && isLocalMotor() && launchTries++ == 0) launchMotor();
+        if (onConnection) onConnection();
+    }
+public:
+    // L'app del motor (al costat d'aquesta, o a Aplicacions)
+    static juce::File motorApp()
+    {
+        const juce::File me = juce::File::getSpecialLocation (juce::File::currentApplicationFile);
+        for (const auto& f : { me.getSiblingFile ("Console Lab Mixer Motor.app"),
+                               me.getParentDirectory().getParentDirectory().getChildFile ("ConsoleLabMixerMotor_artefacts").getChildFile (me.getParentDirectory().getFileName()).getChildFile ("Console Lab Mixer Motor.app"),
+                               juce::File ("/Applications/Console Lab Mixer Motor.app") })
+            if (f.exists()) return f;
+        return {};
+    }
+    bool launchMotor()
+    {
+        const juce::File app = motorApp();
+        if (! app.exists()) { lastError = U ("No trobo l'app Console Lab Mixer Motor"); return false; }
+        return app.startAsProcess ("--hidden");                           // (sense la seva finestra: Motor → Mostra la finestra del motor)
+    }
+private:
+    // Els missatges que han arribat
+    void drain()
+    {
+        if (pipe == nullptr) return;
+        juce::MemoryBlock b;
+        while (pipe != nullptr && pipe->next (b)) handle (b, nullptr, -1);
+    }
+    // Un missatge. Si és la resposta 'wantId', la torna a *ret i diu true
+    bool handle (const juce::MemoryBlock& b, JValue* ret, int wantId)
+    {
+        if (b.getSize() < 1) return false;
+        const char kind = static_cast<const char*> (b.getData())[0];
+        if (kind == clink::MetersMsg) { engine.readMeters (b); return false; }
+        if (kind == clink::RtaMsg) { engine.readRta (b); return false; }
+        JValue m;
+        if (! clink::unpack (b, m)) return false;
+        const std::string t = clink::typeOf (m);
+        if (t == "full")
+        {
+            status.now = m.child ("st") != nullptr ? *m.child ("st") : mixer::sync::object();
+            status.reset();
+            if (const JValue* d = m.child ("doc")) sync->full (*d, (uint32_t) (m.child ("ack") != nullptr ? m.child ("ack")->number() : 0));
+            const bool was = ready;
+            ready = true;
+            launchTries = 0;
+            lastError.clear();
+            fromStatus (true);
+            if (! was && onConnection) onConnection();
+            if (onChanged) onChanged();
+        }
+        else if (t == "ops")
+        {
+            const JValue* ops = m.child ("ops");
+            if (ops == nullptr) return false;
+            flushOps();                                                   // (els d'aquí primer: Control::incoming)
+            JValue mine = mixer::sync::array();
+            bool st = false;
+            for (const auto& o : ops->items)
+                if (mixer::sync::treeOf (o) == "t") { status.applyOp (o); st = true; }
+                else mine.items.push_back (o);
+            if (! mine.items.empty()) sync->incoming (mine);
+            if (st) fromStatus (false);
+            if (! mine.items.empty())
+            {
+                if (model.strip (selected) == nullptr) selected = -1;
+                if (onChanged) onChanged();
+            }
+        }
+        else if (t == "ack") { if (const JValue* s = m.child ("seq")) sync->acked ((uint32_t) s->number()); }
+        else if (t == "ret")
+        {
+            const JValue* id = m.child ("id");
+            if (id != nullptr && (int) id->number() == wantId && ret != nullptr)
+            {
+                if (const JValue* v = m.child ("v")) *ret = *v;
+                return true;
+            }
+            if (id != nullptr)
+                if (auto it = later.find ((int) id->number()); it != later.end())
+                {
+                    auto done = std::move (it->second);
+                    later.erase (it);
+                    static const JValue none;
+                    if (done) done (m.child ("v") != nullptr ? *m.child ("v") : none);
+                }
+        }
+        else if (t == "bye")
+        {
+            lastError = m.child ("why") != nullptr ? S (m.child ("why")->str()) : U ("El motor no accepta aquest control");
+            autoLaunch = false;
+            dropPipe();
+            retryIn = 600;
+        }
+        return false;
+    }
+    // Els camps d'abans, de l'estat que ha arribat
+    void fromStatus (bool all)
+    {
+        const JValue& t = status.now;
+        if (const JValue* c = t.child ("cue"); c != nullptr && c->items.size() == 2) { cueSong = (int) c->items[0].number(); cueSub = (int) c->items[1].number(); }
+        stepSeq = (int) mixer::Model::num (&t, "step", stepSeq);
+        tcNow.h = (int) statusNum ("tc", "h", 0); tcNow.m = (int) statusNum ("tc", "m", 0); tcNow.s = (int) statusNum ("tc", "s", 0);
+        tcNow.f = (int) statusNum ("tc", "f", 0); tcNow.rate = (int) statusNum ("tc", "rate", tcNow.rate);
+        tcSource = (int) statusNum ("tc", "src", 0);
+        lastMidi = statusText ("midi", "last");
+        if (const int seq = (int) statusNum ("midi", "seq", 0); seq != midiSeqSeen) { if (midiSeqSeen >= 0 || all) lastMidiMs = juce::Time::getMillisecondCounterHiRes(); midiSeqSeen = seq; }
+        recording = statusFlag ("rec", "on");
+        recTake = juce::File (statusText ("rec", "take"));
+        recStarted = juce::Time ((juce::int64) statusNum ("rec", "start", 0));
+        recorder.drops = (int) statusNum ("rec", "drops", 0);
+        unsaved = statusFlag ("show", "unsaved");
+        // el fitxer: el que diu el motor, si és en aquest ordinador (si no, Desa demana on)
+        const juce::String path = statusText ("show", "path");
+        currentFile = path.isNotEmpty() && juce::File::isAbsolutePath (path) && juce::File (path).existsAsFile() ? juce::File (path) : juce::File();
+        fromTemplate = statusText ("show", "tpl");
+        const Load was = load;
+        load.on = statusFlag ("load", "on");
+        load.done = (int) statusNum ("load", "done", 0);
+        load.total = (int) statusNum ("load", "total", 0);
+        load.what = statusText ("load", "what");
+        rate = statusNum ("dev", "rate", rate);
+        physIns = (int) statusNum ("dev", "ins", physIns);
+        physOuts = (int) statusNum ("dev", "outs", physOuts);
+        engine.fs = statusNum ("dev", "fs", engine.fs);
+        engine.lat = (int) statusNum ("dev", "lat", 0);
+        cardName = statusText ("dev", "name");
+        cardInMs = statusNode ("dev", "inMs") != nullptr ? statusNum ("dev", "inMs", -1) : -1.0;
+        cardOutMs = statusNode ("dev", "outMs") != nullptr ? statusNum ("dev", "outMs", -1) : -1.0;
+        cardBufMs = statusNum ("dev", "bufMs", 0);
+        engine.stripLat.clear();
+        if (const JValue* l = t.child ("lat")) for (const auto& [k, v] : l->members) engine.stripLat[std::atoi (k.c_str())] = (int) v.number();
+        cpu.audio = (float) statusNum ("cpu", "audio", 0); cpu.buffer = (float) statusNum ("cpu", "buffer", 0);
+        cpu.talls = (int) statusNum ("cpu", "talls", 0); cpu.lastLost = (int) statusNum ("cpu", "lastLost", 0);
+        cpu.maxLost = (int) statusNum ("cpu", "maxLost", 0); cpu.small = (int) statusNum ("cpu", "small", 0);
+        cpu.xruns = (int) statusNum ("cpu", "xruns", -1); cpu.combined = statusFlag ("cpu", "combined");
+        controlsConnected = (int) mixer::Model::num (&t, "controls", 0);
+        if (const JValue* n = t.child ("name")) motorTitle = S (n->str());
+        if (load.on != was.on || load.done != was.done || load.what != was.what) if (onLoad) onLoad();
+        // la llista de plugins: si ha canviat, es torna a demanar (després, fora d'aquí: call espera)
+        if (const int pl = (int) mixer::Model::num (&t, "plugList", -1); pl != plugListSeen) { plugListSeen = pl; wantList = true; }
+    }
+    bool wantList = false;
+    std::map<int, std::function<void (const JValue&)>> later;     // les respostes que no s'esperen (callLater)
+
+    void timerCallback() override
+    {
+        if (pipe == nullptr && ! connecting && ! closing && --retryIn <= 0) tryConnect();
+        if (! ready) return;
+        flushOps();
+        // (la llista pot trigar si el motor és ocupat, p. ex. obrint plugins: no s'espera)
+        if (wantList) { wantList = false; callLater ("plugins", {}, [this] (const JValue& v) { rack->setList (v); if (onChanged) onChanged(); }); }
+        engine.forgetStrips (model.stripIds());
+    }
+};
+
+inline void EngineView::setRta (int id, bool postEq)
+{
+    if (id == rtaId && postEq == rtaPost) return;
+    rtaId = id; rtaPost = postEq;
+    JValue a = mixer::sync::array();
+    a.items.push_back (mixer::sync::number (id));
+    a.items.push_back (mixer::sync::number (postEq ? 1 : 0));
+    a.items.push_back (mixer::sync::number (wantBands));
+    ses.cast ("rta", std::move (a));
+}
+inline double RackView::sampleRate() const { return ses.sampleRate(); }
+inline int RackView::measureLatency (const juce::PluginDescription& d)
+{
+    const int n = (int) ses.call ("measure", mixer::sync::text (d.createIdentifierString().toStdString()), 60000).number (-1);
+    if (n >= 0 && ses.sampleRate() > 0) lats[d.createIdentifierString()] = 1000.0 * n / ses.sampleRate();
+    return n;
+}
+inline void RackView::openEditor (const std::string& uid) { ses.call ("editor", mixer::sync::text (uid)); }
+inline void RackView::captureStates (mixer::Model&, int only) { ses.call ("capture", mixer::sync::number (only)); }
+
+} // namespace control

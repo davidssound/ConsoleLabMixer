@@ -24,40 +24,53 @@ else()
     FetchContent_MakeAvailable (JUCE)
 endif()
 
-# ---- L'app ----------------------------------------------------------------------
-juce_add_gui_app (ConsoleLabMixer
-    PRODUCT_NAME   "Console Lab Mixer"
-    COMPANY_NAME   "DavidsSound"
-    BUNDLE_ID      com.davidssound.consolelabmixer
-    ICON_BIG       "${CMAKE_CURRENT_SOURCE_DIR}/resources/icona.png"      # (la fa resources/icona.py)
-    MICROPHONE_PERMISSION_ENABLED TRUE
-    MICROPHONE_PERMISSION_TEXT "Console Lab Mixer fa servir les entrades de la targeta de so com a entrades del mesclador.")
-target_sources (ConsoleLabMixer PRIVATE src/MixerMain.cpp src/MultiCard.cpp ui/Graphs.cpp)
+# ---- Les dues apps: el control (la interfície) i el motor (el so) ------------------------------------------------
+# Console Lab Mixer (src/MixerMain.cpp): les pàgines, els diàlegs i els menús. Es connecta al motor per la xarxa (TCP;
+# Link.h). Console Lab Mixer Motor (src/MotorMain.cpp): el xou, la targeta, els plugins, el MIDI i el timecode, la
+# gravació. Les dues surten a la mateixa carpeta (el control troba el motor al costat i l'engega si cal).
+# El control també porta el motor a dins (MotorServer.h), només per a les captures (--shot) i les proves.
+function (clmixer_app target product bundle)
+    juce_add_gui_app (${target}
+        PRODUCT_NAME   "${product}"
+        COMPANY_NAME   "DavidsSound"
+        BUNDLE_ID      ${bundle}
+        ICON_BIG       "${CMAKE_CURRENT_SOURCE_DIR}/resources/icona.png"      # (la fa resources/icona.py)
+        MICROPHONE_PERMISSION_ENABLED TRUE
+        MICROPHONE_PERMISSION_TEXT "Console Lab Mixer fa servir les entrades de la targeta de so com a entrades del mesclador.")
+    target_link_libraries (${target} PRIVATE CLMResources)
+    target_include_directories (${target} PRIVATE core src ui)
+    target_compile_definitions (${target} PRIVATE
+        JUCE_WEB_BROWSER=0
+        JUCE_USE_CURL=0
+        JUCE_PLUGINHOST_VST3=1
+        JUCE_PLUGINHOST_AU=1
+        JUCE_APPLICATION_NAME_STRING="${product}"
+        JUCE_APPLICATION_VERSION_STRING="0.1.0"
+        _USE_MATH_DEFINES)                                  # (M_PI a MSVC)
+    if (WIN32)
+        target_compile_definitions (${target} PRIVATE JUCE_ASIO=1)    # (JUCE 8 porta l'SDK d'ASIO)
+        target_sources (${target} PRIVATE src/WinRealtime.cpp)       # (els fils de les tires: MMCSS)
+        target_link_libraries (${target} PRIVATE avrt)
+    endif()
+    target_link_libraries (${target}
+        PRIVATE
+            juce::juce_audio_utils
+            juce::juce_audio_processors
+            juce::juce_audio_devices
+        PUBLIC
+            juce::juce_recommended_config_flags
+            juce::juce_recommended_lto_flags
+            juce::juce_recommended_warning_flags)
+    # (les dues apps a la mateixa carpeta: ConsoleLabMixer_artefacts/<Debug|Release>)
+    set_target_properties (${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ConsoleLabMixer_artefacts/$<CONFIG>")
+endfunction()
+
 juce_add_binary_data (CLMResources SOURCES resources/icona.png)          # (la icona, per a la pantalla de càrrega)
-target_link_libraries (ConsoleLabMixer PRIVATE CLMResources)
-target_include_directories (ConsoleLabMixer PRIVATE core src ui)
-target_compile_definitions (ConsoleLabMixer PRIVATE
-    JUCE_WEB_BROWSER=0
-    JUCE_USE_CURL=0
-    JUCE_PLUGINHOST_VST3=1
-    JUCE_PLUGINHOST_AU=1
-    JUCE_APPLICATION_NAME_STRING="Console Lab Mixer"
-    JUCE_APPLICATION_VERSION_STRING="0.1.0"
-    _USE_MATH_DEFINES)                                  # (M_PI a MSVC)
-if (WIN32)
-    target_compile_definitions (ConsoleLabMixer PRIVATE JUCE_ASIO=1)    # (JUCE 8 porta l'SDK d'ASIO)
-    target_sources (ConsoleLabMixer PRIVATE src/WinRealtime.cpp)       # (els fils de les tires: MMCSS)
-    target_link_libraries (ConsoleLabMixer PRIVATE avrt)
-endif()
-target_link_libraries (ConsoleLabMixer
-    PRIVATE
-        juce::juce_audio_utils
-        juce::juce_audio_processors
-        juce::juce_audio_devices
-    PUBLIC
-        juce::juce_recommended_config_flags
-        juce::juce_recommended_lto_flags
-        juce::juce_recommended_warning_flags)
+clmixer_app (ConsoleLabMixer "Console Lab Mixer" com.davidssound.consolelabmixer)
+target_sources (ConsoleLabMixer PRIVATE src/MixerMain.cpp src/MultiCard.cpp ui/Graphs.cpp)
+clmixer_app (ConsoleLabMixerMotor "Console Lab Mixer Motor" com.davidssound.consolelabmixer.motor)
+target_sources (ConsoleLabMixerMotor PRIVATE src/MotorMain.cpp src/MultiCard.cpp ui/Graphs.cpp)
+add_dependencies (ConsoleLabMixer ConsoleLabMixerMotor)                  # (compilar el control compila també el motor)
 
 # ---- El plugin generador d'LTC (VST3, AU i app autònoma): plugins/ltcgen/ --------------
 # En compilar-lo es copia a ~/Library/Audio/Plug-Ins (VST3 i Components). L'app autònoma: ConsoleLabMixer_artefacts/.../Standalone
@@ -108,7 +121,7 @@ endif()
 
 # ---- MSVC: les fonts són UTF-8 (sense /utf-8, U ("...") rep els accents malmesos) i MixerMain.cpp és gran (/bigobj)
 if (MSVC)
-    foreach (t ConsoleLabMixer CLMLtcGen mixer_tests)
+    foreach (t ConsoleLabMixer ConsoleLabMixerMotor CLMLtcGen mixer_tests)
         if (TARGET ${t})
             target_compile_options (${t} PRIVATE /utf-8 /bigobj)
         endif()
