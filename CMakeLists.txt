@@ -121,6 +121,65 @@ if (CLMIXER_BUILD_TESTS)
     add_test (NAME mixer_tests COMMAND mixer_tests WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 endif()
 
+# ---- La xarxa d'àudio (xarxa/, només Mac): el driver, l'eina clmxarxa i les proves --------------------------------
+# El driver (ConsoleLabXarxa.driver, un AudioServerPlugIn de CoreAudio) surt al costat de les apps i s'instal·la amb
+# tools/instal_xarxa.sh (demana la contrasenya d'administrador). Sense JUCE.
+if (APPLE)
+    add_library (ConsoleLabXarxa MODULE xarxa/XarxaDriver.cpp)
+    set_target_properties (ConsoleLabXarxa PROPERTIES
+        BUNDLE TRUE
+        BUNDLE_EXTENSION driver
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/xarxa/Info.plist"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ConsoleLabMixer_artefacts/$<CONFIG>"
+        XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "-"
+        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER com.davidssound.consolelabmixer.xarxa)
+    target_link_libraries (ConsoleLabXarxa PRIVATE "-framework CoreAudio" "-framework CoreFoundation")
+
+    add_executable (clmxarxa xarxa/clmxarxa.cpp)
+    target_link_libraries (clmxarxa PRIVATE "-framework CoreAudio" "-framework CoreFoundation")
+    set_target_properties (clmxarxa PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ConsoleLabMixer_artefacts/$<CONFIG>")
+
+    # El gestor (Console Lab Xarxa.app): la matriu. És l'app que obre "Configura..." a Configuració d'Àudio MIDI
+    juce_add_gui_app (ConsoleLabXarxaGestor
+        PRODUCT_NAME   "Console Lab Xarxa"
+        COMPANY_NAME   "DavidsSound"
+        BUNDLE_ID      com.davidssound.consolelabmixer.gestorxarxa
+        ICON_BIG       "${CMAKE_CURRENT_SOURCE_DIR}/resources/icona.png")
+    target_sources (ConsoleLabXarxaGestor PRIVATE xarxa/gestor/GestorMain.cpp)
+    target_include_directories (ConsoleLabXarxaGestor PRIVATE ui xarxa)
+    target_compile_definitions (ConsoleLabXarxaGestor PRIVATE
+        JUCE_WEB_BROWSER=0
+        JUCE_USE_CURL=0
+        JUCE_APPLICATION_NAME_STRING="Console Lab Xarxa"
+        JUCE_APPLICATION_VERSION_STRING="0.1.0")
+    target_link_libraries (ConsoleLabXarxaGestor
+        PRIVATE
+            juce::juce_gui_basics
+            "-framework CoreAudio"
+        PUBLIC
+            juce::juce_recommended_config_flags
+            juce::juce_recommended_lto_flags
+            juce::juce_recommended_warning_flags)
+    set_target_properties (ConsoleLabXarxaGestor PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ConsoleLabMixer_artefacts/$<CONFIG>")
+
+    # El servei de les targetes (Console Lab Xarxa Servei.app, sense finestra): l'engega el launchd en entrar
+    add_executable (ConsoleLabXarxaServei MACOSX_BUNDLE xarxa/servei/ServeiMain.cpp)
+    set_target_properties (ConsoleLabXarxaServei PROPERTIES
+        OUTPUT_NAME "Console Lab Xarxa Servei"
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/xarxa/servei/Info.plist"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ConsoleLabMixer_artefacts/$<CONFIG>"
+        XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "-"
+        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER com.davidssound.consolelabmixer.xarxaservei)
+    target_link_libraries (ConsoleLabXarxaServei PRIVATE "-framework CoreAudio" "-framework CoreFoundation")
+
+    if (CLMIXER_BUILD_TESTS)
+        add_executable (xarxa_tests tests/xarxa_tests.cpp xarxa/XarxaDriver.cpp)        # (el driver, compilat a dins)
+        target_compile_definitions (xarxa_tests PRIVATE XARXA_TESTS=1)
+        target_link_libraries (xarxa_tests PRIVATE "-framework CoreAudio" "-framework CoreFoundation")
+        add_test (NAME xarxa_tests COMMAND xarxa_tests WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    endif()
+endif()
+
 # ---- MSVC: les fonts són UTF-8 (sense /utf-8, U ("...") rep els accents malmesos) i MixerMain.cpp és gran (/bigobj)
 if (MSVC)
     foreach (t ConsoleLabMixer ConsoleLabMixerMotor CLMLtcGen mixer_tests)
@@ -136,7 +195,7 @@ endif()
 # guanyen. En Release no canvia res. Per depurar pas a pas: -DCLMIXER_FAST_DEBUG=OFF. (No a MSVC: /O2 i /RTC1.)
 option (CLMIXER_FAST_DEBUG "Compila el nostre codi optimitzat també en Debug" ON)
 if (CLMIXER_FAST_DEBUG AND NOT MSVC)
-    file (GLOB CLMIXER_OUR_SOURCES CONFIGURE_DEPENDS src/*.cpp ui/*.cpp tests/*.cpp plugins/*/*.cpp)
+    file (GLOB CLMIXER_OUR_SOURCES CONFIGURE_DEPENDS src/*.cpp ui/*.cpp tests/*.cpp plugins/*/*.cpp xarxa/*.cpp xarxa/*/*.cpp)
     set_source_files_properties (${CLMIXER_OUR_SOURCES} PROPERTIES COMPILE_OPTIONS "-O3")
     # JUCE també (-O2): la interfície és quasi tota codi de JUCE (dibuixar, el text), i a -O0 va unes 3 vegades més lenta
     file (GLOB CLMIXER_JUCE_SOURCES CONFIGURE_DEPENDS "${JUCE_MODULES_DIR}/*/juce_*.cpp" "${JUCE_MODULES_DIR}/*/juce_*.mm")

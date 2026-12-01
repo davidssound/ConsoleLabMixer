@@ -26,11 +26,15 @@ El manual és README.md; el nucli, core/mixer/README.md. Aquí, només com treba
   el so, la targeta, els plugins i les proves del motor). Entre els dos: `src/Link.h` (xarxa) i `core/mixer/Sync.h`.
 - `src/PluginRack.h`, `PluginScan.h`, `PluginBrowser.h`: plugins. `src/MultiCard.*`: diverses targetes (CoreAudio).
 - `core/mixer/`: model, motor, EQ (`ProEq.h`, la Pro-Q 3), fils. `fxkit/`: efectes. `ui/`: aspecte i gràfics.
+- `xarxa/`: la xarxa d'àudio (com un Dante dins el Mac): el driver de CoreAudio (`XarxaDriver.cpp`), el pont amb
+  correcció de deriva (`XarxaPont.h`), l'eina `clmxarxa`, el gestor (`gestor/`, la matriu; `--shot`) i el servei de les
+  targetes (`servei/`). S'instal·la amb `tools/instal_xarxa.sh` (sudo: ho fa el David).
 - `plugins/ltcgen/`: el plugin generador d'LTC (el so, `LtcWriter`, és a `core/mixer/Timecode.h`). Prova: `auval -v aufx Ltcg Dvsd`.
 - `tests/mixer_tests.cpp`; `tools/proq3/` (mesures de la Pro-Q 3).
 
 ## Proves (han de dir "TOT CORRECTE")
 
+- `xarxa_tests` (des de `tests/`), si toques `xarxa/`; amb el driver instal·lat, `clmxarxa prova`.
 - `mixer_tests` (des de `tests/`). Si toques MixerEngine o TaskPool, també amb `-fsanitize=thread` (net).
 - Motor (`Console Lab Mixer Motor`): `--plugin-selftest`, `--record-test`, `--scene-test`, `--multicard-test` (cal tenir
   dues targetes). Control (`Console Lab Mixer`): `--link-test`, `--template-test`.
