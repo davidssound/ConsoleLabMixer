@@ -163,6 +163,7 @@ private:
                 if (const wing::JValue* n = m.child ("name")) p.name = S (n->str());
                 flush();
                 p.hello = true;
+                ses.tallsLog.note (U ("es connecta un control: ") + p.name);
                 sendFull (p);
                 if (onControls) onControls();
             }
@@ -172,6 +173,7 @@ private:
                 const wing::JValue* seq = m.child ("seq");
                 if (ops == nullptr || seq == nullptr) continue;
                 flush();
+                ses.tallsLog.note (U ("canvis d'un control (") + p.name + ")");
                 hub.fromControl (*ops);
                 p.lastSeq = (uint32_t) seq->number();
                 auto fwd = clink::msg ("ops");
@@ -191,6 +193,7 @@ private:
                 static const wing::JValue none;
                 const wing::JValue* a = m.child ("a");
                 flush();
+                if (fn->str() != "ping" && fn->str() != "rta") ses.tallsLog.note (U ("ordre d'un control: ") + S (fn->str()));
                 bool force = false;
                 wing::JValue v = call (p, fn->str(), a != nullptr ? *a : none, force);
                 flush (force);

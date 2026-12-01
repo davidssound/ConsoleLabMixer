@@ -328,6 +328,15 @@ public:
     int stripLatency (int id) const { auto it = reg.strips.find (id); return it != reg.strips.end() ? it->second.latency : 0; }
     double sampleRate() const { return fs.load(); }
 
+    // (fil d'àudio, després de process) La tira que més ha trigat des de l'última vegada: { id, microsegons } ({ -1, 0 }:
+    // cap). Per al registre de talls de l'app: si un bloc arriba tard, de qui és la culpa.
+    std::pair<int, int> takeSlowest()
+    {
+        const uint64_t v = slowest.exchange (0, std::memory_order_relaxed);
+        if (v == 0) return { -1, 0 };
+        return { (int) (v & 0xfffff), (int) (v >> 20) };
+    }
+
     // ---- RTA (l'analitzador de l'EQ): una sola tira cada vegada, la que mira la interfície ----------------------
     // (fil de missatges) La tira que s'analitza (-1: cap, no costa res) i on: abans de l'EQ (després del GATE) o després
     void setRta (int id, bool postEq) { rtaPost.store (postEq, std::memory_order_relaxed); rtaId.store (id, std::memory_order_relaxed); }
@@ -885,6 +894,7 @@ private:
         PlanStrip& ps = p.strips[(size_t) i];
         StripDsp& d = *ps.dsp;
         const StripCfg& c = *ps.cfg;
+        const auto tA = std::chrono::steady_clock::now();
         if (d.applied != ps.ver) { d.apply (c, p.fs); d.applied = ps.ver; }
         const auto t0 = std::chrono::steady_clock::now();
         const int len = x.len;
@@ -907,9 +917,15 @@ private:
         d.run (c, len, *ps.meters, p.fade, rt ? &rta : nullptr, x.rtaPost, ps.dly.get(), ps.dlySamples);
         if (rt) rtaBlocks.fetch_add (1, std::memory_order_release);
         // el que ha costat (ns per mostra): una mitjana d'uns 50 trossos (la tira la fa un sol fil cada vegada)
-        const float v = (float) std::chrono::duration<double, std::nano> (std::chrono::steady_clock::now() - t0).count() / (float) len;
+        const auto t1 = std::chrono::steady_clock::now();
+        const float v = (float) std::chrono::duration<double, std::nano> (t1 - t0).count() / (float) len;
         const float old = ps.meters->cost.load (std::memory_order_relaxed);
         ps.meters->cost.store (old < 0 ? v : old + 0.02f * (v - old), std::memory_order_relaxed);
+        // la més lenta del bloc (amb la reconfiguració): (us << 20) | id, el màxim (diversos fils hi escriuen)
+        const uint64_t us = (uint64_t) std::min<int64_t> (std::chrono::duration_cast<std::chrono::microseconds> (t1 - tA).count(), 0xfffffff);
+        const uint64_t packed = (us << 20) | (uint64_t) (c.id & 0xfffff);
+        uint64_t cur = slowest.load (std::memory_order_relaxed);
+        while (packed > cur && ! slowest.compare_exchange_weak (cur, packed, std::memory_order_relaxed)) {}
     }
 
     // Suma a L / R (R = nullptr: mono) el que arriba per aquestes arestes (retardat i amb rampa)
@@ -985,6 +1001,7 @@ private:
     std::atomic<int> rtaId { -1 };
     std::atomic<bool> rtaPost { true };
     std::atomic<uint32_t> rtaBlocks { 0 };
+    std::atomic<uint64_t> slowest { 0 };             // (takeSlowest) la tira més lenta des de l'última vegada
     uint32_t rtaSeen = 0;                            // (fil de missatges)
     std::atomic<Plan*> pending { nullptr };
     Plan* current = nullptr;                           // (fil d'àudio)

@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <thread>
 
 static int failures = 0;
@@ -1650,6 +1651,28 @@ int main()
         CHECK (kc == 7 && kh == 1 && kf == 0 && Engine::bestThreads ({}, 512, 7) == 0,
                "fils automàtics: 48 tires iguals, %d de més; una tira molt cara i 47 de barates, %d (la cara va sola, la resta en un altre); 8 tires lleugeres, %d",
                kc, kh, kf);
+    }
+
+    std::printf ("--- Els fils, entre bloc i bloc (TaskPool::rest) ---\n");
+    {
+        // Blocs cada 2 ms i fils que giren fins a 3 ms: sense rest giren tota l'estona entre blocs; amb rest, dormen (i
+        // la feina es fa igual: la parallelFor següent els desperta)
+        TaskPool pool (3, {}, 3000);
+        std::atomic<long> sum { 0 };
+        auto run = [&] (bool rest)
+        {
+            const std::clock_t c0 = std::clock();
+            for (int b = 0; b < 150; ++b)
+            {
+                pool.parallelFor (12, [] (void* c, int i) { static_cast<std::atomic<long>*> (c)->fetch_add (i + 1); }, &sum);
+                if (rest) pool.rest();
+                std::this_thread::sleep_for (std::chrono::milliseconds (2));
+            }
+            return 1000.0 * (double) (std::clock() - c0) / CLOCKS_PER_SEC;
+        };
+        const double spinning = run (false), resting = run (true);
+        CHECK (sum.load() == 2L * 150 * 78 && resting < spinning / 4,
+               "3 fils, blocs cada 2 ms: CPU %.0f ms girant entre blocs, %.0f ms amb rest (la feina, tota feta)", spinning, resting);
     }
 
     std::printf ("--- Canvis mentre sona (fils) ---\n");

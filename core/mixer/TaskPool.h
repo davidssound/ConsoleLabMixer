@@ -5,6 +5,10 @@
 // notify). Els fils esperen girant una estona curta (setSpin) i després dormen; si un avís es perd, es desperten sols
 // al cap de 2 ms (i mentrestant el fil que crida fa la feina).
 //
+// rest(): el bloc s'ha acabat i el següent és més lluny del que girarien (l'app ho sap: el període de la targeta), i
+// els fils que giren se'n van a dormir ara. Girar fins a l'últim microsegon per dormir igualment és CPU de temps real
+// llençada: als nuclis ràpids, els que necessiten la targeta (coreaudiod) i les altres apps.
+//
 // Fils actius (setActive): només hi treballen els primers k; la resta dormen. Amb poca feina (blocs curts, poques
 // tires) val més tenir pocs fils: cada nivell del graf espera el fil més lent, i un fil de més és una ocasió més que el
 // sistema el desperti tard.
@@ -74,6 +78,10 @@ public:
     int active() const { return activeN.load (std::memory_order_relaxed); }
     // Quanta estona giren els fils esperant feina abans de dormir (microsegons)
     void setSpin (int micros) { spinUs.store (micros < 0 ? 0 : micros, std::memory_order_relaxed); }
+    int spin() const { return spinUs.load (std::memory_order_relaxed); }
+    // (el fil que crida, entre dues parallelFor) Els fils que giren esperant feina, a dormir ara (la parallelFor
+    // següent els desperta, com sempre que dormen)
+    void rest() { resting.store (true, std::memory_order_relaxed); }
     // Torna a cridar onSetup a cada fil (quan acabi el que fa)
     void refreshThreads() { setupGen.fetch_add (1); { std::lock_guard<std::mutex> l (m); } cv.notify_all(); }
 
@@ -83,12 +91,21 @@ public:
         fn.store (f, std::memory_order_relaxed);
         ctx.store (c, std::memory_order_relaxed);
         done.store (0, std::memory_order_relaxed);
+        resting.store (false, std::memory_order_relaxed);
         ++gen;
         ticket.store (((uint64_t) gen << 32) | ((uint64_t) n << 16), std::memory_order_release);
         if (sleeping.load (std::memory_order_relaxed) > 0) cv.notify_all();
         work();
-        while (done.load (std::memory_order_acquire) < n) cpuPause();
+        if (done.load (std::memory_order_acquire) < n)
+        {
+            // (ja no queda res per agafar: espera els fils que encara fan la seva tira; es compta, per al registre de talls)
+            const auto t = std::chrono::steady_clock::now();
+            while (done.load (std::memory_order_acquire) < n) cpuPause();
+            waitNs += std::chrono::duration_cast<std::chrono::nanoseconds> (std::chrono::steady_clock::now() - t).count();
+        }
     }
+    // (el fil que crida) Quanta estona ha esperat els altres fils des de l'última vegada (ns), i torna a zero
+    int64_t takeWaitNs() { const int64_t w = waitNs; waitNs = 0; return w; }
 
 private:
     // Agafa índexs de la feina d'ara fins que no en queden (torna true si n'ha fet algun)
@@ -134,6 +151,7 @@ private:
             while (clock::now() < until && ! quit.load (std::memory_order_relaxed))
             {
                 if (pending()) { got = true; break; }
+                if (resting.load (std::memory_order_relaxed)) break;          // (rest: fins al bloc següent, a dormir)
                 for (int i = 0; i < 32; ++i) cpuPause();
             }
             if (got) continue;
@@ -155,8 +173,9 @@ private:
     std::atomic<int> done { 0 }, sleeping { 0 };
     std::atomic<int> spinUs, activeN;
     std::atomic<uint32_t> setupGen { 0 };
-    std::atomic<bool> quit { false };
+    std::atomic<bool> quit { false }, resting { false };
     uint32_t gen = 0;                                      // (només el fil que crida)
+    int64_t waitNs = 0;                                    // (només el fil que crida)
     std::mutex m;
     std::condition_variable cv;
 };

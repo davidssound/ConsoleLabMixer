@@ -222,11 +222,16 @@ tira, apagat).
   `parallelWork` (una tira = 1, un plugin = 4 més; un fil per cada 8). L'app ho recalcula cada ~0,5 s i a cada pla:
   puja de seguida, baixa quan fa ~2 s que en sobren. Amb buffers petits, cada nivell del graf espera el fil més lent:
   un fil de més és una ocasió més que el sistema el desperti tard. Els fils giren esperant feina el 35 % del període
-  (`setSpin`, fins a 300 us) i després dormen. `refreshThreads` torna a cridar `onSetup` a cada fil: l'app hi posa
+  (`setSpin`, fins a 300 us) i després dormen. Quan el bloc s'ha acabat i fins al següent falta més del que girarien,
+  l'app els envia a dormir de seguida (`TaskPool::rest`): girar fins a l'últim moment per dormir igualment era CPU de
+  temps real llençada (a 96 kHz / 64, gairebé un nucli ràpid entre els 3 fils). `refreshThreads` torna a cridar `onSetup` a cada fil: l'app hi posa
   el temps real (`THREAD_TIME_CONSTRAINT_POLICY` amb el període de la targeta) i l'uneix al workgroup de la targeta
   (a Windows: MMCSS, "Pro Audio", `src/WinRealtime.cpp`; no hi ha workgroup).
   Mesurat (96 kHz / 64, una escena de 22 tires amb 4 plugins): el pitjor bloc passa de 50-230 % (8 fils normals) a
   30-45 %.
+- **Per al registre de talls** (l'app: `src/TallsLog.h`): `TaskPool::takeWaitNs()` diu quanta estona el fil d'àudio ha
+  esperat els altres fils (quan ja no quedava res per agafar) i `Engine::takeSlowest()` la tira que més ha trigat
+  (amb la reconfiguració). Totes dues es buiden a cada bloc, al fil d'àudio.
 
 ## Un motor, diversos controls (Sync.h)
 

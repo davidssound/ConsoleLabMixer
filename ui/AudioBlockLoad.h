@@ -31,15 +31,15 @@ struct AudioBlockLoad
     float take() { return worst.exchange (0.0f, std::memory_order_relaxed); }
 
     // (fil d'àudio, cada bloc) hostNs: l'hora del bloc (nullptr: un tros del mateix buffer, JUCE només la dona al
-    // primer); n: les mostres del bloc; fs: la freqüència. Sense memòria ni bloquejos.
-    void timeline (const uint64_t* hostNs, int n, double fs)
+    // primer); n: les mostres del bloc; fs: la freqüència. Sense memòria ni bloquejos. Torna les mostres del salt (0: cap)
+    int timeline (const uint64_t* hostNs, int n, double fs)
     {
-        if (hostNs == nullptr) { since += n; return; }
+        if (hostNs == nullptr) { since += n; return 0; }
         const uint64_t t = *hostNs;
         if (fresh.exchange (false, std::memory_order_relaxed) || lastNs == 0 || t <= lastNs || fs <= 0.0)
         {
             lastNs = t; since = n;
-            return;
+            return 0;
         }
         const long k = std::lround (std::abs ((double) (t - lastNs) * 1.0e-9 * fs - (double) since));   // (mostres)
         lastNs = t; since = n;
@@ -50,6 +50,7 @@ struct AudioBlockLoad
             if (k > maxLost.load (std::memory_order_relaxed)) maxLost.store ((int) k, std::memory_order_relaxed);
         }
         else if (k >= 1) small.fetch_add (1, std::memory_order_relaxed);
+        return (int) k;
     }
     // (fil de missatges) torna a comptar des de zero
     void clearTalls() { audible = 0; small = 0; lastLost = 0; maxLost = 0; }

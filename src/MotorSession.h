@@ -9,6 +9,7 @@
 #include "mixer/FxInsert.h"
 #include "mixer/Scenes.h"
 #include "AudioBlockLoad.h"
+#include "TallsLog.h"
 #include "PluginRack.h"
 #include "MultiCard.h"
 #if JUCE_MAC
@@ -246,6 +247,7 @@ public:
     {
         if (! mixer::scenes::valid (model, k, j)) return;
         closeStep();                                                        // (el que s'havia fet abans és un altre pas)
+        tallsLog.note ("escena " + juce::String (k + 1) + "." + juce::String (j + 1) + U (": l'estat dels plugins"));
         rack->applyStates (model, mixer::scenes::recall (model, k, j));
         cueSong = k; cueSub = j;
         // a mà, mentre corre el timecode: mana la triada fins que el timecode arribi a una altra part
@@ -476,6 +478,8 @@ public:
     mixer::Engine engine;
     juce::AudioDeviceManager dm;
     AudioBlockLoad blockLoad;
+    TallsLog tallsLog;                               // el registre de talls (talls.log)
+    juce::File tallsFile() const { return settings->getFile().getSiblingFile ("talls.log"); }
     std::unique_ptr<juce::PropertiesFile> settings;
     std::unique_ptr<PluginRack> rack;
     mixer::FxRack fxRack;                            // els efectes nostres dels inserts
@@ -546,6 +550,7 @@ public:
     void saveState()
     {
         if (shot) return;
+        tallsLog.note (U ("desa el xou (amb l'estat dels plugins)"));
         rack->captureStates (model);
         autosaveFile().replaceWithText (S (model.save()), false, false, "\n");
         settings->setValue ("mixerFile", showPath);
@@ -578,6 +583,7 @@ public:
             if (const auto* v = mixer::Model::node (model.strip (loadNext.first), loadNext.second))
             {
                 loadTried.insert (mixer::Model::text (v, "uid"));
+                tallsLog.note (U ("obre el plugin ") + load.what);
                 rack->resolve (loadNext.first, 0, *v);
             }
             loadNext = {};
@@ -665,7 +671,7 @@ public:
                                            int numSamples, const juce::AudioIODeviceCallbackContext& context) override
     {
         const juce::int64 t0 = juce::Time::getHighResolutionTicks();
-        blockLoad.timeline (context.hostTimeNs, numSamples, newRate.load (std::memory_order_relaxed));   // (els talls que se senten)
+        const int lost = blockLoad.timeline (context.hostTimeNs, numSamples, newRate.load (std::memory_order_relaxed));   // (els talls que se senten)
         juce::ScopedNoDenormals noDenormals;
         std::fill (inPtr.begin(), inPtr.end(), nullptr);
         std::fill (outPtr.begin(), outPtr.end(), nullptr);
@@ -680,13 +686,33 @@ public:
             ltc.process (inPtr[(size_t) li], numSamples);                  // (el timecode: Timecode.h, sense memòria nova)
         engine.process (inPtr.data(), nIn, outPtr.data(), nOut, numSamples);
         for (int i = (int) physOut.size(); i < numOutputChannels; ++i) juce::FloatVectorOperations::clear (output[i], numSamples);
+        const juce::int64 t1 = juce::Time::getHighResolutionTicks();
+        // els fils de les tires: si fins al bloc següent falta més del que girarien, a dormir ara (TaskPool::rest)
+        static const double usPerTick = 1.0e6 / (double) juce::Time::getHighResolutionTicksPerSecond();
+        const double periodUs = numSamples * 1.0e6 / std::max (1.0, newRate.load (std::memory_order_relaxed));
+        if (periodUs - (double) (t1 - t0) * usPerTick > pool->spin()) pool->rest();
         if (numSamples > 0)
-            blockLoad.report ((float) (juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0) * newRate.load() / numSamples));
+            blockLoad.report ((float) (juce::Time::highResolutionTicksToSeconds (t1 - t0) * newRate.load() / numSamples));
+        // el registre de talls (TallsLog.h): com ha anat aquest bloc
+        static const double nsPerTick = 1.0e9 / (double) juce::Time::getHighResolutionTicksPerSecond();
+        TallsLog::Block b;
+        b.at = TallsLog::nowNs();
+        if (context.hostTimeNs != nullptr)
+            if (const double slack = ((double) *context.hostTimeNs - (double) t0 * nsPerTick) / 1000.0; std::abs (slack) < 1.0e6)
+                b.slackUs = (int) slack;                   // (la mateixa base: mach_absolute_time al Mac)
+        b.durUs = (int) ((double) (t1 - t0) * nsPerTick / 1000.0);
+        b.waitUs = (int) (pool->takeWaitNs() / 1000);
+        std::tie (b.slowId, b.slowUs) = engine.takeSlowest();
+        b.lost = lost;
+        b.threads = pool->active();
+        b.samples = numSamples;
+        tallsLog.block (b, std::abs (lost) >= AudioBlockLoad::kAudible, b.durUs > periodUs);
     }
 
     // El pla nou ara mateix (també per a les captures)
     void publishNow()
     {
+        tallsLog.note ("pla nou");
         rack->beginResolve(); fxRack.beginResolve();
         engine.publish (model.state ([this] (int id, int k, const wing::JValue& v) -> std::shared_ptr<mixer::InsertProcessor>
         {
@@ -716,13 +742,19 @@ public:
             if (workgroup) if (const auto mx = (int) workgroup.getMaxParallelThreadCount(); mx > 1) cap = std::min (cap, mx - 1);
             if (periodMs > 0) block = (int) std::lround (periodMs * engine.sampleRate() / 1000.0);
         }
-        if (set >= 0) { pool->setActive (juce::jlimit (0, cap, set)); return; }
+        auto setActive = [this] (int k)
+        {
+            if (const int was = pool->active(); was != juce::jlimit (0, pool->workers(), k))
+                tallsLog.note (U ("fils de les tires: ") + juce::String (was) + U (" → ") + juce::String (juce::jlimit (0, pool->workers(), k)));
+            pool->setActive (k);
+        };
+        if (set >= 0) { setActive (juce::jlimit (0, cap, set)); return; }
         const auto costs = engine.levelCosts();
         const int want = juce::jlimit (0, cap, costs.empty() ? (engine.parallelWork() + 7) / 8 - 1 : mixer::Engine::bestThreads (costs, block, cap));
         const int cur = pool->active();
-        if (want >= cur || now) { downFor = 0; downMax = 0; pool->setActive (want); return; }
+        if (want >= cur || now) { downFor = 0; downMax = 0; setActive (want); return; }
         downMax = downFor == 0 ? want : std::max (downMax, want);          // (el màxim que ha calgut mentre en sobren)
-        if (++downFor >= 4) { downFor = 0; pool->setActive (downMax); }
+        if (++downFor >= 4) { downFor = 0; setActive (downMax); }
     }
 
 private:
@@ -803,6 +835,11 @@ private:
                     for (const auto& n : failed) std::printf ("Diverses targetes: %s no pot anar a %.0f Hz\n", n.c_str(), rate);
                 }
             engine.prepare (rate);
+            if (! shot)
+                if (auto* d = dm.getCurrentAudioDevice())
+                    TallsLog::line (tallsFile(), U ("la targeta comença: ") + d->getName() + ", " + juce::String (rate, 0) + " Hz, bloc de "
+                                                 + juce::String (d->getCurrentBufferSizeSamples()) + U (" mostres · fils: ") + juce::String (pool->active()));
+            tallsLog.note (U ("la targeta comença"));
             rack->setRate (rate);
             fxRack.setRate (rate);
             published = 0;
@@ -821,6 +858,7 @@ private:
         pollCues();
         if (++threadTick % 15 == 0) updateThreads();                    // (cada ~0,5 s: la feina pot canviar sense pla nou)
         engine.collect();
+        if (! shot) tallsLog.drain (tallsFile(), rate, [this] (int id) { return model.strip (id) != nullptr ? S (model.name (id)) : "tira " + juce::String (id); });
         if (dirty && ++tick % 300 == 0) { dirty = false; saveState(); }   // (l'escena actual es desa cada ~10 s si hi ha canvis)
     }
 

@@ -373,6 +373,20 @@ xarxa (vegeu "Motor i controls").
   buffer sencer o més); els salts d'una o dues mostres (la targeta que ajusta el rellotge, sobretot en un agregat) no
   se senten i no compten. Deixant-hi el ratolí a sobre: l'últim tall i el més llarg (en mostres), els salts petits i
   els avisos del controlador (xruns). Clic: a zero (`ui/AudioBlockLoad.h`).
+  - **Registre de talls** (`talls.log`, al costat de la configuració: `~/Library/Application Support/Console Lab
+    Mixer/`): el motor hi apunta cada tall que se sent (i, un per segon, els blocs que triguen més del que duren). De
+    cada un: els últims blocs (el marge que quedava en començar, el que ha trigat, el marge en acabar, l'estona que ha
+    esperat els altres fils, la tira més lenta), què en diu (el bloc d'abans ha acabat massa just, i per què: ha
+    començat tard, ha trigat més del normal, un fil, una tira; o el motor ha anat bé i el salt és de la targeta o del
+    sistema; i si s'ha encallat) i què ha fet el motor els 3 segons d'abans (ordres dels controls, plans nous, plugins
+    que s'obren, desats, canvis de fils). A les ràfegues, un de sencer per segon i els altres en una línia
+    (`src/TallsLog.h`).
+  - **Encallat** (el que s'hi va veure, a 96 kHz / 64 en un MacBook Air M2 amb BlackHole + UMC404HD i REAPER): CoreAudio
+    vol cada bloc uns 0,2 ms abans de l'hora. Normalment queden 0,45 ms; un salt de fora (el motor anava bé) i, després,
+    cada bloc comença més tard i triga més (els nuclis s'han refredat), torna a arribar tard i CoreAudio en salta 7 de
+    cada 8 (448 mostres de cada 512) durant desenes de segons. Amb 64 mostres el marge és d'uns 0,3 ms; amb 96 o 128
+    el bloc és més llarg i se'n surt (provat: una hora a 128 i dues a 96, cap tall). La latència dels plugins (p. ex.
+    un Pro-DS amb lookahead) ja és molt més gran. Compilar mentre sona a 64 també l'encalla (tots els nuclis ocupats).
   - **Entrada i sortida a targetes diferents** (p. ex. BlackHole d'entrada i una UMC de sortida): JUCE les uneix amb un
     coixí d'un sol buffer, i cada una va amb el seu rellotge. Patina molt abans del 100 %: amb 64 mostres, un sol bloc
     al 50 % (en cridar una escena, o el DAW que treballa) ja fa talls, i al 70 % s'hi pot quedar enganxat (milers en
@@ -496,6 +510,7 @@ src/MotorMain.cpp    el motor (l'app Console Lab Mixer Motor): la seva finestra 
 src/MotorSession.h   la sessió del motor: xou, motor, fils, targeta, plugins, MIDI i LTC, gravar, escenes, desfer
 src/MotorServer.h    el motor escolta els controls: el protocol, l'estat ("t") i els mesuradors
 src/MotorPanels.h    les finestres de la targeta del motor (diverses targetes; el controlador a Windows)
+src/TallsLog.h       el registre de talls del motor (talls.log): els últims blocs i el que ha passat abans
 src/Link.h           la connexió (TCP, el port i l'anunci a la xarxa; els mesuradors en binari)
 src/ScenesWindow.h   la finestra de les escenes (menú Escenes) i l'indicador ESCENA / TC de la barra
 src/PluginRack.h     els plugins VST3 / AU dels inserts (obrir, estat, latència, MIX, finestres amb ON / OFF i MIX)
