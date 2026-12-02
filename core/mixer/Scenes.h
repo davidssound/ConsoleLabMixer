@@ -1,12 +1,12 @@
 // mixer/Scenes.h - Les escenes del xou: les escenes (les cançons) i, a dins, les sub-escenes (les parts). Cada
 // sub-escena és una foto de la taula (Model::picture), amb el seu abast (Model::Scope: els mòduls de cada tira, i si
-// crida les E/S, el monitor i la gravació) i, si vol, una hora de timecode (Timecode.h) que la fa saltar.
+// crida les E/S i la gravació) i, si vol, una hora de timecode (Timecode.h) que la fa saltar.
 //
 //   Model::show():  { "list": [ { "name": "Cançó 1", "pc": 0,                      0: el Program Change és la posició
 //                                 "subs": [ { "name": "Intro", "tc": "01:00:00:00",   "": sense timecode
 //                                             "scope": { "mods": [ "mute" ],          els de totes les tires
 //                                                        "strips": [ { "id": 9, "mods": [ "mute", "ins" ] } ],   les que en tenen uns altres
-//                                                        "outs": true, "mon": false, "rec": false },
+//                                                        "outs": true, "rec": false },
 //                                                        (les d'abans: "all", "strips": [ 3, 5 ] i "mods": 255 es llegeixen)
 //                                             "snap": { ...la taula, com al fitxer, sense "scenes" } } ] } ],
 //                     "chase": "song" }      el timecode mira les sub-escenes de la cançó d'ara ("song") o de tot el xou ("show")
@@ -94,7 +94,6 @@ inline Model::Scope scope (const Model& m, int k, int j)
     if (v->child ("all") != nullptr && ! Model::flag (v, "all")) s.mods = 0;
     else if (v->child ("all") != nullptr) s.strips.clear();
     s.outs = v->child ("outs") == nullptr || Model::flag (v, "outs");
-    s.mon = Model::flag (v, "mon");
     s.rec = Model::flag (v, "rec");
     return s;
 }
@@ -119,7 +118,6 @@ inline void setScope (Model& m, int k, int j, const Model::Scope& s)
         a.items.push_back (n);
     }
     o->make ("outs")->setBool (s.outs);
-    o->make ("mon")->setBool (s.mon);
     o->make ("rec")->setBool (s.rec);
     m.touchShow();
 }
@@ -128,12 +126,12 @@ inline void store (Model& m, int k, int j)
 {
     if (JValue* v = sub (m, k, j)) { *v->make ("snap") = m.picture(); m.touchShow(); }
 }
-// L'abast d'una sub-escena nova: res (cap mòdul de cap tira, ni les E/S, el monitor o la gravació). Cridar-la no
+// L'abast d'una sub-escena nova: res (cap mòdul de cap tira, ni les E/S o la gravació). Cridar-la no
 // canvia res fins que se'n tria l'abast.
 inline Model::Scope emptyScope()
 {
     Model::Scope s;
-    s.mods = 0; s.outs = false; s.mon = false; s.rec = false;
+    s.mods = 0; s.outs = false; s.rec = false;
     return s;
 }
 // Una sub-escena nova amb la taula d'ara i l'abast buit (emptyScope) (at: la posició; -1, al final). Torna la posició

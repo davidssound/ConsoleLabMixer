@@ -14,12 +14,12 @@
 // n'afegeixen o en treuen alhora, cadascun toca el seu.
 // El camí és un vector de segments: una clau ("fdr"), una posició (2) o un element d'un vector amb clau ("#id:12": el
 // que té "id": 12; el valor, en JSON; una clau que comença amb '#' va amb un altre '#' al davant). El primer segment diu l'arbre: "r" (el xou:
-// Model::tree), "s" (les escenes: Model::show), "solos" (els solos: un vector d'ids; només "s") o "t" (l'estat del
-// motor, que no és del model: Status).
+// Model::tree), "s" (les escenes: Model::show) o "t" (l'estat del motor, que no és del model: Status).
+// Els solos i el monitor no hi van: són de cada control (el control els diu al motor a part: MotorServer.h).
 //
 // Com van:
 //  - Cada costat té, a part del seu Model, una còpia del que ja sap l'altre (la base). take() compara el model amb la
-//    base (l'arrel si la versió ha canviat; les escenes, si showVersion; els solos) i torna les ops; la base les aplica.
+//    base (l'arrel si la versió ha canviat; les escenes, si showVersion) i torna les ops; la base les aplica.
 //  - El motor (Hub) és qui mana: aplica les ops de cada control en l'ordre que arriben i les reenvia als altres; a
 //    qui les ha enviat, li diu que les ha aplicat (ack). Els canvis que fa el motor (cridar una escena, desfer, l'estat
 //    dels plugins...) surten del seu take(), a tots.
@@ -468,14 +468,13 @@ private:
 class Mirror
 {
 public:
-    // master: el motor (si els solos que arriben no hi són tots, les tires que falten fora, ho torna a dir a tothom)
-    explicit Mirror (Model& m, bool master = false) : model (m), isMaster (master) { reset(); }
+    explicit Mirror (Model& m) : model (m) { reset(); }
 
     // La base = el model (després d'un xou sencer)
     void reset()
     {
-        baseRoot = model.tree(); baseShow = model.show(); baseSolos = model.soloed();
-        seenVer = model.version(); seenShow = model.showVersion(); seenSolo = model.soloVersion();
+        baseRoot = model.tree(); baseShow = model.show();
+        seenVer = model.version(); seenShow = model.showVersion();
     }
     // Els canvis del model des de l'última vegada (vector d'ops, buit: cap). force: l'arrel encara que la versió no
     // hagi canviat (els canvis "quiet": l'estat dels plugins)
@@ -485,17 +484,7 @@ public:
         auto add = [&] (JValue o, JValue& base) { for (const auto& x : o.items) { apply (base, x); ops.items.push_back (x); } };
         if (force || model.version() != seenVer) add (diff (baseRoot, model.tree(), "r"), baseRoot);
         if (model.showVersion() != seenShow) add (diff (baseShow, model.show(), "s"), baseShow);
-        if (model.soloed() != baseSolos)
-        {
-            baseSolos = model.soloed();
-            JValue p = array(), ids = array();
-            p.items.push_back (text ("solos"));
-            for (int id : baseSolos) ids.items.push_back (number (id));
-            JValue o = op ("s", p);
-            o.items.push_back (std::move (ids));
-            ops.items.push_back (std::move (o));
-        }
-        seenVer = model.version(); seenShow = model.showVersion(); seenSolo = model.soloVersion();
+        seenVer = model.version(); seenShow = model.showVersion();
         return ops;
     }
     // Una op que arriba de l'altre costat: al model i a la base (abans, take(): si no, els canvis locals es barregen).
@@ -505,26 +494,14 @@ public:
         const std::string t = treeOf (o);
         if (t == "r") { const bool ok = apply (model.tree(), o) && apply (baseRoot, o); touchedRoot |= ok; return ok; }
         if (t == "s") { const bool ok = apply (model.show(), o) && apply (baseShow, o); touchedShow |= ok; return ok; }
-        if (t == "solos" && kindOf (o) == "s" && o.items.size() >= 3)
-        {
-            std::vector<int> v;
-            for (const auto& x : o.items[2].items) v.push_back ((int) x.number());
-            pendingSolos = v; touchedSolos = true;
-            return true;
-        }
         return false;
     }
     void settle()
     {
         if (touchedRoot || touchedShow) model.remoteChanged (touchedShow);
-        if (touchedSolos || touchedRoot)
-        {
-            // (els solos de les tires que ja no hi són, fora; si no n'ha arribat cap de nou, els d'ara)
-            model.setSoloed (touchedSolos ? pendingSolos : model.soloed());
-            baseSolos = isMaster && touchedSolos ? pendingSolos : model.soloed();
-        }
-        touchedRoot = touchedShow = touchedSolos = false;
-        seenVer = model.version(); seenShow = model.showVersion(); seenSolo = model.soloVersion();
+        if (touchedRoot) model.setSoloed (model.soloed());       // (els solos d'aquí de les tires que ja no hi són, fora)
+        touchedRoot = touchedShow = false;
+        seenVer = model.version(); seenShow = model.showVersion();
     }
     // Tot el xou en un objecte (per a un control que arriba)
     JValue full() const
@@ -532,9 +509,6 @@ public:
         JValue o = object();
         o.members.emplace_back ("r", model.tree());
         o.members.emplace_back ("s", model.show());
-        JValue ids = array();
-        for (int id : model.soloed()) ids.items.push_back (number (id));
-        o.members.emplace_back ("solos", std::move (ids));
         return o;
     }
     // (el control) el xou sencer que arriba: model i base
@@ -543,27 +517,21 @@ public:
         if (const JValue* r = f.child ("r")) model.tree() = *r;
         if (const JValue* s = f.child ("s")) model.show() = *s;
         model.remoteChanged (true);
-        std::vector<int> v;
-        if (const JValue* so = f.child ("solos")) for (const auto& x : so->items) v.push_back ((int) x.number());
-        model.setSoloed (v);
+        model.setSoloed (model.soloed());
         reset();
     }
 
 private:
     Model& model;
-    bool isMaster = false;
     JValue baseRoot, baseShow;
-    std::vector<int> baseSolos, pendingSolos;
-    uint64_t seenVer = 0, seenShow = 0, seenSolo = 0;
-    bool touchedRoot = false, touchedShow = false, touchedSolos = false;
+    uint64_t seenVer = 0, seenShow = 0;
+    bool touchedRoot = false, touchedShow = false;
 };
 
-// Un resum del xou (l'arrel, les escenes i els solos)
+// Un resum del xou (l'arrel i les escenes)
 inline uint64_t digest (const Model& m)
 {
-    uint64_t h = mix (hash (m.picture()) + 0x1234567ull * hash (m.show()));
-    for (int id : m.soloed()) h = mix (h ^ (uint64_t) (id + 7));
-    return h;
+    return mix (hash (m.picture()) + 0x1234567ull * hash (m.show()));
 }
 
 // ---- El motor ------------------------------------------------------------------------------------------------------------
@@ -572,7 +540,7 @@ inline uint64_t digest (const Model& m)
 class Hub
 {
 public:
-    explicit Hub (Model& m) : mirror (m, true) {}
+    explicit Hub (Model& m) : mirror (m) {}
     JValue local (bool force = false) { return mirror.take (force); }
     void fromControl (const JValue& ops) { for (const auto& o : ops.items) mirror.applyOp (o); mirror.settle(); }
     JValue full() const { return mirror.full(); }
@@ -630,8 +598,6 @@ public:
         while (! pending.empty() && pending.front().first <= ackSeq) pending.pop_front();
         if (const JValue* r = f.child ("r")) cRoot = *r;
         if (const JValue* sh = f.child ("s")) cShow = *sh;
-        cSolos.clear();
-        if (const JValue* so = f.child ("solos")) for (const auto& x : so->items) cSolos.push_back ((int) x.number());
         rebuild (true);
     }
 
@@ -639,21 +605,15 @@ private:
     Model& model;
     Mirror mirror;                                   // la base: el que ja s'ha enviat (per treure els canvis d'aquí)
     JValue cRoot, cShow;                             // el que ha confirmat el motor
-    std::vector<int> cSolos;
     uint32_t seq = 0;
     std::deque<std::pair<uint32_t, JValue>> pending;
 
-    void confirm() { cRoot = model.tree(); cShow = model.show(); cSolos = model.soloed(); }
+    void confirm() { cRoot = model.tree(); cShow = model.show(); }
     void applyConfirmed (const JValue& o)
     {
         const std::string t = treeOf (o);
         if (t == "r") apply (cRoot, o);
         else if (t == "s") apply (cShow, o);
-        else if (t == "solos" && kindOf (o) == "s" && o.items.size() >= 3)
-        {
-            cSolos.clear();
-            for (const auto& x : o.items[2].items) cSolos.push_back ((int) x.number());
-        }
     }
     // El model = el confirmat i les nostres ops per confirmar (show: també les escenes)
     void rebuild (bool show)
@@ -661,21 +621,15 @@ private:
         for (const auto& [n, mine] : pending) for (const auto& x : mine.items) show |= treeOf (x) == "s";
         model.tree() = cRoot;
         if (show) model.show() = cShow;
-        std::vector<int> solos = cSolos;
         for (const auto& [n, mine] : pending)
             for (const auto& x : mine.items)
             {
                 const std::string t = treeOf (x);
                 if (t == "r") apply (model.tree(), x);
                 else if (t == "s") apply (model.show(), x);
-                else if (t == "solos" && kindOf (x) == "s" && x.items.size() >= 3)
-                {
-                    solos.clear();
-                    for (const auto& i : x.items[2].items) solos.push_back ((int) i.number());
-                }
             }
         model.remoteChanged (show);
-        model.setSoloed (solos);
+        model.setSoloed (model.soloed());            // (els solos d'aquí de les tires que ja no hi són, fora)
         mirror.reset();
     }
 };

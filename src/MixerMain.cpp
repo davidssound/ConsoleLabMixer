@@ -87,18 +87,83 @@ juce::String modList (unsigned m)
     return a.isEmpty() ? U ("res") : a.joinIntoString (", ");
 }
 
-// On surt el monitor ("OUT 3-4"; buit: enlloc)
-juce::String monitorOuts (const mixer::Model& m)
-{
-    juce::StringArray o;
-    for (const auto& c : m.outs()) if (c.strip == mixer::kMonitorId) o.add (juce::String (c.phys + 1));
-    return o.isEmpty() ? juce::String() : "OUT " + o.joinIntoString ("-");
-}
-
 juce::String hzText (double f) { return f >= 1000.0 ? juce::String (f / 1000.0, 2) + " kHz" : juce::String (f, 1) + " Hz"; }
 
 // La sessió d'un control (ControlSession.h): el xou és una còpia del del motor; el motor és una altra app
 using control::Session;
+
+// Una parella de sortides de la targeta del motor ("OUT 3-4"; l'última, si és sola: "OUT 5")
+juce::String motorPair (int k, int n) { return "OUT " + juce::String (k + 1) + (k + 1 < n ? "-" + juce::String (k + 2) : juce::String()); }
+// El que ja surt per les sortides k i k + 1 del motor (el nom de la tira; buit: res)
+juce::String motorOutUse (Session& ses, int k)
+{
+    for (int i : { k, k + 1 })
+        if (const auto* o = ses.model.findOut (i))
+            if (const int id = (int) mixer::Model::num (o, "strip", -1); ses.model.strip (id) != nullptr) return S (ses.model.name (id));
+    return {};
+}
+// El monitor d'un altre control que ja surt per les sortides k o k + 1 del motor (el nom del control; buit: cap)
+juce::String motorOutMonitor (Session& ses, int k)
+{
+    for (const auto& u : ses.otherMonitorOuts())
+        if (u.phys >= 0 && u.phys <= k + 1 && u.phys + 1 >= k) return u.name;
+    return {};
+}
+// On surt el monitor d'aquest control: la targeta d'aquest ordinador i els canals ("Auriculars 1-2"), o sortides del
+// motor, directe ("Fireface OUT 3-4"). Buit: enlloc
+juce::String monitorOuts (Session& ses)
+{
+    auto& mo = ses.monitorOut();
+    if (mo.direct())
+    {
+        const int k = ses.monitorPhys();
+        if (k < 0 || k >= ses.numOuts() || ! ses.connected()) return {};
+        return (ses.cardName.isNotEmpty() ? ses.cardName : U ("el motor")) + " " + motorPair (k, ses.numOuts());
+    }
+    if (! mo.isOpen()) return {};
+    const auto pairs = mo.channelPairs();
+    const int k = mo.firstChannel() / 2;
+    return mo.deviceName() + (k < pairs.size() ? " " + pairs[k] : juce::String());
+}
+// Com va el monitor d'aquest control (per al text de la caixa MONITOR i el de la barra de dalt)
+juce::String monitorState (Session& ses, bool& bad)
+{
+    auto& mo = ses.monitorOut();
+    bad = true;
+    if (mo.chosen().isEmpty()) return U ("No surt enlloc: tria una targeta d'aquest ordinador (els teus cascos) o unes sortides del motor.");
+    if (mo.direct())
+    {
+        if (! ses.connected()) return U ("Sense motor: no hi surt res.");
+        const int k = ses.monitorPhys();
+        if (k < 0) return U ("No surt enlloc: les sortides es van triar al motor ") + ses.monitorMotor()
+                          + U (". Torna-les a triar per a aquest (aquí poden ser una altra cosa).");
+        if (k >= ses.numOuts()) return U ("La targeta del motor no té la sortida OUT ") + juce::String (k + 1) + ".";
+        if (const auto other = motorOutMonitor (ses, k); other.isNotEmpty())
+            return U ("Per ") + motorPair (k, ses.numOuts()) + U (" també hi surt el monitor de ") + other + U (": tria'n unes altres.");
+        bad = false;
+        juce::String t = U ("Surt pel motor: ") + monitorOuts (ses) + U ("  ·  directe, sense xarxa: el retard dels mains");
+        if (const auto use = motorOutUse (ses, k); use.isNotEmpty()) t << U ("  ·  hi trepitja ") << use;
+        return t;
+    }
+    if (! mo.isOpen()) return U ("No s'ha pogut obrir ") + mo.chosen() + (mo.error.isNotEmpty() ? U (": ") + mo.error : juce::String());
+    if (! ses.connected()) return U ("Sense motor: no hi arriba so.");
+    const auto& st = mo.stream();
+    if (! st.playing()) return U ("Esperant el so del motor...");
+    bad = false;
+    juce::String t = U ("Se sent per ") + monitorOuts (ses) + U ("  ·  retard ") + juce::String (mo.latencyMs(), 1) + " ms";
+    if (const auto via = ses.monitorTransport(); via.isNotEmpty())
+        t << U ("  ·  per ") << via << (ses.monitorUdpFailed() ? U (" (l'UDP no hi arriba: el tallafocs o el permís de xarxa local?)") : juce::String());
+    if (st.dropouts() > 0) t << U ("  ·  ") << st.dropouts() << (st.dropouts() == 1 ? U (" tall") : U (" talls")) << U (" (la xarxa)");
+    if (st.gapCount() > 0) t << U ("  ·  ") << st.gapCount() << (st.gapCount() == 1 ? U (" pèrdua") : U (" pèrdues")) << U (" (amagades)");
+    if (st.sourceRate() > 0) t << U ("  ·  motor a ") << juce::String (st.sourceRate() / 1000.0, 1) << " kHz";
+    return t;
+}
+// Un desplegable que es torna a omplir just abans d'obrir-se (les targetes que hi ha ara)
+struct RefreshBox : public juce::ComboBox
+{
+    std::function<void()> beforePopup;
+    void showPopup() override { if (beforePopup) beforePopup(); juce::ComboBox::showPopup(); }
+};
 
 // ============================================================================================================
 // Controls lligats a un valor d'una tira (la funció id diu quina): camí dins la tira
@@ -2927,19 +2992,27 @@ public:
         g.fillAll (bg);
         drawBox (g, boxIn, U ("ENTRADES: les entrades físiques de cada canal"), m32ui::input);
         drawBox (g, boxOut, U ("SORTIDES FÍSIQUES: què surt per cada una"), wingAccent);
-        drawBox (g, boxMon, U ("MONITOR: el que se sent als cascos (els SOLO o, sense cap solo, la font)"), soloCol);
-        if (monitorOuts (ses.model).isEmpty())
-        {
-            g.setColour (dimText); g.setFont (font (11.0f));
-            g.drawFittedText (U ("Encara no surt enlloc: tria MONITOR L i MONITOR R a dues sortides de dalt."), monNote, juce::Justification::centredLeft, 1);
-        }
+        drawBox (g, boxMon, U ("EL TEU MONITOR: el que sents als cascos (els teus SOLO o, sense cap solo, la font). Només és d'aquest control"), soloCol);
+        g.setColour (dimText); g.setFont (font (11.0f, true));
+        g.drawText (U ("SORTIDA: UNA TARGETA D'AQUEST ORDINADOR O SORTIDES DEL MOTOR"), monCaption, juce::Justification::centredLeft);
+        bool bad = false;
+        const auto st = monitorState (ses, bad);
+        g.setColour (bad ? meterClip.withAlpha (0.9f) : dimText); g.setFont (font (11.0f));
+        g.drawFittedText (st, monNote, juce::Justification::centredLeft, 1);
+    }
+    void tick() override
+    {
+        if (++ticks % 10 != 0) return;                       // (3 vegades per segon: el text de com va el monitor)
+        bool bad = false;
+        const auto st = monitorState (ses, bad);
+        if (st != shownState) { shownState = st; repaint (monNote); }
     }
     void resized() override
     {
         auto r = getLocalBounds().reduced (8, 6);
         boxIn = r.removeFromLeft (r.getWidth() / 2 - 3);
         r.removeFromLeft (6);
-        boxMon = r.removeFromBottom (168);
+        boxMon = r.removeFromBottom (226);
         r.removeFromBottom (6);
         boxOut = r;
         inView.setBounds (boxIn.reduced (8).withTrimmedTop (24));
@@ -2964,11 +3037,57 @@ public:
             if (! outBoxes[k]->isPopupActive()) outBoxes[k]->setSelectedId (sel, juce::dontSendNotification);
         }
         updating = false;
+        fillMonitorOut();
         repaint (boxMon);
     }
 
 private:
     struct Code { int strip, tap, side; };
+    // La targeta i els canals del monitor (MonitorOut: no són del xou, són d'aquest ordinador)
+    void fillMonitorOut (bool rescan = false)
+    {
+        auto& mo = ses.monitorOut();
+        updating = true;
+        if (rescan || monDev.getNumItems() == 0)
+        {
+            monDev.clear (juce::dontSendNotification);
+            monDev.addItem (U ("— (cap)"), 1);
+            devNames = mo.devices();
+            // les sortides del motor, directe (si el motor és en aquest ordinador, la seva targeta no s'obre també aquí)
+            if (ses.isLocalMotor() && ses.cardName.isNotEmpty()) devNames.removeString (ses.cardName);
+            devNames.insert (0, control::MonitorOut::kMotor);
+            if (mo.chosen().isNotEmpty() && ! devNames.contains (mo.chosen())) devNames.add (mo.chosen());   // (la triada, encara que ara no hi sigui)
+            for (int k = 0; k < devNames.size(); ++k)
+                monDev.addItem (devNames[k] == control::MonitorOut::kMotor
+                                    ? U ("SORTIDES DEL MOTOR") + (ses.cardName.isNotEmpty() ? U (": ") + ses.cardName : juce::String())
+                                    : devNames[k], k + 2);
+        }
+        monDev.setSelectedId (mo.chosen().isEmpty() ? 1 : devNames.indexOf (mo.chosen()) + 2, juce::dontSendNotification);
+        monCh.clear (juce::dontSendNotification);
+        if (mo.direct())
+        {
+            // les sortides del motor (" · en ús": ja hi surt alguna cosa del xou, i el monitor la trepitjaria; el nom d'un
+            // control: ja hi surt el seu monitor). Triades en un altre motor: cap de marcada (se n'ha de triar una)
+            const int n = ses.numOuts();
+            for (int k = 0; k < n; k += 2)
+            {
+                juce::String t = motorPair (k, n);
+                if (const auto other = motorOutMonitor (ses, k); other.isNotEmpty()) t << U (" · ") << other;
+                else if (motorOutUse (ses, k).isNotEmpty()) t << U (" · en ús");
+                monCh.addItem (t, k / 2 + 1);
+            }
+            monCh.setSelectedId (ses.monitorPhys() >= 0 ? mo.firstChannel() / 2 + 1 : 0, juce::dontSendNotification);
+            monCh.setEnabled (n > 2);
+        }
+        else
+        {
+            const auto pairs = mo.channelPairs();
+            for (int k = 0; k < pairs.size(); ++k) monCh.addItem (U ("canals ") + pairs[k], k + 1);
+            monCh.setSelectedId (mo.firstChannel() / 2 + 1, juce::dontSendNotification);
+            monCh.setEnabled (pairs.size() > 1);
+        }
+        updating = false;
+    }
     void rebuild()
     {
         for (auto& c : monComps) removeChildComponent (c.get());
@@ -2994,8 +3113,6 @@ private:
             }
         }
         items.add (U ("—")); codes.push_back ({ -1, 0, 0 });
-        items.add ("MONITOR L"); codes.push_back ({ mixer::kMonitorId, mixer::TapPost, 0 });
-        items.add ("MONITOR R"); codes.push_back ({ mixer::kMonitorId, mixer::TapPost, 1 });
         for (int id : ses.model.stripIds())
         {
             const juce::String n = S (ses.model.name (id));
@@ -3021,17 +3138,17 @@ private:
                 const int i = raw->getSelectedId() - 1;
                 if (i < 0 || updating) return;
                 const auto c = codes[(size_t) i];
-                if (c.strip == -1) ses.model.clearOut (k); else ses.model.setOut (k, c.strip, c.tap, c.side);   // (-1: "—"; el monitor és kMonitorId = -2)
+                if (c.strip == -1) ses.model.clearOut (k); else ses.model.setOut (k, c.strip, c.tap, c.side);   // (-1: "—")
                 ses.changed();
             };
             outContent.addAndMakeVisible (*b);
             outBoxes.push_back (std::move (b));
         }
-        // MONITOR: la font sense solo, PFL / AFL, EXCLUSIU, MONO, DIM i el nivell
+        // MONITOR: la font sense solo, PFL / AFL, EXCLUSIU, MONO, DIM i el nivell; i on surt (la targeta d'aquest ordinador)
         {
             const IdFn mon = [] { return mixer::kMonitorId; };
-            juce::StringArray srcNames { U ("—") };
-            std::vector<double> srcIds { -1.0 };
+            juce::StringArray srcNames { U ("—"), U ("EL PRIMER MAIN") };
+            std::vector<double> srcIds { -1.0, 0.0 };
             for (int id : ses.model.stripIds()) { srcNames.add (kindName (ses.model.kind (id)) + "  " + S (ses.model.name (id))); srcIds.push_back (id); }
             const juce::StringArray taps { "pre", "post" }, tapNames { "PFL (pre-fader)", "AFL (post-fader)" };
             auto add = [this] (std::unique_ptr<juce::Component> c)
@@ -3049,6 +3166,33 @@ private:
             add (std::make_unique<MKnob> (ses, mon, "dimDb", "DIM", wingAccent, -40, 0, -20, "dB", false));
             add (std::make_unique<MKnob> (ses, mon, "lvl", "NIVELL", soloCol, -60, 10, 0, "dB", false));
             if (auto* b = dynamic_cast<juce::TextButton*> (monComps[3].get())) b->setTooltip (U ("Encendre un solo apaga els altres"));
+            if (monDev.getParentComponent() == nullptr)
+            {
+                monDev.setTooltip (U ("On surt el teu monitor: una targeta d'aquest ordinador (el so arriba del motor per la xarxa) o dues "
+                                      "sortides del motor (directe, sense xarxa: p. ex. uns cascos sense fils connectats al motor)"));
+                monCh.setTooltip (U ("Els canals (L i R). Al motor, \"en ús\": ja hi surt alguna cosa del xou, i el monitor la trepitja; "
+                                     "un nom: ja hi surt el monitor d'aquell control"));
+                monDev.beforePopup = [this] { fillMonitorOut (true); };
+                monDev.onChange = [this]
+                {
+                    if (updating) return;
+                    const int k = monDev.getSelectedId() - 2;
+                    const auto err = ses.chooseMonitorOut (k >= 0 && k < devNames.size() ? devNames[k] : juce::String(), 0);
+                    fillMonitorOut();
+                    ses.changed();
+                    if (err.isNotEmpty()) juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("Monitor"), err);
+                };
+                monCh.onChange = [this]
+                {
+                    if (updating || monCh.getSelectedId() <= 0) return;
+                    ses.chooseMonitorOut (ses.monitorOut().chosen(), (monCh.getSelectedId() - 1) * 2);
+                    fillMonitorOut();
+                    ses.changed();
+                };
+                addAndMakeVisible (monDev);
+                addAndMakeVisible (monCh);
+            }
+            fillMonitorOut (true);
         }
         layout();
     }
@@ -3082,12 +3226,24 @@ private:
             for (int k = 0; k < 3; ++k) monComps[(size_t) k]->setBounds (row.removeFromLeft (w).reduced (4, 0));
             a.removeFromTop (6);
             auto row2 = a.removeFromTop (64);
-            monNote = a;
             for (int k = 3; k < 6; ++k) { monComps[(size_t) k]->setBounds (row2.removeFromLeft (92).withSizeKeepingCentre (84, 24)); row2.removeFromLeft (4); }
             for (int k = 6; k < 8; ++k) { monComps[(size_t) k]->setBounds (row2.removeFromLeft (80)); row2.removeFromLeft (4); }
+            a.removeFromTop (8);
+            monCaption = a.removeFromTop (14).withTrimmedLeft (4);
+            auto row3 = a.removeFromTop (26).reduced (4, 1);
+            monCh.setBounds (row3.removeFromRight (150));
+            row3.removeFromRight (6);
+            monDev.setBounds (row3);
+            a.removeFromTop (4);
+            monNote = a.removeFromTop (18).withTrimmedLeft (4);
         }
     }
-    juce::Rectangle<int> boxIn, boxOut, boxMon, monNote;
+    juce::Rectangle<int> boxIn, boxOut, boxMon, monNote, monCaption;
+    RefreshBox monDev;
+    juce::ComboBox monCh;
+    juce::StringArray devNames;
+    juce::String shownState;
+    int ticks = 0;
     std::vector<std::unique_ptr<juce::Component>> monComps;
     juce::Viewport inView, outView;
     juce::Component inContent, outContent;
@@ -3140,7 +3296,8 @@ inline fxkit::ui::Binding fxBinding (Session& ses, int strip, const std::string&
 }
 
 // ============================================================================================================
-// MONITOR (a la barra de dalt): SOLO (s'encén si n'hi ha algun; clic: els treu), DIM, el nivell, el mesurador i on surt
+// MONITOR (a la barra de dalt): el d'aquest control. SOLO (s'encén si n'hi ha algun; clic: els treu), DIM, el nivell, el
+// mesurador i on surt (la targeta d'aquest ordinador)
 // ============================================================================================================
 // LATÈNCIA (a la barra de dalt): el total de l'entrada a la sortida i, a sota, de què surt: la targeta (entrada i
 // sortida, cadascuna amb el seu buffer, la latència del dispositiu i el marge de seguretat; amb dues targetes
@@ -3220,7 +3377,7 @@ private:
     int nPlugs = -1, nFx = -1;
 };
 
-class MonitorBar : public juce::Component
+class MonitorBar : public juce::Component, public juce::SettableTooltipClient
 {
 public:
     explicit MonitorBar (Session& s) : ses (s)
@@ -3241,7 +3398,9 @@ public:
         soloBtn.setButtonText (any ? "SOLO " + juce::String ((int) ses.model.soloed().size()) : juce::String ("SOLO"));
         soloBtn.setTooltip (any ? U ("Hi ha solos al monitor: clic per treure'ls tots") : U ("Cap solo: el monitor escolta la seva font (E/S → MONITOR)"));
         dim.refresh(); lvl.refresh();
-        dest = monitorOuts (ses.model);
+        dest = monitorOuts (ses);
+        bool bad = false;
+        setTooltip (monitorState (ses, bad));
         repaint();
     }
     void tick()
@@ -3250,6 +3409,12 @@ public:
         holdL = std::max (takePeak (m.postL), holdL * 0.85f);
         holdR = std::max (takePeak (m.postR), holdR * 0.85f);
         repaint (meterArea);
+        if (++ticks % 15 == 0)                                 // (dos cops per segon: on surt i com va)
+        {
+            bool bad = false;
+            const auto st = monitorState (ses, bad);
+            if (const auto d = monitorOuts (ses); d != dest || st != getTooltip()) { dest = d; setTooltip (st); repaint (destArea); }
+        }
     }
     void paint (juce::Graphics& g) override
     {
@@ -3283,6 +3448,7 @@ private:
     juce::Rectangle<int> labelArea, meterArea, destArea;
     juce::String dest;
     float holdL = 0, holdR = 0;
+    int ticks = 0;
 };
 
 // ============================================================================================================
@@ -4804,7 +4970,6 @@ private:
         m.setFlag (ids[1], "lc/on", true);
         m.setDynModel (ids[2], "dyn", "LA2A-C"); m.setFlag (ids[2], "dyn/on", true);
         m.setNum (ids[3], "fdr", -12); m.setNum (ids[4], "pan", -60); m.setFlag (ids[5], "mute", true);
-        m.setOut (2, mixer::kMonitorId, mixer::TapPost, 0); m.setOut (3, mixer::kMonitorId, mixer::TapPost, 1);
         m.setSolo (ids[2], true);
         m.addFxInsert (ids[2], "shot-fx", "HALL");
         m.addFxInsert (ids[2], "shot-fx2", "ST-DL");
@@ -5182,10 +5347,140 @@ private:
         auto ma = a.engine.meters (ch), mb = b->engine.meters (ch);
         check (ma != nullptr && mb != nullptr && ma->postL.load() >= 0.49f && mb->dynGr.load() >= 2.9f, "els mesuradors arriben als dos controls");
         check (a.controlsConnected == 2, U ("l'estat del motor: ") + juce::String (a.controlsConnected) + " controls connectats");
+
+        // ---- el monitor de cada control: A fa un SOLO i el sent; B no en sap res i sent el seu (sense font: res)
+        a.monitorOut().forceAudio = true; b->monitorOut().forceAudio = true;      // (com si tinguessin una targeta oberta)
+        b->model.setNum (mixer::kMonitorId, "src", -1); b->changed();
+        a.model.setSolo (ch, true); a.changed();
+        both();
+        check (a.model.solo (ch) && ! b->model.anySolo() && ! lm.motor.model.anySolo(), U ("un SOLO d'A: B no el veu, ni el xou del motor"));
+        {
+            const auto mons = lm.motor.monitors ? lm.motor.monitors() : std::vector<mixer::MonCfg>();
+            bool monA = false, monB = false;
+            for (const auto& mc : mons)
+            {
+                monA |= mc.src.size() == 1 && mc.src[0].strip == ch && mc.src[0].tap == mixer::TapPre && mc.out != nullptr;
+                monB |= mc.src.empty() && mc.out != nullptr;
+            }
+            check (mons.size() == 2 && monA && monB, U ("el motor fa dos monitors: el d'A (el seu solo, PFL) i el de B (sense font)"));
+        }
+        lm.publish();
+        // el motor sona (blocs de 256): l'entrada del canal, a 0,5; mOut, les dues sortides
+        std::vector<std::vector<float>> mOut (2, std::vector<float> (256, 0.0f));
+        auto runMotor = [&] (int blocks)
+        {
+            const int inCh = (int) lm.motor.model.getNum (ch, "in/l", 0);
+            std::vector<std::vector<float>> inBuf (8, std::vector<float> (256, 0.0f));
+            if (inCh >= 0 && inCh < 8) std::fill (inBuf[(size_t) inCh].begin(), inBuf[(size_t) inCh].end(), 0.5f);
+            const float* ins[8]; float* outs[2];
+            for (int k = 0; k < 8; ++k) ins[k] = inBuf[(size_t) k].data();
+            for (int k = 0; k < 2; ++k) outs[k] = mOut[(size_t) k].data();
+            for (int k = 0; k < blocks; ++k) lm.motor.engine.process (ins, 8, outs, 2, 256);
+        };
+        runMotor (40);
+        auto& sa = a.monitorOut().stream();
+        auto& sb = b->monitorOut().stream();
+        for (int k = 0; k < 300 && (sa.blockCount() < 40 || sb.blockCount() < 40); ++k) juce::Thread::sleep (10);
+        {
+            std::vector<float> la (256), ra (256), lb (256), rb (256);
+            sa.read (la.data(), ra.data(), 256, 48000.0);
+            sb.read (lb.data(), rb.data(), 256, 48000.0);
+            float bMax = 0.0f;
+            for (int i = 0; i < 256; ++i) bMax = std::max ({ bMax, std::abs (lb[(size_t) i]), std::abs (rb[(size_t) i]) });
+            check (sa.blockCount() >= 40 && std::abs (la[255] - 0.5f) < 1e-3f && std::abs (ra[255] - 0.5f) < 1e-3f,
+                   U ("el so del monitor d'A arriba a A per la xarxa: el seu solo (") + juce::String (la[255], 4) + ", " + juce::String ((int) sa.blockCount()) + U (" trossos)"));
+            check (sb.blockCount() >= 40 && bMax < 1e-6f, U ("a B li arriba el seu: res (pic ") + juce::String (bMax, 6) + ")");
+        }
+        check (a.monitorTransport() == "UDP" && b->monitorTransport() == "UDP" && a.monitorOut().inbox->udpSeen.load() >= 80,
+               U ("per UDP, a trossos de 128 (") + juce::String ((int) a.monitorOut().inbox->udpSeen.load()) + U (" datagrames a A)"));
+        {
+            // un tallafocs no deixa passar l'UDP cap a B: al cap d'udpTimeoutMs sense res (ni els 'P'), el demana per TCP
+            b->udpTimeoutMs = 200.0;
+            b->monitorOut().inbox->blockUdp = true;
+            for (int k = 0; k < 100 && ! b->monitorUdpFailed(); ++k) { juce::Thread::sleep (10); b->checkUdp(); }
+            both();
+            const auto before = sb.blockCount();
+            runMotor (20);
+            for (int k = 0; k < 300 && sb.blockCount() < before + 40; ++k) juce::Thread::sleep (10);
+            check (b->monitorUdpFailed() && b->monitorTransport() == "TCP" && sb.blockCount() >= before + 40,
+                   U ("l'UDP no arriba a B: torna sol al TCP, i el so hi arriba (") + juce::String ((int) (sb.blockCount() - before)) + U (" trossos)"));
+            b->monitorOut().inbox->blockUdp = false;
+        }
+        lm.server.tickNow();
+        both();
+        check (a.engine.monitorMeters().postL.load() > 0.49f && b->engine.monitorMeters().postL.load() < 1e-6f,
+               U ("cada control veu el mesurador del seu monitor (A ") + juce::String (a.engine.monitorMeters().postL.load(), 3)
+               + ", B " + juce::String (b->engine.monitorMeters().postL.load(), 3) + ")");
+        {
+            // A és en aquest ordinador i tria la targeta del motor: el seu monitor surt directe per OUT 1-2 (sense xarxa)
+            a.chooseMonitorOut (control::MonitorOut::kMotor, 0);
+            a.changed();
+            both();
+            const auto mons = lm.motor.monitors ? lm.motor.monitors() : std::vector<mixer::MonCfg>();
+            bool directA = false, netB = false;
+            for (const auto& mc : mons)
+            {
+                directA |= mc.phys == 0 && mc.out == nullptr && ! mc.src.empty();
+                netB |= mc.phys == -1 && mc.out != nullptr;
+            }
+            check (a.monitorPhys() == 0 && directA && netB, U ("A tria la targeta del motor: el seu monitor hi va directe, sense xarxa; el de B, per la xarxa"));
+            lm.publish();
+            runMotor (40);
+            check (std::abs (mOut[0][255] - 0.5f) < 1e-3f && std::abs (mOut[1][255] - 0.5f) < 1e-3f,
+                   U ("OUT 1-2 del motor: el solo d'A (") + juce::String (mOut[0][255], 4) + ", " + juce::String (mOut[1][255], 4) + ")");
+            lm.server.tickNow();
+            both();
+            const auto seenB = b->otherMonitorOuts(), seenA = a.otherMonitorOuts();
+            check (seenB.size() == 1 && seenB[0].phys == 0 && seenA.empty(),
+                   U ("B veu que el monitor d'A surt per OUT 1-2 del motor (no les triarà sense saber-ho); A no es veu a ell mateix"));
+            a.chooseMonitorOut ({}, 0);                                   // (torna a la xarxa: forceAudio)
+            a.changed();
+            both();
+        }
+        a.model.clearSolo(); a.changed();
+        {
+            // la targeta del monitor de debò: la sortida per defecte d'aquest ordinador, amb silenci (no sona res). S'obre
+            // i no se li canvia la freqüència (pot ser la mateixa que fa servir el motor)
+            juce::PropertiesFile::Options po;
+            juce::PropertiesFile tmp (juce::File::createTempFile ("settings"), po);
+            control::MonitorOut mo (tmp, false);
+            juce::AudioDeviceManager probe;
+            auto& types = probe.getAvailableDeviceTypes();
+            juce::String name;
+            double before = 0.0;
+            if (! types.isEmpty())
+            {
+                types[0]->scanForDevices();
+                const auto names = types[0]->getDeviceNames (false);
+                if (! names.isEmpty())
+                {
+                    name = names[std::max (0, types[0]->getDefaultDeviceIndex (false))];
+                    if (std::unique_ptr<juce::AudioIODevice> d (types[0]->createDevice (name, {})); d != nullptr) before = d->getCurrentSampleRate();
+                }
+            }
+            if (name.isEmpty()) std::printf ("       (sense cap targeta de sortida: no es prova la del monitor)\n");
+            else
+            {
+                const auto err = mo.open (name, 0, false);
+                for (int k = 0; k < 100 && ! mo.isOpen(); ++k) juce::Thread::sleep (10);
+                juce::AudioDeviceManager again;
+                double after = 0.0;
+                if (auto& t2 = again.getAvailableDeviceTypes(); ! t2.isEmpty())
+                {
+                    t2[0]->scanForDevices();
+                    if (std::unique_ptr<juce::AudioIODevice> d (t2[0]->createDevice (name, {})); d != nullptr) after = d->getCurrentSampleRate();
+                }
+                check (err.isEmpty() && mo.isOpen() && mo.wantsAudio() && mo.deviceName() == name && ! mo.channelPairs().isEmpty() && before > 0 && after == before,
+                       U ("la targeta del monitor s'obre (") + name + ", " + juce::String (before, 0) + U (" Hz) i no se li canvia la freqüència")
+                       + (err.isNotEmpty() ? U (": ") + err : juce::String()));
+                mo.close();
+            }
+        }
+
         b = nullptr;
         for (int k = 0; k < 100 && lm.server.controls().size() > 1; ++k) juce::Thread::sleep (10);
         lm.sync();
-        check (lm.server.controls().size() == 1 && a.controlsConnected == 1, U ("B se'n va: en queda un"));
+        check (lm.server.controls().size() == 1 && a.controlsConnected == 1 && lm.motor.monitors().size() == 1, U ("B se'n va: en queda un (i un monitor)"));
         {
             // pel nom de l'ordinador a la xarxa (mDNS: "Nom.local"), com "Connecta't a un altre motor -> Una adreça..."
             const juce::String name = clink::networkName();

@@ -264,7 +264,6 @@ public:
             addChildComponent (t); partOnly.push_back (&t);
         };
         glob (outsT, U ("E/S (SORTIDES)"), U ("Què surt per cada sortida física"));
-        glob (monT, U ("MONITOR"), U ("La configuració del monitor (font, nivell, DIM, MONO...)"));
         glob (recT, U ("GRAVACIÓ"), U ("Les fonts de gravar"));
         scopeHelp.setFont (font (11.0f)); scopeHelp.setColour (juce::Label::textColourId, dimText);
         scopeHelp.setText (U ("Què crida de cada tira. TOTES les canvia totes; cada tira pot tenir els seus. S: és SAFE (no canviarà)."),
@@ -315,13 +314,12 @@ public:
             addChildComponent (t); safePage.push_back (&t);
         };
         gsafe (safeOuts, U ("E/S (SORTIDES)"), "outs");
-        gsafe (safeMon, U ("MONITOR"), "mon");
         gsafe (safeRec, U ("GRAVACIÓ"), "rec");
         allSafeBtn.setButtonText (U ("TOT SAFE"));
         allSafeBtn.setTooltip (U ("Totes les tires, senceres"));
         allSafeBtn.onClick = [this] { for (int id : ses.model.stripIds()) ses.model.setSafe (id, true); ses.changed(); refreshGrids(); };
         noSafeBtn.setButtonText (U ("CAP SAFE"));
-        noSafeBtn.setTooltip (U ("Cap tira ni cap mòdul (les E/S, el monitor i la gravació es queden com són)"));
+        noSafeBtn.setTooltip (U ("Cap tira ni cap mòdul (les E/S i la gravació es queden com són)"));
         noSafeBtn.onClick = [this] { for (int id : ses.model.stripIds()) ses.model.setSafe (id, false); ses.model.setGlobalSafeMods (0); ses.changed(); refreshGrids(); };
         for (auto* b : { &allSafeBtn, &noSafeBtn }) { addChildComponent (*b); safePage.push_back (b); }
         for (auto* g : { &safeHead, &safeBody })
@@ -468,7 +466,7 @@ public:
             scopeLbl.setBounds (partA.removeFromTop (18));
             auto gr = partA.removeFromTop (24);
             const int gw = gr.getWidth() / 3;
-            for (auto* tg : { &outsT, &monT, &recT }) tg->setBounds (gr.removeFromLeft (gw));
+            for (auto* tg : { &outsT, &recT }) tg->setBounds (gr.removeFromLeft (gw));
             partA.removeFromTop (4);
             scopeHelp.setBounds (partA.removeFromTop (18));
             placeGrid (scopeHead, scopeView, scopeBody, partA);
@@ -478,7 +476,7 @@ public:
             auto a = r;
             safeHelp.setBounds (a.removeFromTop (34));
             auto gr = a.removeFromTop (26);
-            for (auto* tg : { &safeOuts, &safeMon, &safeRec }) tg->setBounds (gr.removeFromLeft (180));
+            for (auto* tg : { &safeOuts, &safeRec }) tg->setBounds (gr.removeFromLeft (180));
             noSafeBtn.setBounds (gr.removeFromRight (100).reduced (0, 2));
             gr.removeFromRight (6);
             allSafeBtn.setBounds (gr.removeFromRight (110).reduced (0, 2));
@@ -640,7 +638,6 @@ private:
             }
             scopeCache = sc::scope (m, sel.first, sel.second);
             outsT.setToggleState (scopeCache.outs, juce::dontSendNotification);
-            monT.setToggleState (scopeCache.mon, juce::dontSendNotification);
             recT.setToggleState (scopeCache.rec, juce::dontSendNotification);
             refreshGrids();
         }
@@ -677,7 +674,7 @@ private:
     void saveScope()            // (les seccions globals)
     {
         auto s = scopeCache;
-        s.outs = outsT.getToggleState(); s.mon = monT.getToggleState(); s.rec = recT.getToggleState();
+        s.outs = outsT.getToggleState(); s.rec = recT.getToggleState();
         putScope (s);
     }
     void putScope (const mixer::Model::Scope& s)
@@ -857,7 +854,6 @@ private:
         if (tab == 0 && sc::valid (ses.model, sel.first, sel.second)) scopeCache = sc::scope (ses.model, sel.first, sel.second);
         refreshGrids();
         safeOuts.setToggleState (ses.model.globalSafe ("outs"), juce::dontSendNotification);
-        safeMon.setToggleState (ses.model.globalSafe ("mon"), juce::dontSendNotification);
         safeRec.setToggleState (ses.model.globalSafe ("rec"), juce::dontSendNotification);
         if (tab == 2)
         {
@@ -886,13 +882,13 @@ private:
     juce::Label nameLbl, pcLbl, pcInfo, tcLbl, tcInfo, scopeLbl, songInfo, empty;
     juce::TextEditor nameEd, pcEd, tcEd;
     juce::TextButton tcNowBtn;
-    juce::ToggleButton outsT, monT, recT;
+    juce::ToggleButton outsT, recT;
     juce::Label scopeHelp;
     ModGrid scopeHead, scopeBody;
     juce::Viewport scopeView;
     // RECALL SAFE
     juce::Label safeHelp;
-    juce::ToggleButton safeOuts, safeMon, safeRec;
+    juce::ToggleButton safeOuts, safeRec;
     juce::TextButton allSafeBtn, noSafeBtn;
     ModGrid safeHead, safeBody;
     juce::Viewport safeView;

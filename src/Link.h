@@ -6,14 +6,18 @@
 //   'M'  els mesuradors (binari: vegeu Meters a MotorServer.h)
 //   'R'  l'espectre de l'RTA (binari)
 //   'V'  una imatge de la finestra d'un plugin (binari: PluginView.h)
+//   'A'  el so del monitor d'un control, si l'UDP no hi arriba (binari: vegeu audioBlock; normalment va per UDP)
 //
 // Pipe: una connexió. Enviar no espera mai: els blocs van a una cua que buida un fil seu (si la xarxa va lenta, un
-// bloc de mesuradors substitueix el que encara no havia sortit). El que arriba va a una altra cua, que l'amo buida al
+// bloc de mesuradors substitueix el que encara no havia sortit). El so ('A') passa al davant de la resta (darrere del
+// so que ja hi era) i, si se n'acumula massa, el més vell es llença. El que arriba va a una altra cua, que l'amo buida al
 // fil de missatges (onReceive avisa que n'hi ha; waitNext espera, per a les crides que volen resposta).
 #pragma once
 #include <juce_events/juce_events.h>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -42,9 +46,9 @@ inline constexpr int kPort = 52710;                 // TCP: el motor escolta aqu
 inline constexpr int kDiscoveryPort = 52711;        // UDP: l'anunci del motor (juce::NetworkServiceDiscovery)
 inline constexpr const char* kService = "consolelab.mixer.motor";
 inline constexpr juce::uint32 kMagic = 0x434c4d31; // "CLM1"
-inline constexpr int kProto = 1;                    // la versió del protocol (el motor no accepta controls d'una altra)
+inline constexpr int kProto = 2;                    // la versió del protocol (el motor no accepta controls d'una altra)
 
-enum : char { Json = 'J', MetersMsg = 'M', RtaMsg = 'R', ViewMsg = 'V' };
+enum : char { Json = 'J', MetersMsg = 'M', RtaMsg = 'R', ViewMsg = 'V', AudioMsg = 'A' };
 
 inline juce::MemoryBlock pack (const wing::JValue& v)
 {
@@ -183,6 +187,22 @@ public:
         outCv.notify_all();
     }
     void post (const wing::JValue& v) { post (pack (v)); }
+    // El so (AudioMsg): davant de tot el que no és so; si n'hi ha més de maxQueued a la cua, el més vell es llença
+    // (torna quants se n'han llençat)
+    int postAudio (juce::MemoryBlock b, int maxQueued)
+    {
+        const std::lock_guard<std::mutex> l (outMutex);
+        auto isAudio = [] (const juce::MemoryBlock& x) { return x.getSize() > 0 && static_cast<const char*> (x.getData())[0] == AudioMsg; };
+        int n = 0, lost = 0;
+        for (const auto& x : out) n += isAudio (x) ? 1 : 0;
+        for (auto it = out.begin(); n >= maxQueued && it != out.end();)
+            if (isAudio (*it)) { it = out.erase (it); --n; ++lost; } else ++it;
+        auto at = out.begin();
+        while (at != out.end() && isAudio (*at)) ++at;
+        out.insert (at, std::move (b));
+        outCv.notify_all();
+        return lost;
+    }
 
     // (fil de missatges) El següent que ha arribat, en ordre
     bool next (juce::MemoryBlock& b)
@@ -264,9 +284,11 @@ private:
     }
 };
 
+inline juce::uint32 floatBits (float f) { juce::uint32 u; std::memcpy (&u, &f, 4); return u; }
+
 // ---- Els mesuradors, en binari ---------------------------------------------------------------------------------------
 // [ 'M' ][ int32 n ] n × [ int32 id, float inL, inR, postL, postR, gateGr, dynGr, uint8 bandes, float × bandes ]
-// i al final el monitor [ float postL, postR ] (id kMonitorId no hi va)
+// i al final el monitor del control que el rep [ float postL, postR ] (id kMonitorId no hi va: finish, per a cada control)
 struct MeterWriter
 {
     juce::MemoryOutputStream s;
@@ -280,14 +302,102 @@ struct MeterWriter
         for (int b = 0; b < bands; ++b) s.writeFloat (eq[b]);
         ++n;
     }
+    // (es pot cridar diverses vegades: un bloc per a cada control, amb el seu monitor)
     juce::MemoryBlock finish (float monL, float monR)
     {
-        s.writeFloat (monL); s.writeFloat (monR);
         auto b = s.getMemoryBlock();
         const juce::int32 le = juce::ByteOrder::swapIfBigEndian ((juce::int32) n);
         std::memcpy (static_cast<char*> (b.getData()) + 1, &le, 4);
+        const float tail[2] = { monL, monR };
+        for (float v : tail)
+        {
+            const juce::uint32 bits = juce::ByteOrder::swapIfBigEndian (floatBits (v));
+            b.append (&bits, 4);
+        }
         return b;
     }
 };
+
+// ---- El so del monitor, en binari --------------------------------------------------------------------------------------
+// [ 'A' ][ int64 index ][ float freqüència ][ uint16 n ] n × [ int24 L, int24 R ]   (index: el número de la primera mostra)
+// Va per UDP (un datagrama per tros, amb el testimoni del control al davant: udpAudio) o, si l'UDP no hi arriba, per la
+// connexió TCP (audioBlock). Per UDP, el motor també hi envia 'P' (udpPing) 4 vegades per segon: així el control sap
+// que l'UDP li arriba encara que no hi hagi so.
+inline constexpr int kAudioHeader = 1 + 8 + 4 + 2;
+inline constexpr int kUdpHeader = 4;                // el testimoni (uint32)
+enum : char { PingMsg = 'P' };
+// Escriu un bloc 'A' a d (hi ha de cabre kAudioHeader + n * 6 bytes); torna quants
+inline int writeAudio (juce::uint8* d, int64_t index, double rate, const float* lr, int n)
+{
+    d[0] = (juce::uint8) AudioMsg;
+    const juce::int64 ix = juce::ByteOrder::swapIfBigEndian ((juce::int64) index);
+    std::memcpy (d + 1, &ix, 8);
+    const juce::uint32 rb = juce::ByteOrder::swapIfBigEndian (floatBits ((float) rate));
+    std::memcpy (d + 9, &rb, 4);
+    d[13] = (juce::uint8) (n & 0xff); d[14] = (juce::uint8) ((n >> 8) & 0xff);
+    juce::uint8* o = d + kAudioHeader;
+    for (int i = 0; i < 2 * n; ++i)
+    {
+        const int v = (int) std::lrint (juce::jlimit (-1.0f, 1.0f, lr[i]) * 8388607.0f);
+        o[0] = (juce::uint8) (v & 0xff); o[1] = (juce::uint8) ((v >> 8) & 0xff); o[2] = (juce::uint8) ((v >> 16) & 0xff);
+        o += 3;
+    }
+    return kAudioHeader + n * 6;
+}
+inline juce::MemoryBlock audioBlock (int64_t index, double rate, const float* lr, int n)
+{
+    juce::MemoryBlock b ((size_t) (kAudioHeader + n * 6));
+    writeAudio (static_cast<juce::uint8*> (b.getData()), index, rate, lr, n);
+    return b;
+}
+// Llegeix un bloc 'A' (L i R han de tenir lloc per a 65535 mostres); torna n (0: no és un bloc d'àudio bo)
+inline int readAudio (const juce::uint8* d, size_t size, int64_t& index, double& rate, float* L, float* R)
+{
+    if (size < (size_t) kAudioHeader || d[0] != (juce::uint8) AudioMsg) return 0;
+    juce::int64 ix; std::memcpy (&ix, d + 1, 8);
+    juce::uint32 rb; std::memcpy (&rb, d + 9, 4);
+    index = (int64_t) juce::ByteOrder::swapIfBigEndian (ix);
+    rb = juce::ByteOrder::swapIfBigEndian (rb);
+    float fr; std::memcpy (&fr, &rb, 4);
+    rate = (double) fr;
+    const int n = (int) d[13] | ((int) d[14] << 8);
+    if (size < (size_t) (kAudioHeader + n * 6)) return 0;
+    const juce::uint8* o = d + kAudioHeader;
+    auto get = [&o]
+    {
+        int v = (int) o[0] | ((int) o[1] << 8) | ((int) o[2] << 16);
+        if (v & 0x800000) v -= 0x1000000;
+        o += 3;
+        return (float) v / 8388607.0f;
+    };
+    for (int i = 0; i < n; ++i) { L[i] = get(); R[i] = get(); }
+    return n;
+}
+inline int readAudio (const juce::MemoryBlock& b, int64_t& index, double& rate, float* L, float* R)
+{
+    return readAudio (static_cast<const juce::uint8*> (b.getData()), b.getSize(), index, rate, L, R);
+}
+// Un datagrama: [ uint32 testimoni ][ 'A' ... ] o [ uint32 testimoni ][ 'P' ]. A d hi ha de cabre kUdpHeader + 1 +
+// (n > 0: kAudioHeader + n * 6); torna quants bytes
+inline int udpAudio (juce::uint8* d, juce::uint32 tok, int64_t index, double rate, const float* lr, int n)
+{
+    const juce::uint32 t = juce::ByteOrder::swapIfBigEndian (tok);
+    std::memcpy (d, &t, 4);
+    return kUdpHeader + writeAudio (d + kUdpHeader, index, rate, lr, n);
+}
+inline int udpPing (juce::uint8* d, juce::uint32 tok)
+{
+    const juce::uint32 t = juce::ByteOrder::swapIfBigEndian (tok);
+    std::memcpy (d, &t, 4);
+    d[kUdpHeader] = (juce::uint8) PingMsg;
+    return kUdpHeader + 1;
+}
+// El testimoni d'un datagrama (0: massa curt)
+inline juce::uint32 udpToken (const juce::uint8* d, int size)
+{
+    if (size < kUdpHeader + 1) return 0;
+    juce::uint32 t; std::memcpy (&t, d, 4);
+    return juce::ByteOrder::swapIfBigEndian (t);
+}
 
 } // namespace clink

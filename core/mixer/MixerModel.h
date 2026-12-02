@@ -22,14 +22,12 @@
 //                   "sends": [ { "to": 9, "on": true, "lvl": 0, "tap": "in" | "pre" | "post", "pan": 0 } ],
 //                   "mode": "pre" | "post" | "sub" } ],     (només els busos) com hi arriben TOTS els envios: el mode del bus
 //                          mana sobre el "tap" de cada envio; "sub" (subgrup): post-fader i post-pan a 0 dB, només ON
-//     "outs": [ { "phys": 0, "strip": 9, "tap": "post", "side": "L" } ],  sortides físiques (0 = la 1; strip -2: el monitor)
-//     "mon": { "src": 1, "lvl": 0, "dim": false, "dimDb": -20, "mono": false, "excl": false,
-//              "chTap": "pre", "busTap": "post" },          el monitor: la font sense solo, i PFL / AFL dels solos
+//     "outs": [ { "phys": 0, "strip": 9, "tap": "post", "side": "L" } ],  sortides físiques (0 = la 1)
 //     "allOrder": [ 3, 9, 1, ... ],                          l'ordre de CANALS -> TOTS (lliure: canals i busos barrejats)
 //     "rec": { "src": [ { "strip": 9, "tap": "post" } ] },   el que es grava (recSources; sense: el primer main)
 //     "gangs": [ { "name": "GANG 1", "color": "RRGGBB", "on": true, "strips": [ 3, 4 ], "mods": [ "fader" ] } ],
 //                                                            GANGS: les tires que es mouen juntes (vegeu GANGS)
-//     "safe": { "outs": false, "mon": true, "rec": true,   RECALL SAFE de les seccions globals (les escenes no les toquen)
+//     "safe": { "outs": false, "rec": true,                RECALL SAFE de les seccions globals (les escenes no les toquen)
 //               "mods": [ "mute" ] },                        i dels mòduls de totes les tires
 //     "scenes": { ... } }                                    les escenes del xou (Scenes.h): a part (show(); no és a snapshot())
 //
@@ -39,7 +37,11 @@
 // "color": el color que tria l'usuari (RRGGBB); un número (les escenes d'abans) o "": cap. "colorStrong": FORT (el
 // tenyit es veu més; per defecte, no).
 //
-// Els SOLO no són de l'escena (no es desen ni compten com a canvi): el model els guarda a part (soloed()).
+// El monitor no és del xou: cada control té el seu (els seus SOLO i els seus valors) i el motor fa un monitor per a cada
+// control. Aquest model en guarda un (el del control que el fa servir): els solos (soloed()) i els valors (monitor():
+//   { "src": 0, "lvl": 0, "dim": false, "dimDb": -20, "mono": false, "excl": false, "chTap": "pre", "busTap": "post" }
+// "src": la font sense solo (0: el primer main; -1: cap), PFL / AFL dels solos). No es desen al xou ni compten com a canvi.
+// Les escenes d'abans amb "mon" i sortides amb "strip": -2 (el monitor a la targeta del motor) en perden aquesta part.
 //
 // Totes les tires són iguals; la mena (canal, bus, matriu, main) només canvia els valors de quan es creen i com es
 // mostren. L'ordre sempre va per grups: canals, busos, mains, matrius (dins de cada grup, el que triï l'usuari). La
@@ -123,6 +125,9 @@ public:
         for (const auto& s : strips()->items) top = std::max (top, (int) num (&s, "id", 0));
         if (root.child ("nextId") == nullptr || root.child ("nextId")->number() <= top) root.make ("nextId")->setNumber (top + 1);
         groupOrder();
+        // (les d'abans: el monitor era del xou, i podia sortir per la targeta del motor)
+        eraseKey (root, "mon");
+        eraseIf (*root.child ("outs"), [] (const JValue& o) { return (int) num (&o, "strip", -1) == kMonitorId; });
         ensureMon();
         busModes();
         for (auto& x : strips()->items) if (JValue* e = x.child ("eq")) migrateEq (*e);
@@ -220,8 +225,9 @@ public:
         return true;
     }
     uint64_t version() const { return ver; }                 // puja a cada canvi de l'escena
-    uint64_t stateVersion() const { return ver + soloVer; }  // també amb els solos (cal un pla nou)
+    uint64_t stateVersion() const { return ver + soloVer + monVer; }  // també amb el monitor (cal un pla nou)
     uint64_t soloVersion() const { return soloVer; }         // només els solos
+    uint64_t monitorVersion() const { return monVer; }       // només els valors del monitor (monitor())
     uint64_t showVersion() const { return showVer; }         // només les escenes (show(); touchShow)
 
     // ---- La rèplica (Sync.h): el motor i cada control (la interfície) tenen el seu Model, i es passen els canvis -----
@@ -314,7 +320,6 @@ public:
         list.erase (it);
         for (auto& x : list) if (JValue* sn = x.child ("sends")) eraseIf (*sn, [&] (const JValue& s) { return (int) num (&s, "to", -1) == id; });
         eraseIf (*root.child ("outs"), [&] (const JValue& o) { return (int) num (&o, "strip", -1) == id; });
-        if ((int) getNum (kMonitorId, "src", -1) == id) root.make ("mon/src")->setNumber (-1);
         solos.erase (std::remove (solos.begin(), solos.end(), id), solos.end());
         for (int g = 0; g < gangCount(); ++g)
             if (JValue* a = gangAt (g)->child ("strips")) eraseIf (*a, [&] (const JValue& e) { return (int) e.number (-1) == id; });
@@ -460,7 +465,7 @@ public:
     }
 
     // ---- Valors d'una tira (camí: "fdr", "gate/thr", "eq/bands/2/g", "sends/0/lvl") ----------------------
-    // (id = kMonitorId: els valors del monitor, "lvl", "dim", "src"...)
+    // (id = kMonitorId: els valors del monitor, "lvl", "dim", "src"...: no són del xou)
     bool has (int id, const std::string& path) const { return node (obj (id), path) != nullptr; }
     double getNum (int id, const std::string& path, double def = 0.0) const { return num (obj (id), path, def); }
     bool getFlag (int id, const std::string& path) const { const JValue* v = node (obj (id), path); return v && v->boolean(); }
@@ -480,7 +485,7 @@ public:
             const Law l = had ? lawOf (m, p) : Law {};
             t->setNumber (l.kind == Law::Same || t->type != JValue::Number ? v : l.move (t->number(), old, v));
         });
-        changed();
+        touch (id);
     }
     void setFlag (int id, const std::string& path, bool b)
     {
@@ -488,7 +493,7 @@ public:
         if (j == nullptr) return;
         j->setBool (b);
         forGang (id, path, [&] (int m, const std::string& p) { if (JValue* t = make (strip (m), p)) t->setBool (b); });
-        changed();
+        touch (id);
     }
     void setText (int id, const std::string& path, const std::string& s)
     {
@@ -496,10 +501,10 @@ public:
         if (j == nullptr) return;
         j->setString (s);
         forGang (id, path, [&] (int m, const std::string& p) { if (JValue* t = make (strip (m), p)) t->setString (s); });
-        changed();
+        touch (id);
     }
     // Només a aquesta tira (encara que sigui d'un gang)
-    void setFlagAlone (int id, const std::string& path, bool b) { if (JValue* j = make (obj (id), path)) { j->setBool (b); changed(); } }
+    void setFlagAlone (int id, const std::string& path, bool b) { if (JValue* j = make (obj (id), path)) { j->setBool (b); touch (id); } }
 
     // ---- GANGS: tires que es mouen juntes ------------------------------------------------------------------
     // "gangs": [ { "name": "GANG 1", "color": "RRGGBB", "on": true, "strips": [ 3, 4 ], "mods": [ "fader", "mute" ] } ]
@@ -699,8 +704,48 @@ public:
         ++soloVer;
     }
     void clearSolo() { if (! solos.empty()) { solos.clear(); ++soloVer; } }
-    // La presa d'un solo: els canals, mon/chTap (PFL per defecte); busos, matrius i mains, mon/busTap (AFL)
-    int soloTap (int id) const { return tapOf (getText (kMonitorId, kind (id) == Kind::Channel ? "chTap" : "busTap")) == TapPost ? TapPost : TapPre; }
+    // La presa d'un solo: els canals, chTap del monitor (PFL per defecte); busos, matrius i mains, busTap (AFL)
+    int soloTap (int id) const { return soloTapOf (id, mon); }
+    int soloTapOf (int id, const JValue& m) const
+    {
+        const bool ch = kind (id) == Kind::Channel;
+        const std::string t = text (&m, ch ? "chTap" : "busTap");
+        return t.empty() ? (ch ? TapPre : TapPost) : tapOf (t) == TapPost ? TapPost : TapPre;
+    }
+
+    // ---- El monitor d'un control (no és del xou) ------------------------------------------------------------
+    // Els valors (vegeu la capçalera). setMonitor: uns d'un altre lloc (la configuració del control), amb els que hi faltin
+    const JValue& monitor() const { return mon; }
+    void setMonitor (const JValue& v)
+    {
+        mon = v;
+        if (! mon.isObject()) { mon = JValue(); mon.type = JValue::Object; }
+        ensureMon();
+        ++monVer;
+    }
+    // La font sense solo d'uns valors: la tira (-1: cap). "src" 0, o una tira que no hi és: el primer main
+    int monitorSource (const JValue& m) const
+    {
+        const int s = (int) num (&m, "src", 0);
+        if (s < 0) return -1;
+        if (s > 0 && strip (s) != nullptr) return s;
+        for (const auto& x : strips()->items) if (text (&x, "kind") == "main") return (int) num (&x, "id", -1);
+        return -1;
+    }
+    // Un monitor amb aquests solos i aquests valors (els d'un control: el motor en fa un per a cadascun), amb les tires
+    // d'ara (les que no hi són, fora). Els solos o, si no n'hi ha cap, la font (post)
+    MonCfg monitorCfg (const std::vector<int>& ids, const JValue& m) const
+    {
+        MonCfg c;
+        for (int id : ids) if (strip (id) != nullptr) c.src.push_back ({ id, soloTapOf (id, m) });
+        if (c.src.empty()) if (const int s = monitorSource (m); s > 0) c.src.push_back ({ s, TapPost });
+        c.lvl = (float) num (&m, "lvl", 0);
+        c.dim = flag (&m, "dim");
+        c.dimDb = (float) num (&m, "dimDb", -20);
+        c.mono = flag (&m, "mono");
+        return c;
+    }
+    MonCfg monitorCfg() const { return monitorCfg (solos, mon); }       // (el d'aquest model)
 
     // GATE o COMP (slot "gate" / "dyn"): un model nou, amb els seus valors per defecte (es queda l'ON)
     // Posa un plugin al lloc "gate" o "dyn" (fields: els camps d'un insert de plugin); es queda l'ON del lloc
@@ -898,8 +943,8 @@ public:
     // La foto que es desa a una sub-escena: tot el xou menys les escenes
     const JValue& picture() const { return root; }
     // RECALL SAFE: el que les escenes no toquen. Per tira, uns mòduls ("safe" a la tira: true, tots; o [ "mute", ... ]);
-    // per a totes les tires, uns mòduls ("safe/mods" a l'arrel); i les seccions globals ("outs": E/S, "mon": el monitor,
-    // "rec": la gravació). safe(): la tira sencera
+    // per a totes les tires, uns mòduls ("safe/mods" a l'arrel); i les seccions globals ("outs": E/S, "rec": la
+    // gravació). safe(): la tira sencera
     unsigned safeMods (int id) const { return modsOf (node (strip (id), "safe")); }
     void setSafeMods (int id, unsigned m)
     {
@@ -931,7 +976,7 @@ public:
     {
         unsigned mods = ModAll;
         std::map<int, unsigned> strips;
-        bool outs = true, mon = false, rec = false;
+        bool outs = true, rec = false;
         unsigned of (int id) const { const auto it = strips.find (id); return (it != strips.end() ? it->second : mods) & ModAll; }
     };
     // Crida una foto (picture()) amb aquest abast. Les tires han de ser-hi ara (no se'n creen ni se n'esborren); de cada
@@ -991,15 +1036,8 @@ public:
                 for (const auto& e : o->items)
                 {
                     const int st = (int) num (&e, "strip", -1);
-                    if (st == kMonitorId || strip (st) != nullptr) d.items.push_back (e);
+                    if (strip (st) != nullptr) d.items.push_back (e);
                 }
-            }
-        if (sc.mon && ! globalSafe ("mon"))
-            if (const JValue* v = snap.child ("mon"); v != nullptr && v->isObject())
-            {
-                *root.make ("mon") = *v;
-                if (strip ((int) getNum (kMonitorId, "src", -1)) == nullptr) root.make ("mon/src")->setNumber (-1);
-                ensureMon();
             }
         if (sc.rec && ! globalSafe ("rec"))
         {
@@ -1222,14 +1260,7 @@ public:
             st.strips.push_back (std::move (c));
         }
         st.outs = outs();
-        // el monitor: els solos o, si no n'hi ha cap, la font (post)
-        if (! solos.empty()) for (int id : solos) st.mon.src.push_back ({ id, soloTap (id) });
-        else if (const int src = (int) getNum (kMonitorId, "src", -1); strip (src) != nullptr) st.mon.src.push_back ({ src, TapPost });
-        st.mon.lvl = (float) getNum (kMonitorId, "lvl", 0);
-        st.mon.dim = getFlag (kMonitorId, "dim");
-        st.mon.dimDb = (float) getNum (kMonitorId, "dimDb", -20);
-        st.mon.mono = getFlag (kMonitorId, "mono");
-        return st;
+        return st;                                           // (els monitors els hi posa el motor: un per control, monitorCfg)
     }
 
     // ---- Lectura de qualsevol node (camí amb barres; els números entren als vectors) ----------------------
@@ -1263,7 +1294,8 @@ public:
 private:
     JValue root;
     JValue scenes;                                           // les escenes del xou (show(); Scenes.h)
-    uint64_t ver = 0, soloVer = 0, showVer = 0;
+    JValue mon;                                              // el monitor (no és del xou: monitor())
+    uint64_t ver = 0, soloVer = 0, showVer = 0, monVer = 0;
     std::vector<int> solos;                                  // (en l'ordre que s'han encès)
 
     // Un gang (nullptr: no hi és)
@@ -1279,17 +1311,17 @@ private:
                 if (const std::string p = gangPath (id, m, path); ! p.empty()) f (m, p);
     }
 
-    JValue* obj (int id) { return id == kMonitorId ? root.child ("mon") : strip (id); }
-    const JValue* obj (int id) const { return id == kMonitorId ? root.child ("mon") : strip (id); }
+    JValue* obj (int id) { return id == kMonitorId ? &mon : strip (id); }
+    const JValue* obj (int id) const { return id == kMonitorId ? &mon : strip (id); }
+    // Un canvi: del xou, o del monitor (no és del xou: no compta com a canvi)
+    void touch (int id) { if (id == kMonitorId) ++monVer; else changed(); }
     // El monitor amb els valors que hi faltin (la font: el primer main)
     void ensureMon()
     {
-        JValue* m = root.make ("mon");
+        JValue* m = &mon;
         if (m->type != JValue::Object) { *m = JValue(); m->type = JValue::Object; }
-        int main = -1;
-        for (const auto& x : strips()->items) if (text (&x, "kind") == "main") { main = (int) num (&x, "id", -1); break; }
         auto def = [m] (const char* k) { return m->child (k) == nullptr ? m->make (k) : nullptr; };
-        if (JValue* v = def ("src"))    v->setNumber (main);
+        if (JValue* v = def ("src"))    v->setNumber (0);
         if (JValue* v = def ("lvl"))    v->setNumber (0);
         if (JValue* v = def ("dim"))    v->setBool (false);
         if (JValue* v = def ("dimDb"))  v->setNumber (-20);

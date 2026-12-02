@@ -2,6 +2,9 @@
 // busos, matrius i mains: totes iguals, tantes com calgui), els envios entre tires (graf lliure, sense bucles) i les
 // sortides físiques i el monitor (solo). El fa el model (MixerModel.h) a partir de l'escena (JSON).
 #pragma once
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -72,26 +75,81 @@ struct StripCfg
     std::string sig;                                 // el que afecta el processat (si no canvia, no es reconfigura)
 };
 
-// El monitor (cascos / falca de l'operador) té aquest id: una sortida física amb strip = kMonitorId hi treu el monitor
+// Els valors del monitor (els cascos de l'operador) es llegeixen i s'escriuen com els d'una tira, amb aquest id
+// (Model::getNum (kMonitorId, "lvl")). Cada control té el seu monitor: no són del xou.
 constexpr int kMonitorId = -2;
 
 struct OutCfg { int phys = 0; int strip = -1; int tap = TapPost; int side = 0; };   // side: 0 = L, 1 = R
 
-// Monitor: la suma del que s'escolta (les tires amb SOLO, o la font quan no n'hi ha cap), amb el nivell, el DIM i el MONO
+// La sortida d'un monitor: el fil d'àudio hi deixa el so (L i R, intercalats) i un altre fil l'en treu (el que l'envia
+// al seu control). Un sol escriptor i un sol lector, sense bloquejar ni reservar memòria. Si el lector no hi arriba, el
+// que no hi cap es perd (dropped).
+class MonRing
+{
+public:
+    explicit MonRing (int frames = 1 << 15)
+    {
+        while (cap < frames) cap <<= 1;
+        buf.assign ((size_t) cap * 2, 0.0f);
+    }
+    // (fil d'àudio)
+    void write (const float* L, const float* R, int n)
+    {
+        const uint64_t w = wr.load (std::memory_order_relaxed), r = rd.load (std::memory_order_acquire);
+        const int room = cap - (int) (w - r);
+        if (n > room) { dropped.fetch_add ((uint64_t) (n - room), std::memory_order_relaxed); n = room; }
+        for (int i = 0; i < n; ++i)
+        {
+            const size_t k = (size_t) ((w + (uint64_t) i) & (uint64_t) (cap - 1)) * 2;
+            buf[k] = L[i]; buf[k + 1] = R[i];
+        }
+        wr.store (w + (uint64_t) n, std::memory_order_release);
+    }
+    // (el lector) fins a maxFrames mostres (intercalades) a out; torna quantes. first: el número de la primera (les que
+    // ja s'han llegit abans)
+    int read (float* out, int maxFrames, uint64_t& first)
+    {
+        const uint64_t r = rd.load (std::memory_order_relaxed), w = wr.load (std::memory_order_acquire);
+        const int n = (int) std::min<uint64_t> (w - r, (uint64_t) maxFrames);
+        for (int i = 0; i < n; ++i)
+        {
+            const size_t k = (size_t) ((r + (uint64_t) i) & (uint64_t) (cap - 1)) * 2;
+            out[2 * i] = buf[k]; out[2 * i + 1] = buf[k + 1];
+        }
+        first = r;
+        rd.store (r + (uint64_t) n, std::memory_order_release);
+        return n;
+    }
+    // (el lector) quantes n'hi ha per llegir
+    int available() const { return (int) (wr.load (std::memory_order_acquire) - rd.load (std::memory_order_relaxed)); }
+    std::atomic<uint64_t> dropped { 0 };
+
+private:
+    int cap = 1024;
+    std::vector<float> buf;
+    std::atomic<uint64_t> wr { 0 }, rd { 0 };
+};
+
+// Un monitor: la suma del que s'escolta (les tires amb SOLO, o la font quan no n'hi ha cap), amb el nivell, el DIM i el
+// MONO. Cada control en té un (key), i el so va a out.
 struct MonSrc { int strip = -1; int tap = TapPost; };
 struct MonCfg
 {
+    int key = 0;                                     // de qui és (el motor: un número per control)
     std::vector<MonSrc> src;                         // PFL = TapPre, AFL = TapPost
     float lvl = 0.0f;                                // dB
     bool dim = false, mono = false;
     float dimDb = -20.0f;
+    std::shared_ptr<MonRing> out;                    // on va el so (nullptr: enlloc; el mesurador sí que es mou)
+    int phys = -1;                                   // >= 0: també surt directe per les sortides phys, phys + 1 de la
+                                                     // targeta del motor (p. ex. uns cascos sense fils com a cue)
 };
 
 struct MixState
 {
     std::vector<StripCfg> strips;
     std::vector<OutCfg> outs;
-    MonCfg mon;
+    std::vector<MonCfg> mons;                        // un per control
 };
 
 } // namespace mixer

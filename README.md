@@ -22,11 +22,15 @@ xarxa (vegeu "Motor i controls").
   (sense la seva finestra i sense que passi al davant del control). Mentre no hi és, la pantalla d'espera ho diu; si la
   connexió es talla, s'hi torna a connectar sol i continua on era. Si al cap d'una estona no el troba (10 s; el d'aquest
   Mac, que pot estar engegant-se, 20 s), la mateixa pantalla deixa **triar-ne un altre**: aquest Mac, els que es veuen a
-  la xarxa o una adreça (IP i port). Mentrestant continua provant el d'ara: si arriba, s'hi connecta sol. Si el motor és amagat, un clic a la seva icona del
+  la xarxa o una adreça (IP i port). Mentrestant continua provant el d'ara: si arriba, s'hi connecta sol. La pantalla
+  diu per què no s'hi connecta: no hi ha cap motor en aquell port, l'ordinador no respon, el Mac no deixa sortir el
+  control a la xarxa local (Configuració del Sistema → Privadesa i seguretat → Xarxa local), o el motor accepta la
+  connexió però no contesta (penjat). Si el motor és amagat, un clic a la seva icona del
   Dock (o obrir-lo des del Finder) fa veure la seva finestra.
 - **Diversos controls alhora:** tots veuen i toquen el mateix xou. El que fa un (un fader, un canal nou, cridar una
   escena) apareix als altres de seguida; si dos toquen el mateix control alhora, guanya l'últim que arriba al motor, i
   tots acaben igual. Cada control té la seva vista: la pàgina, el canal obert, les finestres a part, "Sense gràfics".
+  I el seu **monitor**: els seus SOLO i el que sent als cascos (vegeu "Solo i monitor"); els altres no se n'adonen.
 - **Si el control es tanca o es penja, el so no s'atura** (el motor és una altra app).
 - **El menú Motor** (al control): quin motor és i on (i quants controls hi ha connectats), **Mostra la finestra del
   motor**, **Targetes de so...**, **Cerca plugins...** i **Llista de plugins...** (s'obren a la pantalla del motor), els
@@ -211,13 +215,39 @@ xarxa (vegeu "Motor i controls").
     porta centenars i els diu tots quan acaba (en AU, cada plugin de Waves surt per separat). Els que es van penjar
     l'última vegada queden apartats; es poden tornar a provar. **Motor → Llista
     de plugins...:** la llista de JUCE (treure'n, ordenar...).
-- **Solo i monitor:** botó **SOLO** a cada tira (pàgines CANALS i CANAL). El monitor (cascos, falca de l'operador)
-  escolta la suma dels solos o, si no n'hi ha cap, la seva font (el main). Els canals fan el solo en **PFL**
-  (pre-fader) i els busos, mains i matrius en **AFL** (post-fader); es pot canviar a E/S → MONITOR, on també hi ha
-  **EXCLUSIU** (un solo apaga els altres), **MONO**, **DIM** i el nivell. El monitor surt per les sortides on triïs
-  **MONITOR L / R** (E/S → SORTIDES). A la barra de dalt: **SOLO** (encès si n'hi ha algun; clic: els treu tots), DIM,
-  el nivell, el mesurador i per on surt. Els solos no es desen al xou; la configuració del monitor sí. El monitor
-  va alineat amb el main (latència) i el solo no toca mai el main.
+- **Solo i monitor (cada control, el seu):** botó **SOLO** a cada tira (pàgines CANALS i CANAL). Cada control té el
+  seu monitor (els cascos de l'operador): escolta la suma dels **seus** solos o, si no en té cap, la seva font (el primer
+  main). Un SOLO només el sent qui l'ha premut: els altres controls no el veuen ni el senten, i el main no es mou. Els
+  canals fan el solo en **PFL** (pre-fader) i els busos, mains i matrius en **AFL** (post-fader); es pot canviar a E/S →
+  EL TEU MONITOR, on també hi ha **EXCLUSIU** (un solo apaga els altres), **MONO**, **DIM** i el nivell. Tot això és de
+  cada control: no es desa al xou ni el criden les escenes (els valors es guarden a la configuració de cada ordinador;
+  una tira concreta com a font sense solo, només per a aquell xou).
+  - **On se sent: a l'ordinador del control.** El motor fa un monitor per a cada control i li envia el so per la xarxa
+    (24 bits, per UDP, un paquet cada 128 mostres). A E/S → EL TEU MONITOR → **SORTIDA**, la targeta d'aquest ordinador i els canals
+    (els cascos, on sigui l'operador). Sense targeta triada no surt enlloc (ni s'envia res). La targeta s'obre a la
+    freqüència que ja té (si és la mateixa del motor en aquest Mac, no la toca) i el control remostreja des de la del
+    motor i segueix la diferència entre els dos rellotges.
+  - **Per sortides del motor:** a la llista també hi ha **SORTIDES DEL MOTOR**, des de qualsevol control (al mateix
+    ordinador que el motor o en un altre). El motor treu el monitor directe per dues sortides seves (OUT 1-2, 3-4...):
+    sense xarxa, sense coixí ni remostrejar, amb el retard dels mains. Serveix, per exemple, per a uns cascos sense fils
+    professionals connectats al motor com a cue, o per sentir-lo per la targeta del motor des del mateix ordinador (a
+    Windows, amb ASIO, el control no la pot obrir; al mateix ordinador, la targeta del motor ja no surt a la llista com a
+    targeta d'aquí). A la llista de sortides, **"en ús"**: ja hi surt alguna cosa del xou, i el monitor la trepitja
+    mentre el tinguis triat; **un nom**: ja hi surt el monitor d'aquell control (la caixa ho diu en vermell si les
+    tries). Les sortides es recorden amb el nom del motor: connectat a un altre motor, no surt enlloc fins que les hi
+    tornis a triar (allà poden ser el PA).
+  - **Paquets perduts:** no es tornen a demanar. El forat s'omple amb el so d'abans (al revés, i apagant-se si el forat
+    és llarg) i el paquet següent hi entra amb una fosa: no se sent cap clic, com a molt un petit "borrós". Un paquet
+    que arriba tard o repetit es llença. Si l'UDP no arriba (un tallafocs, o el permís de **Xarxa local** del Mac al
+    motor), al cap de 2 s el control el demana per la connexió TCP, fins que es torni a connectar.
+  - **El retard:** el de la xarxa més un coixí que s'adapta sol: comença a 20 ms; si la xarxa s'encalla més del que hi
+    cap, un tall i el coixí creix; quan va bé, es torna a fer petit sense fer cap tall (en una xarxa amb cable, uns
+    10 ms en total; amb WiFi, més). La targeta del control s'obre amb un buffer de 128. La caixa diu el retard d'ara,
+    per on arriba (UDP o TCP), els talls, les pèrdues i la freqüència del motor.
+  - A la barra de dalt: **SOLO** (encès si n'hi ha algun dels teus; clic: els treu tots), DIM, el nivell, el mesurador
+    del teu monitor i per on surt (deixant-hi el ratolí, com va). El monitor va alineat amb el main (latència) i el solo
+    no toca mai el main. Abans el monitor era del xou i sortia per la targeta del motor (MONITOR L / R): els xous d'abans
+    en perden aquesta part en obrir-los.
 - **Latència compensada:** si un canal té latència (un plugin, el 1176 (circuit)), els envios i les sortides es
   retarden perquè tot arribi alineat. **Sense talls** quan la latència canvia (posar, apagar o treure un plugin):
   els retards passen del vell al nou amb un fos encreuat de 20 ms. Un plugin nou deixa passar el sec mentre s'omple i
@@ -292,7 +322,7 @@ xarxa (vegeu "Motor i controls").
   cançons) i cada escena, **parts** (les sub-escenes: les parts de la cançó). Cada part és una foto de la taula amb:
   - el seu **abast** (què crida): una graella de tires × paràmetres (ENTRADA: trim, fase, LC / HC; GATE; EQ; DINÀMICA;
     INSERTS: els plugins i els efectes, amb els seus paràmetres; DELAY; ENVIOS, i el mode dels busos; FADER; PAN; MUTE; NOM I
-    COLOR) i E/S (què surt per cada sortida), MONITOR i GRAVACIÓ (les fonts). La fila **TOTES LES TIRES** els canvia a
+    COLOR) i E/S (què surt per cada sortida) i GRAVACIÓ (les fonts). La fila **TOTES LES TIRES** els canvia a
     totes (i val per a les tires que es facin després); cada tira pot tenir els seus. Així, una part pot cridar només
     els MUTE (la columna MUTE a TOTES), només un efecte (INSERTS a la tira del retorn de la reverb) o els MUTE de totes
     i el FADER d'unes quantes. Clic a una casella (arrossegant, les del costat), al nom (la fila sencera) o al títol
@@ -308,7 +338,7 @@ xarxa (vegeu "Motor i controls").
   Els **plugins** tornen amb l'estat de la part (com un preset: és el mateix plugin, i només se li canvia si és
   diferent). **RECALL SAFE**: el que és SAFE no canvia mai en cridar una escena, encara que sigui a l'abast. La pestanya
   RECALL SAFE té la mateixa graella: la fila TOTES val per a totes les tires (p. ex. tots els MUTE, o els NOMS) i, a
-  sota, cada tira (uns paràmetres o la fila sencera); i E/S, MONITOR i GRAVACIÓ. **TOT SAFE** / **CAP SAFE**. A la
+  sota, cada tira (uns paràmetres o la fila sencera); i E/S i GRAVACIÓ. **TOT SAFE** / **CAP SAFE**. A la
   pàgina CANAL, el botó **SAFE** fa la tira sencera (o res); si només en són uns paràmetres, és a mig color.
 
   A la finestra, a dalt: **◀ ANTERIOR**, **GO ▶** (la part següent; a l'última, la primera de l'escena següent; també
@@ -377,7 +407,7 @@ xarxa (vegeu "Motor i controls").
   sortida, cadascuna amb el buffer, la latència que diu el dispositiu i el marge de seguretat; amb una targeta
   d'entrada i una altra de sortida, JUCE hi afegeix un buffer per sincronitzar-les) i **plugins**: quants plugins i
   efectes nostres hi ha encesos als inserts i la latència que hi afegeix el mesclador (plugins, efectes amb latència,
-  1176 i compensació, fins a les sortides i el monitor), p. ex. "3 plugins · 1,2 ms". Si no n'hi ha cap, "sense
+  1176 i compensació, fins a les sortides), p. ex. "3 plugins · 1,2 ms". Si no n'hi ha cap, "sense
   plugins" (o "mesclador ..." si la latència ve d'un 1176 (circuit) d'un lloc de dinàmica). En vermell si passa de
   10 ms. Deixant-hi el ratolí a sobre, el detall: el nom de la targeta i, de l'entrada i de la sortida, quant és el
   buffer i quant el dispositiu (el que diu el driver). Un dispositiu virtual que corregeix els altaveus o els cascos
@@ -657,7 +687,11 @@ El plugin LTC no es copia sol a la carpeta de VST3.
   mateix Mac).
 - `"Console Lab Mixer" --link-test`: un motor i dos controls (aquí mateix, per TCP): un fader, un bus i un envio d'un
   arriben al motor i a l'altre; el mateix pan des dels dos alhora (tots acaben igual); una ordre (escena nova) i
-  cridar-la; els canvis sense desar; els mesuradors; quants controls hi ha i quan un se'n va; un control que es connecta pel nom de l'ordinador (`Nom.local`) i sap
+  cridar-la; els canvis sense desar; els mesuradors; el monitor de cada un (un SOLO d'A: B no el veu, el motor en fa
+  dos, el so de cada un arriba només al seu control per UDP, a trossos de 128; si l'UDP no arriba a B, torna sol al
+  TCP; el seu mesurador; el d'A directe a OUT 1-2 del motor, sense xarxa, i el de B encara per la xarxa, i B veu que
+  aquelles sortides són del monitor d'A; i la targeta del monitor de debò, la
+  sortida per defecte del Mac amb silenci: s'obre i no se li canvia la freqüència); quants controls hi ha i quan un se'n va; un control que es connecta pel nom de l'ordinador (`Nom.local`) i sap
   que el motor és aquí. Després, amb el bucle de
   missatges de l'app: un control que es connecta sol, un fader seu que arriba als altres sense fer res més, i el motor
   que cau i torna (el control s'hi torna a connectar sol).
@@ -678,6 +712,9 @@ El plugin LTC no es copia sol a la carpeta de VST3.
 - `"Console Lab Mixer Motor" --scene-test`: les escenes pel camí de l'app, com si arribessin el MIDI i l'LTC: Program Change
   (i el canal), MSC GO, l'LTC (salta, torna enrere, a mà mana, SEGUEIX apagat), l'MTC, SAFE (també d'un sol paràmetre), GO / ANTERIOR,
   desfer i desar. Sense targeta ni dispositius MIDI, amb una configuració a part.
+- `"Console Lab Mixer" --connect-test adreça [port]`: es connecta a un motor com el control (sense desar res) i diu si
+  ho aconsegueix o per què no. Amb `open` (`open -n "Console Lab Mixer.app" --stdout fitxer --args --connect-test
+  10.0.1.30`) és l'app de debò, amb el seu permís de Xarxa local; des d'un terminal, el del terminal.
 - `"Console Lab Mixer" --shot carpeta`: captures de les pàgines (CANAL també sense gràfics) i dels diàlegs de targetes, de gravació i d'escenes, i
   la finestra d'un plugin amb la barra, la pantalla de càrrega (i la de sense motor, per triar-ne un altre), i el de GANGS (amb un motor a dins, sense targeta: no desa res).
 - `"Console Lab Mixer Motor" --record-test`: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, pel mateix camí

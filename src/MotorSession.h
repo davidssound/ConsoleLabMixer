@@ -724,15 +724,21 @@ public:
     {
         tallsLog.note ("pla nou");
         rack->beginResolve(); fxRack.beginResolve();
-        engine.publish (model.state ([this] (int id, int k, const wing::JValue& v) -> std::shared_ptr<mixer::InsertProcessor>
+        auto st = model.state ([this] (int id, int k, const wing::JValue& v) -> std::shared_ptr<mixer::InsertProcessor>
         {
             if (mixer::Model::text (&v, "type") == "fx") return fxRack.resolve (v);          // efecte nostre
             return rack->resolve (id, k, v);                                                 // plugin
-        }));
+        });
+        if (monitors) st.mons = monitors();
+        engine.publish (st);
         rack->endResolve(); fxRack.endResolve();
-        published = model.stateVersion();
+        published = model.stateVersion() + monitorsVer;
         updateThreads();
     }
+    // Els monitors: un per control (els seus solos i els seus valors: els hi posa el servidor). monitorsChanged: cal un
+    // pla nou (algun ha canviat, o un control ha arribat o se n'ha anat)
+    std::function<std::vector<mixer::MonCfg>()> monitors;
+    void monitorsChanged() { ++monitorsVer; }
 
     // Fils de les tires: -1 = automàtic (segons l'escena), 0 = cap (tot al fil de la targeta), n = n fils
     int threadSetting() const { return settings->getIntValue ("audioThreads", -1); }
@@ -857,7 +863,7 @@ private:
         }
         if (load.on) stepLoad();                                       // (la pantalla de càrrega: el pla, en acabar)
         if (rack->latencyChanged()) published = 0;                    // un plugin ha canviat de latència: pla nou
-        if (! load.on && model.stateVersion() != published) publishNow();   // (també els solos)
+        if (! load.on && model.stateVersion() + monitorsVer != published) publishNow();   // (també els monitors)
         if (model.version() != seenVer)                                // l'escena ha canviat (els solos no hi compten)
         {
             seenVer = model.version();
@@ -878,7 +884,7 @@ private:
     juce::AudioWorkgroup workgroup;
     double periodMs = 0.0;
     std::unique_ptr<mixer::TaskPool> pool;
-    uint64_t published = 0, savedVer = 0, seenVer = 0;
+    uint64_t published = 0, savedVer = 0, seenVer = 0, monitorsVer = 0;
     // desfer / refer
     std::vector<std::string> undoStack, redoStack;
     std::string histBase;                            // l'escena del final de l'últim pas

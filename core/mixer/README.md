@@ -7,6 +7,7 @@ Sense JUCE: es prova amb `mixer_tests` (des de `tests/`). Fa servir el nucli cop
 |---|---|
 | `MixerState.h` | L'estat que fa servir el motor: `StripCfg` (una tira), `SendCfg`, `OutCfg`, `MixState`; `InsertProcessor` (la interfície dels plugins, que allotja l'app) |
 | `MixerModel.h` | El xou en JSON (`.clmix`) i els canvis: crear i esborrar tires, valors per camí (`"gate/thr"`, `"eq/bands/2/g"`, `"sends/0/lvl"`), envios sense bucles (`canSend`), sortides físiques, `state()` |
+| `MonitorStream.h` | El monitor d'un control a l'altra banda de la xarxa: el coixí (que s'adapta sol), el remostrejador que segueix el rellotge del motor i els trossos perduts (amagats) |
 | `Sync.h` | Un motor, diversos controls: cada control té una còpia del xou (un altre `Model`) i es passen els canvis (ops), no el xou sencer: `diff` / `apply`, `Mirror`, `Hub` (el motor) i `Control` (un control) |
 | `MixerEngine.h` | El so: el pla (ordre i nivells del graf, retards), el processat de cada tira i el pas del pla al fil d'àudio |
 | `TaskPool.h` | Reparteix les tires d'un nivell entre fils (els nuclis), sense memòria nova ni bloquejos al fil d'àudio |
@@ -135,20 +136,61 @@ es guarden, per si el bus torna a PRE o POST). Les escenes sense `"mode"`: `busM
 ho deixa (`canSend`), i el motor descarta el que en faci un. Mono / estèreo: a una tira mono hi arriba (L+R)/2; d'una
 presa mono a una tira estèreo, pan de potència constant; d'estèreo a estèreo, balanç.
 
-## Solo i monitor
+## Solo i monitor (un per control)
 
-El monitor és una suma a part que es fa després de totes les tires (al fil d'àudio, sense paral·lel: només suma). Hi
-arriben les tires amb **SOLO** (`Model::setSolo`; els canals amb la presa `mon/chTap`, PFL = `pre` per defecte; busos,
-matrius i mains amb `mon/busTap`, AFL = `post`) o, si no n'hi ha cap, la font `mon/src` (post). Una presa mono arriba
-igual als dos costats (0 dB); una d'estèreo, L a L i R a R. Després: MONO, el nivell (`lvl`) i el DIM (`dim`, `dimDb`).
+**Cada control té el seu monitor** (els cascos del seu operador): els seus solos i els seus valors. No són del xou i no
+passen d'un control a un altre. El motor en fa un per a cada control connectat (`MixState::mons`, cada un amb la seva
+`key`) i el so de cada un va al seu `MonRing`; l'app l'envia per la xarxa al seu control (`src/MotorServer.h`), que el
+treu per la targeta d'aquell ordinador (`MonitorStream`, a sota; `src/MonitorOut.h`). Un control també el pot demanar
+directe a dues sortides de la targeta del motor (`MonCfg::phys`; p. ex. uns cascos sense fils com a cue): sense xarxa.
 
-- Els solos **no són de l'escena**: el model els guarda a part (`soloed()`), no es desen i no canvien `version()`
-  (no cal desar), però sí `stateVersion()` (cal un pla nou). EXCLUSIU (`mon/excl`): encendre'n un apaga els altres.
-- Una sortida física amb `"strip": -2` (`kMonitorId`) treu el monitor (`"side"`: L o R). Els valors del monitor es
-  llegeixen i s'escriuen com els d'una tira, amb l'id `kMonitorId` (`getNum (kMonitorId, "lvl")`).
-- Latència: les fonts del monitor s'alineen entre elles i com a mínim amb les sortides del main; el solo no canvia mai la
-  latència del main.
+Un monitor és una suma a part que es fa després de totes les tires (al fil d'àudio, sense paral·lel: només suma). Hi
+arriben les tires amb **SOLO** d'aquell control (els canals amb la presa `chTap`, PFL = `pre` per defecte; busos,
+matrius i mains amb `busTap`, AFL = `post`) o, si no en té cap, la seva font `src` (post; 0: el primer main; -1: cap;
+una tira que no hi és: el primer main). Una presa mono arriba igual als dos costats (0 dB); una d'estèreo, L a L i R a
+R. Després: MONO, el nivell (`lvl`) i el DIM (`dim`, `dimDb`). Al final, el mesurador (`Engine::monitorMeters (key)`) i
+el `MonRing` (si en té: el control en vol el so). Amb `phys >= 0`, també directe a les sortides `phys` i `phys + 1`
+(després de les sortides del xou: hi trepitja el que hi surti; si `phys` és l'última, sola, L + R a mitges).
+
+- **Al `Model`** (el d'un control): els solos (`soloed()`, `setSolo`, `clearSolo`; EXCLUSIU, `excl`: encendre'n un apaga
+  els altres) i els valors (`monitor()`, `setMonitor`; es llegeixen i s'escriuen com els d'una tira, amb l'id
+  `kMonitorId`: `getNum (kMonitorId, "lvl")`). No es desen, no canvien `version()` (no cal desar, no fan cap pas de
+  desfer) però sí `stateVersion()` (`soloVersion()`, `monitorVersion()`). `monitorCfg (solos, valors)` fa un `MonCfg`
+  amb les tires d'ara: el motor el fa per a cada control amb el que aquell li ha dit. Les escenes no el criden (ja no hi
+  ha l'abast MONITOR ni el SAFE "mon"). Els xous d'abans (`"mon"` a l'arrel i sortides amb `"strip": -2`, el monitor a
+  la targeta del motor) en perden aquesta part en obrir-los (`load`).
+- **`MonRing`** (`MixerState.h`): un escriptor (el fil d'àudio) i un lector (el fil que l'envia), sense bloquejar ni
+  reservar memòria; si el lector no hi arriba, el que no hi cap es perd (`dropped`).
+- Latència: les fonts d'un monitor s'alineen entre elles i com a mínim amb les sortides del main; el solo no canvia mai
+  la latència del main. El monitor no compta a `Engine::latency()` (tampoc el que surt directe per la targeta).
 - Sense clics: una font nova entra amb una rampa des de zero; la que surt es queda un pla més amb guany 0 (rampa a zero).
+  Un monitor que se'n va (el control s'ha desconnectat) surt del registre.
+
+### MonitorStream: el monitor a l'altra banda de la xarxa
+
+El fil de la xarxa del control hi deixa el que arriba (`write`: el número de la primera mostra i la freqüència del
+motor) i la targeta del control l'en treu al seu ritme
+(`read`). Entremig, un coixí i un remostrejador: el filtre sinc del pont de la xarxa d'àudio (`xarxa/XarxaPont.h`,
+`SincTable`) llegeix a posicions fraccionàries, amb la ratio de les dues freqüències corregida per un llaç PI sobre el
+so que hi ha al coixí (segueix la diferència entre els dos rellotges, fins a un 0,2 %).
+
+El coixí s'adapta sol: comença a 20 ms (com a mínim, el que es llegeix de cop i el filtre, més 3 ms); si es queda sense
+so, un tall (`dropouts`), 8 ms més i torna a començar quan n'hi ha arribat el coixí sencer; cada 10 s, si després de
+cada lectura n'ha sobrat més de 3 ms, es fa una mica més petit (fins a 4 ms) sense arribar a fer cap tall.
+
+El so arriba per UDP (`src/MonitorOut.h`), i es poden perdre trossos o arribar tard. Un forat (un salt endavant de menys
+d'un segon) s'amaga: hi va el so d'abans del forat al revés (comença igual que on s'ha quedat: cap salt), sencer
+`kHold` mostres i després apagant-se en `kFade` (un forat llarg acaba en silenci), i el tros següent hi entra amb una
+fosa de `kXfade` (`gapCount`). Un tros que arriba tard (el seu lloc ja s'ha amagat) o repetit es llença
+(`lateCount`); un que torna més d'un segon enrere és un motor nou: continua. Dos fils poden escriure (el de l'UDP i el
+de la connexió TCP, un moment, en canviar): `MonitorOut::Inbox` els fa passar d'un en un.
+
+Proves: "Solo i monitor (un per control)" (els valors, PFL / AFL, EXCLUSIU, DIM, MONO, el nivell, la rampa, que no es
+desa, els xous d'abans, dos controls alhora amb els seus solos i el seu nivell, la latència, `MonRing`) i "El monitor
+a l'altra banda de la xarxa" (48 -> 44,1 kHz amb el rellotge del motor un 0,1 % més ràpid i 3 ms de joc a la xarxa:
+cap tall; una encallada de 60 ms: un tall, el coixí creix i després es torna a fer petit; el so, net; per UDP, trossos
+de 128 amb un de cada 40 perdut, un de tard i un de repetit: tots amagats o llençats, cap salt gran). Per la xarxa de
+debò: `"Console Lab Mixer" --link-test`.
 
 ## Gravar
 
@@ -165,9 +207,8 @@ posa `motor::Session::Recorder` (`src/MotorSession.h`): un `AudioFormatWriter::T
 
 Cada tira en té una (el 1176 (circuit): 31 mostres; els plugins: la que diuen). El motor calcula quan arriba el senyal
 a cada tira i retarda cada envio (i les entrades físiques d'una tira que també rep envios) perquè tot arribi alineat.
-Les sortides físiques s'alineen al senyal que arriba més tard. `Engine::latency()` és la més gran de les sortides: les
-de les tires i, si el monitor surt per alguna sortida, la del monitor (si només surt el monitor, com amb uns cascos,
-és la seva). La de cada tira a l'últim pla:
+Les sortides físiques s'alineen al senyal que arriba més tard. `Engine::latency()` és la més gran de les sortides (els
+monitors no hi compten, ni quan surten directe per la targeta). La de cada tira a l'últim pla:
 `Engine::stripLatency (id)` (la interfície la mostra a la caixa INSERTS).
 
 **Sense talls quan la latència canvia.** Abans, un retard que passava de 0 a L començava buit (L mostres de silenci a
@@ -241,7 +282,8 @@ té una còpia (un altre `Model`), que les pàgines llegeixen i escriuen com sem
 - **Una op** és un vector JSON: `[ "s", camí, valor ]` (posa), `[ "d", camí ]` (treu la clau), `[ "a", camí, on,
   quants, [nous] ]` (a un vector: treu i posa elements) i `[ "o", camí, clau, [ordre], [nous], [trets] ]` (a un vector
   amb clau). El camí: claus, posicions i elements per la clau (`"#id:12"`); el primer segment diu l'arbre: `"r"` (el xou,
-  `Model::tree()`), `"s"` (les escenes, `show()`), `"solos"` (els solos, sencers) o `"t"` (l'estat del motor: `Tree`).
+  `Model::tree()`), `"s"` (les escenes, `show()`) o `"t"` (l'estat del motor: `Tree`). Els solos i el monitor no hi
+  van: són de cada control (el control els diu al motor a part, `"mon"`: `src/MotorServer.h`).
 - **Vectors amb clau:** els d'objectes que tenen, tots, un valor diferent a `id` (les tires), `uid` (els inserts), `to`
   (els envios) o `phys` (les sortides). Es diuen per la clau, no per la posició: si dos controls n'afegeixen o en treuen
   alhora, cadascun toca el seu. L'`"o"` porta els nous sencers i els trets; un element que algú ha posat mentrestant es
@@ -251,10 +293,11 @@ té una còpia (un altre `Model`), que les pàgines llegeixen i escriuen com sem
   `showVersion` ha canviat).
 - **`Mirror`**: el model i la base (el que ja sap l'altre costat). `take()` treu els canvis (l'arrel si `version()` ha
   canviat; `force`, també els que no compten: l'estat dels plugins), `applyOp` / `settle` hi posen els de l'altre costat
-  (`Model::remoteChanged`, `setSoloed`). `full()` / `setFull()`: el xou sencer.
+  (`Model::remoteChanged`; i `setSoloed`, perquè els solos d'aquí de les tires que ja no hi són surtin). `full()` /
+  `setFull()`: el xou sencer.
 - **`Hub`** (el motor) mana: aplica les ops de cada control en l'ordre que arriben i les reenvia als altres; al que les
   ha enviat li diu fins on (ack). Els canvis del motor (una escena, desfer, l'estat dels plugins) surten del seu
-  `local()`. Si els solos que arriben porten una tira que ja no hi és, els torna a dir a tothom (sense).
+  `local()`.
 - **`Control`** aplica de seguida el que fa i ho envia (`outgoing`). A part guarda el que el motor ja ha confirmat (el
   que arriba del motor i les seves ops quan arriba l'ack). Si arriba un canvi d'un altre mentre té ops per confirmar,
   el model es refà: el confirmat i, a sobre, les seves ops en ordre (el que farà el motor quan les rebi). Així tots
@@ -265,7 +308,7 @@ Al `Model`: `tree()` (l'arrel, per escriure-hi el que arriba), `remoteChanged (e
 i `showVersion()` (puja amb `touchShow`, `load` i `newScene`).
 
 Proves: "Un motor, diversos controls (Sync.h)": 400 canvis a l'atzar (tires noves, esborrades i mogudes, EQ, envios,
-inserts, escenes, solos) passats per text a un altre model; un motor i dos controls, 3.000 passos canviant tots tres
+inserts, escenes; i solos i monitor, que no hi passen) passats per text a un altre model; un motor i dos controls, 3.000 passos canviant tots tres
 alhora (també el mateix fader) amb els missatges en camí: acaben igual; el mateix valor des de dos controls (guanya
 l'últim al motor). La resta (la xarxa, les ordres, els mesuradors) és a `"Console Lab Mixer" --link-test`.
 
@@ -357,8 +400,7 @@ taula, amb l'estat dels plugins). Canviar-les compta com a canvi (`touchShow`: e
 - **L'abast** (`Model::Scope`): `mods`, els mòduls de totes les tires (també les que es facin després), i `strips`, les
   que en tenen uns altres (`of (id)`). Al JSON només hi van les tires diferents de `mods`. Els abasts d'abans (`"all"`,
   `"strips": [ 3, 5 ]`, `"mods": 255`) es llegeixen. Una sub-escena nova (`addSub`, i la primera d'`addSong`) neix amb
-  l'abast buit (`emptyScope`: cap mòdul, ni E/S, monitor o gravació); un `Scope` per defecte (`{}`) és tot menys el
-  monitor i la gravació.
+  l'abast buit (`emptyScope`: cap mòdul, ni E/S o gravació); un `Scope` per defecte (`{}`) és tot menys la gravació.
 - **Cridar** (`scenes::recall` -> `Model::recall (foto, abast)`): de cada tira de la foto que hi és ara, els mòduls de
   l'abast que no són SAFE (`of (id) & ~safeOf (id)`; els de `pasteStrip`; `ModInput` sense l'entrada física ni `stereo`). Els llocs
   GATE / COMP i els inserts es copien amb el mateix `uid` (és el mateix plugin); torna on són els plugins cridats, i

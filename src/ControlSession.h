@@ -16,9 +16,15 @@
 //    connectar sol. Si és aquest Mac i no hi ha cap motor, l'engega (Console Lab Mixer Motor.app, sense passar al davant).
 //  - Les finestres dels plugins: si el motor és aquest Mac, les obre el motor i es posen al davant (Natiu.h); si és un
 //    altre ordinador, es veuen aquí, compartides per la xarxa (PluginMirror.h).
+//  - El monitor és d'aquest control: els seus solos i els seus valors (el model els guarda a part del xou; els valors,
+//    també a la configuració d'aquest ordinador) van al motor ("mon"), que en fa un monitor només per a ell, i el so
+//    arriba per la xarxa i surt per la targeta que es tria aquí (MonitorOut.h). Els altres controls no en saben res.
+//    El so ve per UDP; si en udpTimeoutMs no n'arriba res (ni els 'P' del motor: un tallafocs, el permís de xarxa local),
+//    es demana per la connexió TCP fins que es torni a connectar.
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Link.h"
+#include "MonitorOut.h"
 #include "Natiu.h"
 #include "PluginMirror.h"
 #include "PluginRack.h"                                 // PluginCatalog, fieldsFor
@@ -177,6 +183,14 @@ public:
         mirrors->cast = [this] (const char* fn, JValue a) { cast (fn, std::move (a)); };
         mirrors->send = [this] (const JValue& m) { if (pipe != nullptr && ready) pipe->post (m); };
         model.newScene (0);
+        // el monitor d'aquest control: els valors de l'última vegada, i la targeta on surt
+        if (! shot)
+            if (const auto txt = settings->getValue ("monitor"); txt.isNotEmpty())
+                if (JValue v; mixer::sync::read (txt.toStdString(), v)) model.setMonitor (v);
+        savedMon = model.monitorVersion();
+        monOut = std::make_unique<MonitorOut> (*settings, shot);
+        if (! shot) monMotor = settings->getValue ("monitorMotor");
+        monOut->onChange = [this] { if (onChanged) onChanged(); };
         sync = std::make_unique<mixer::sync::Control> (model);
         startTimerHz (60);
     }
@@ -188,6 +202,7 @@ public:
         if (pipe != nullptr) flushOps();
         mirrors->closeAll();
         pipe = nullptr;
+        monOut = nullptr;
     }
 
     // ---- La connexió ------------------------------------------------------------------------------------------
@@ -214,7 +229,7 @@ public:
         dropPipe();
         auto p = std::make_unique<clink::Pipe>();
         p->onReceive = [this] { drain(); };
-        p->onRaw = [in = mirrors->inbox] (clink::Pipe& pp, const juce::MemoryBlock& b) { return in->receive (pp, b); };
+        p->onRaw = rawHandler();
         if (! p->connectToSocket (host, port, 1500)) return false;
         pipe = std::move (p);
         auto m = clink::msg ("hello");
@@ -284,7 +299,7 @@ public:
     int selected = -1;                               // tira oberta a la pàgina TIRA
     std::string copyToken;                           // l'última tira copiada en aquest xou (copyStripToClipboard)
 
-    void changed() { flushOps(); if (onChanged) onChanged(); }
+    void changed() { flushOps(); flushMonitor(); if (onChanged) onChanged(); }
     void select (int id) { selected = id; changed(); }
     bool isShot() const { return shot; }
 
@@ -522,6 +537,81 @@ public:
         pipe->post (m);
     }
 
+    // ---- El monitor d'aquest control ------------------------------------------------------------------------------
+    MonitorOut& monitorOut() { return *monOut; }
+    // On surt el monitor: una targeta d'aquest ordinador ("": cap) o les sortides del motor (MonitorOut::kMotor; first:
+    // la primera sortida). Les del motor es recorden amb el nom del motor: en un altre motor no surten enlloc fins que
+    // s'hi tornin a triar (allà, aquelles sortides poden ser el PA). Torna l'error ("" si va bé)
+    juce::String chooseMonitorOut (const juce::String& name, int first)
+    {
+        if (name == MonitorOut::kMotor)
+        {
+            monMotor = motorKey();
+            if (! shot) settings->setValue ("monitorMotor", monMotor);
+        }
+        return monOut->open (name, first);
+    }
+    // La primera sortida del motor on va directe el monitor (-1: no hi va; també si es van triar en un altre motor)
+    int monitorPhys() const { return monOut->direct() && monMotor == motorKey() ? monOut->firstChannel() : -1; }
+    // El motor on es van triar les sortides
+    juce::String monitorMotor() const { return monMotor; }
+    // Els monitors dels altres controls que surten per sortides del motor (l'estat del motor: "mouts")
+    struct MonOutUse { juce::String name; int phys = 0; };
+    std::vector<MonOutUse> otherMonitorOuts() const
+    {
+        std::vector<MonOutUse> v;
+        if (const JValue* a = status.now.child ("mouts"))
+            for (const auto& o : a->items)
+                if ((int) mixer::Model::num (&o, "key", 0) != myMonKey)
+                    v.push_back ({ S (mixer::Model::text (&o, "name")), (int) mixer::Model::num (&o, "phys", -1) });
+        return v;
+    }
+    // Els solos, els valors i si en vol el so, cap al motor, si han canviat (també ho fa el temporitzador)
+    void flushMonitor (bool force = false)
+    {
+        if (! shot && model.monitorVersion() != savedMon)
+        {
+            savedMon = model.monitorVersion();
+            // (una tira concreta com a font sense solo només val per a aquest xou: les altres vegades, el primer main)
+            JValue keep = model.monitor();
+            if (mixer::Model::num (&keep, "src", 0) > 0) keep.make ("src")->setNumber (0);
+            settings->setValue ("monitor", S (mixer::sync::write (keep)));
+        }
+        if (pipe == nullptr || ! ready) return;
+        const bool audio = monOut->wantsAudio();
+        const int phys = monitorPhys();
+        const int udp = audio && ! udpFailed ? monOut->udpPort() : 0;
+        if (! force && model.soloVersion() == sentSolo && model.monitorVersion() == sentMon && audio == sentAudio && phys == sentPhys && udp == sentUdp) return;
+        if (udp > 0 && sentUdp <= 0) { udpWatch = juce::Time::getMillisecondCounterHiRes(); udpSeenCount = monOut->inbox->udpSeen.load(); }
+        sentSolo = model.soloVersion(); sentMon = model.monitorVersion(); sentAudio = audio; sentPhys = phys; sentUdp = udp;
+        JValue m = clink::msg ("mon");
+        JValue ids = mixer::sync::array();
+        for (int id : model.soloed()) ids.items.push_back (mixer::sync::number (id));
+        clink::put (m, "solos", std::move (ids));
+        clink::put (m, "cfg", model.monitor());
+        clink::put (m, "audio", boolean (audio));
+        clink::put (m, "phys", mixer::sync::number (phys));
+        clink::put (m, "udp", mixer::sync::number (udp));
+        clink::put (m, "tok", mixer::sync::number ((double) monOut->inbox->tok.load()));
+        pipe->post (m);
+    }
+    // Per on arriba el so del monitor: "UDP", "TCP" (l'UDP no hi arriba: monitorUdpFailed) o buit (no se'n demana)
+    juce::String monitorTransport() const { return ! ready || sentUdp < 0 || ! monOut->wantsAudio() ? juce::String() : sentUdp > 0 ? "UDP" : "TCP"; }
+    bool monitorUdpFailed() const { return udpFailed; }
+    double udpTimeoutMs = 2000.0;                                         // (les proves el fan més curt)
+    // (el temporitzador; les proves) si es demana el so per UDP i fa udpTimeoutMs que no n'arriba res: per TCP
+    void checkUdp()
+    {
+        if (sentUdp <= 0 || udpFailed) return;
+        const auto seen = monOut->inbox->udpSeen.load();
+        const double now = juce::Time::getMillisecondCounterHiRes();
+        if (seen != udpSeenCount) { udpSeenCount = seen; udpWatch = now; return; }
+        if (now - udpWatch < udpTimeoutMs) return;
+        udpFailed = true;
+        flushMonitor();
+        if (onChanged) onChanged();
+    }
+
     // Els canvis del model d'aquí, cap al motor (també ho fa el temporitzador)
     void flushOps()
     {
@@ -542,6 +632,16 @@ private:
     std::unique_ptr<mixer::sync::Control> sync;
     mixer::sync::Tree status;
     std::unique_ptr<juce::NetworkServiceDiscovery::AvailableServiceList> discovery;
+    std::unique_ptr<MonitorOut> monOut;
+    uint64_t sentSolo = ~0ull, sentMon = ~0ull, savedMon = 0;
+    bool sentAudio = false;
+    int sentPhys = -1, sentUdp = -1;
+    bool udpFailed = false;
+    double udpWatch = 0.0;
+    uint64_t udpSeenCount = 0;
+    juce::String monMotor;                                                // (chooseMonitorOut)
+    int myMonKey = 0;                                                     // la clau del nostre monitor al motor
+    juce::String motorKey() const { return motorTitle.isNotEmpty() ? motorTitle : motorHost; }
     juce::String motorHost { "127.0.0.1" }, motorTitle;
     int motorPort = clink::kPort, callSeq = 0, physIns = 2, physOuts = 2, retryIn = 0, launchTries = 0, plugListSeen = -1, midiSeqSeen = -1;
     double rate = 48000.0, tryingSince = 0.0;
@@ -574,6 +674,11 @@ private:
     }
 
     // ---- La connexió ----------------------------------------------------------------------------------------
+    // (el fil de la xarxa) el so del monitor i les imatges de les finestres dels plugins, fora de la cua
+    std::function<bool (clink::Pipe&, const juce::MemoryBlock&)> rawHandler() const
+    {
+        return [in = mirrors->inbox, au = monOut->inbox] (clink::Pipe& pp, const juce::MemoryBlock& b) { return au->receive (b) || in->receive (pp, b); };
+    }
     void dropPipe()
     {
         const bool was = ready;
@@ -590,7 +695,7 @@ private:
         if (closing || pipe != nullptr) return;
         auto p = std::make_unique<clink::Pipe>();
         p->onReceive = [this] { drain(); };
-        p->onRaw = [in = mirrors->inbox] (clink::Pipe& pp, const juce::MemoryBlock& b) { return in->receive (pp, b); };
+        p->onRaw = rawHandler();
         p->onDown = [this] { lastError = U ("S'ha perdut la connexió amb el motor"); dropPipe(); retryIn = 30; };
         // (connectar pot trigar si l'adreça no hi és: en un altre fil)
         auto* raw = p.release();
@@ -606,9 +711,9 @@ private:
                 std::unique_ptr<clink::Pipe> got (raw);
                 if (! flag->load()) return;
                 connecting = false;
-                std::fprintf (stderr, "DEPURA connect ok=%d\n", (int) ok);
                 if (! ok) { onFailed (why); return; }
                 pipe = std::move (got);
+                helloAt = juce::Time::getMillisecondCounterHiRes();
                 auto m = clink::msg ("hello");
                 clink::put (m, "name", mixer::sync::text (juce::SystemStats::getComputerName().toStdString()));
                 clink::put (m, "proto", mixer::sync::number (clink::kProto));
@@ -618,6 +723,7 @@ private:
         connecting = true;
     }
     bool connecting = false;
+    double helloAt = 0.0;                                                 // (quan s'ha dit hello: el motor hauria de contestar)
     void onFailed (const juce::String& why = {})
     {
         lastError = why.isNotEmpty() ? why : U ("No hi ha cap motor a ") + motorHost + ":" + juce::String (motorPort);
@@ -664,9 +770,8 @@ private:
         if (kind == clink::MetersMsg) { engine.readMeters (b); return false; }
         if (kind == clink::RtaMsg) { engine.readRta (b); return false; }
         JValue m;
-        if (! clink::unpack (b, m)) { std::fprintf (stderr, "DEPURA unpack falla: %d bytes, '%c'\n", (int) b.getSize(), static_cast<const char*> (b.getData())[0]); return false; }
+        if (! clink::unpack (b, m)) return false;
         const std::string t = clink::typeOf (m);
-        std::fprintf (stderr, "DEPURA rep '%s' (%d bytes)\n", t.c_str(), (int) b.getSize());
         if (t == "full")
         {
             status.now = m.child ("st") != nullptr ? *m.child ("st") : mixer::sync::object();
@@ -677,6 +782,12 @@ private:
             launchTries = 0;
             lastError.clear();
             fromStatus (true);
+            // (el motor encara no sap res del nostre monitor; l'UDP es torna a provar, amb un testimoni nou)
+            udpFailed = false;
+            sentUdp = -1;
+            myMonKey = (int) mixer::Model::num (&m, "mon", 0);
+            monOut->inbox->tok = (juce::uint32) juce::Random::getSystemRandom().nextInt (0x7ffffffe) + 1u;
+            flushMonitor (true);
             if (! was && onConnection) onConnection();
             if (onChanged) onChanged();
         }
@@ -778,8 +889,18 @@ private:
     void timerCallback() override
     {
         if (pipe == nullptr && ! connecting && ! closing && --retryIn <= 0) tryConnect();
-        if (! ready) return;
+        // (connectat, però el motor no contesta: el sistema de l'altre ordinador accepta la connexió encara que l'app
+        // estigui penjada)
+        if (pipe != nullptr && ! ready && helloAt > 0.0 && juce::Time::getMillisecondCounterHiRes() - helloAt > 4000.0)
+        {
+            helloAt = 0.0;
+            lastError = U ("El motor de ") + motorHost + U (" accepta la connexió però no contesta (s'ha penjat? Mira'l a l'altre ordinador)");
+            if (onConnection) onConnection();
+        }
+        if (! ready) { flushMonitor(); return; }
         flushOps();
+        checkUdp();
+        flushMonitor();
         // (la llista pot trigar si el motor és ocupat, p. ex. obrint plugins: no s'espera)
         if (wantList) { wantList = false; callLater ("plugins", {}, [this] (const JValue& v) { rack->setList (v); if (onChanged) onChanged(); }); }
         engine.forgetStrips (model.stripIds());

@@ -6,17 +6,35 @@
 //     { "t": "ops", "seq": n, "ops": [...] }              els canvis del xou fets al control (Sync.h); el motor respon "ack"
 //     { "t": "call", "id": n, "fn": "...", "a": ... }     una ordre (vegeu call()); el motor respon "ret"
 //     { "t": "vack" / "vin" / "vsize", ... }              la finestra compartida d'un plugin (PluginView.h)
+//     { "t": "mon", "solos": [ ids ], "cfg": {...}, "audio": b, "udp": port, "tok": t, "phys": n }   el seu monitor:
+//                                                         els solos, els valors (Model::monitor), si en vol el so (té una
+//                                                         targeta on treure'l) i per on (el port UDP del control i el
+//                                                         testimoni dels datagrames; 0: per aquesta connexió, 'A') i les
+//                                                         sortides de la targeta del motor on el vol directe (n, n + 1;
+//                                                         -1: cap)
 //   motor -> control
-//     { "t": "full", "doc": {...}, "st": {...}, "ack": n }  el xou sencer (Sync.h: Mirror::full) i l'estat del motor
+//     { "t": "full", "doc": {...}, "st": {...}, "ack": n, "mon": k }  el xou sencer (Sync.h: Mirror::full), l'estat del
+//                                                         motor i la clau del seu monitor (la de "mouts", a l'estat)
 //     { "t": "ops", "ops": [...] }                        canvis: del xou (d'un altre control o del motor) i de l'estat ("t")
 //     { "t": "ack", "seq": n }                            ja ha aplicat les ops del control fins a la n
 //     { "t": "ret", "id": n, "v": ... }                   la resposta d'una ordre (abans hi van els canvis que ha fet)
 //     { "t": "bye", "why": "..." }                        no el vol (una altra versió del protocol)
-//     'M' ... / 'R' ...                                   els mesuradors (30 per segon) i l'espectre de l'RTA
+//     'M' ... / 'R' ...                                   els mesuradors (30 per segon, amb el seu monitor) i l'espectre de l'RTA
+//     'A' ...                                             el so del seu monitor, si el vol i l'UDP no li arriba
+//   motor -> control, per UDP (al port que ha dit el control)
+//     [ testimoni ][ 'A' ... ] / [ testimoni ][ 'P' ]     el so del seu monitor (trossos de 128) i, 4 per segon, que hi és
 //     'V' ... / { "t": "vend", "uid" }                    la finestra compartida d'un plugin (PluginView.h)
 //
 // L'estat del motor ("t", status()): el que no és del xou i la interfície vol ensenyar: la targeta, la CPU, els talls,
-// la latència, l'escena d'ara, el timecode, el MIDI, la gravació, desfer, els fils, la càrrega dels plugins, el nom del xou.
+// la latència, l'escena d'ara, el timecode, el MIDI, la gravació, desfer, els fils, la càrrega dels plugins, el nom del xou,
+// i els monitors que surten per sortides del motor ("mouts": de quin control, i per quines).
+//
+// Cada control té el seu monitor (els seus solos i els seus valors): el motor en fa un per a cadascun (MixState::mons, la
+// clau és monKey) i, si el control el vol sentir, un fil (AudioSender) n'agafa el so del MonRing i l'hi envia: per UDP
+// (un datagrama cada 128 mostres; si se'n perd un, el control l'amaga) o, si l'UDP no li arriba, per la connexió ('A').
+// Un control també el pot demanar directe a dues sortides de la targeta del motor ("phys": des d'aquest ordinador, o des
+// d'un altre si el tècnic té, per exemple, uns cascos sense fils connectats al motor): sense xarxa ni coixí, amb el
+// retard dels mains. Ningú més no sent ni veu els solos d'un control.
 //
 // Les finestres que demana un control d'aquest mateix Mac (la d'un plugin, les del motor) es posen al davant del control
 // (Natiu.h: el control cedeix el lloc i el motor s'activa).
@@ -44,11 +62,17 @@ public:
             advertiser = std::make_unique<juce::NetworkServiceDiscovery::Advertiser> (clink::kService, name, clink::kDiscoveryPort, listenPort);
         rebuildStatus (true);
         statusTree.reset();
+        ses.monitors = [this] { return monitorList(); };
+        audio.engine = &ses.engine;
+        audio.start();
         startTimerHz (30);
     }
     ~Server() override
     {
         stopTimer();
+        audio.stopThread (2000);
+        ses.monitors = nullptr;
+        ses.monitorsChanged();
         sharer.stop();
         advertiser = nullptr;
         stop();
@@ -96,6 +120,79 @@ private:
         uint32_t lastSeq = 0;
         bool hello = false, gone = false;
         int rtaBands = 0;
+        // el seu monitor
+        int monKey = 0;
+        std::vector<int> solos;
+        wing::JValue mon;                                    // els valors (Model::monitor; Null: els de per defecte)
+        bool wantAudio = false;
+        std::shared_ptr<mixer::MonRing> ring;                // (si en vol el so)
+        int monPhys = -1;                                    // també directe a les sortides monPhys, monPhys + 1 del motor
+        int udpPort = 0;                                     // on vol el so per UDP (0: per la connexió TCP)
+        juce::uint32 udpTok = 0;                             // (el testimoni que hi va al davant)
+        std::shared_ptr<juce::DatagramSocket> udp;
+    };
+
+    // El so dels monitors cap als seus controls: cada 2 ms, el que hi ha a cada MonRing, a trossos de kFrames
+    struct AudioSender : juce::Thread
+    {
+        // trossos de 128 mostres (2,7 ms a 48 kHz); per TCP, com a molt 128 a la cua (uns 340 ms)
+        static constexpr int kFrames = 128, kMaxQueued = 128;
+        static constexpr double kPingMs = 250.0;
+        struct Out
+        {
+            std::shared_ptr<mixer::MonRing> ring;
+            clink::Pipe* pipe;
+            std::shared_ptr<juce::DatagramSocket> udp;       // nullptr: per TCP (pipe)
+            juce::String ip;
+            int port = 0;
+            juce::uint32 tok = 0;
+            double pingAt = 0.0;
+        };
+        AudioSender() : juce::Thread ("Console Lab Mixer: el so dels monitors") {}
+        // (dins seu: a Windows, Server no pot dir juce::Thread, que hereta en privat d'InterprocessConnectionServer)
+        void start() { startThread (Priority::high); }
+        // (fil de missatges) on va cada un; quan torna, el fil ja no fa servir els d'abans
+        void set (std::vector<Out> v) { const std::lock_guard<std::mutex> l (lock); outs = std::move (v); }
+        void run() override
+        {
+            std::vector<float> buf ((size_t) kFrames * 2);
+            std::vector<juce::uint8> dg ((size_t) (clink::kUdpHeader + clink::kAudioHeader + kFrames * 6));
+            while (! threadShouldExit())
+            {
+                {
+                    const std::lock_guard<std::mutex> l (lock);
+                    const double fs = engine != nullptr ? engine->sampleRate() : 48000.0;
+                    const double now = juce::Time::getMillisecondCounterHiRes();
+                    for (auto& o : outs)
+                    {
+                        // només trossos sencers (tots fan kFrames: el control veu de seguida si se n'ha perdut algun)
+                        while (o.ring->available() >= kFrames)
+                        {
+                            uint64_t first = 0;
+                            const int n = o.ring->read (buf.data(), kFrames, first);
+                            if (o.udp != nullptr)
+                            {
+                                const int sz = clink::udpAudio (dg.data(), o.tok, (int64_t) first, fs, buf.data(), n);
+                                if (o.udp->write (o.ip, o.port, dg.data(), sz) != sz) ++udpErrors;
+                            }
+                            else if (o.pipe->up.load()) lost += o.pipe->postAudio (clink::audioBlock ((int64_t) first, fs, buf.data(), n), kMaxQueued);
+                        }
+                        if (o.udp != nullptr && now - o.pingAt >= kPingMs)
+                        {
+                            o.pingAt = now;
+                            const int sz = clink::udpPing (dg.data(), o.tok);
+                            o.udp->write (o.ip, o.port, dg.data(), sz);
+                        }
+                    }
+                }
+                wait (1);
+            }
+        }
+        mixer::Engine* engine = nullptr;
+        std::atomic<int> lost { 0 }, udpErrors { 0 };        // (trossos llençats: la xarxa no hi arribava; l'UDP no ha sortit)
+    private:
+        std::mutex lock;
+        std::vector<Out> outs;
     };
     Session& ses;
     mixer::sync::Hub hub;
@@ -112,6 +209,8 @@ private:
     std::vector<float> rtaNow;
     pview::Sharer sharer;                                    // les finestres dels plugins que miren els controls
     std::set<std::string> sharedOpened;                      // (les que s'han obert perquè un control les vol mirar)
+    AudioSender audio;
+    int nextMonKey = 0;
 public:
     // (les proves) el que s'ha enviat d'una finestra compartida: imatges i bytes
     std::pair<int, int> viewStats (const std::string& uid)
@@ -139,11 +238,53 @@ private:
     {
         adopt();
         const auto n = peers.size();
+        bool monGone = false;
         for (auto& p : peers) if (p->gone && rtaPeer == p.get()) { rtaPeer = nullptr; ses.engine.setRta (-1, true); }
         for (auto& p : peers) if (p->gone) for (const auto& uid : sharer.remove (p.get())) closeShared (uid);
+        for (auto& p : peers) monGone |= p->gone && p->hello;
+        if (monGone)
+        {
+            audio.set (audioOuts ([] (const Peer& p) { return ! p.gone; }));     // (abans d'esborrar les connexions)
+            ses.monitorsChanged();
+        }
         peers.erase (std::remove_if (peers.begin(), peers.end(), [] (const auto& p) { return p->gone; }), peers.end());
         if (peers.size() != n && onControls) onControls();
     }
+
+    // ---- Els monitors (un per control) ---------------------------------------------------------------------------
+    std::vector<mixer::MonCfg> monitorList() const
+    {
+        std::vector<mixer::MonCfg> v;
+        for (const auto& p : peers)
+            if (p->hello && ! p->gone && p->pipe->up.load())          // (una connexió tallada ja no en té)
+            {
+                auto c = ses.model.monitorCfg (p->solos, p->mon);
+                c.key = p->monKey;
+                c.out = p->wantAudio ? p->ring : nullptr;
+                c.phys = p->monPhys;
+                v.push_back (std::move (c));
+            }
+        return v;
+    }
+    template <typename F> std::vector<AudioSender::Out> audioOuts (F keep)
+    {
+        std::vector<AudioSender::Out> v;
+        for (const auto& p : peers)
+            if (p->hello && p->wantAudio && p->ring != nullptr && keep (*p))
+            {
+                AudioSender::Out o;
+                o.ring = p->ring;
+                o.pipe = p->pipe.get();
+                if (p->udpPort > 0 && p->ip.isNotEmpty())
+                {
+                    if (p->udp == nullptr) p->udp = std::make_shared<juce::DatagramSocket> (false);
+                    o.udp = p->udp; o.ip = p->ip; o.port = p->udpPort; o.tok = p->udpTok;
+                }
+                v.push_back (std::move (o));
+            }
+        return v;
+    }
+    void updateAudio() { audio.set (audioOuts ([] (const Peer& p) { return ! p.gone; })); }
     void adopt()
     {
         std::vector<std::unique_ptr<Peer>> got;
@@ -158,6 +299,7 @@ private:
         clink::put (m, "doc", hub.full());
         clink::put (m, "st", statusTree.now);
         clink::put (m, "ack", mixer::sync::number (p.lastSeq));
+        clink::put (m, "mon", mixer::sync::number (p.monKey));          // (el seu monitor, a "mouts")
         send (p, m);
     }
 
@@ -183,6 +325,8 @@ private:
                 if (const wing::JValue* n = m.child ("name")) p.name = S (n->str());
                 flush();
                 p.hello = true;
+                p.monKey = ++nextMonKey;
+                ses.monitorsChanged();
                 ses.tallsLog.note (U ("es connecta un control: ") + p.name);
                 sendFull (p);
                 if (onControls) onControls();
@@ -223,6 +367,20 @@ private:
                 send (p, r);
             }
             else if (t == "full?" && p.hello) { flush(); sendFull (p); }
+            // el seu monitor: els solos, els valors i si en vol el so
+            else if (t == "mon" && p.hello)
+            {
+                p.solos.clear();
+                if (const wing::JValue* so = m.child ("solos")) for (const auto& x : so->items) p.solos.push_back ((int) x.number (-1));
+                if (const wing::JValue* c = m.child ("cfg")) p.mon = *c;
+                const bool want = mixer::Model::flag (&m, "audio");
+                p.monPhys = (int) mixer::Model::num (&m, "phys", -1);
+                const int port = (int) mixer::Model::num (&m, "udp", 0);
+                const auto tok = (juce::uint32) mixer::Model::num (&m, "tok", 0);
+                if (want && ! p.wantAudio) p.ring = std::make_shared<mixer::MonRing>();       // (nou: sense so d'abans)
+                if (want != p.wantAudio || port != p.udpPort || tok != p.udpTok) { p.wantAudio = want; p.udpPort = port; p.udpTok = tok; updateAudio(); }
+                ses.monitorsChanged();
+            }
             // la finestra compartida d'un plugin: el ratolí i el teclat, la resposta a una imatge, la mida
             else if (t == "vin" && p.hello)
             {
@@ -512,6 +670,18 @@ private:
         set (t, "plug", std::move (plug));
         set (t, "plugList", number (ses.rack->known.getNumTypes() * 7919 + ses.rack->listVersion));
         set (t, "controls", number ((double) controls().size()));
+        // els monitors que surten per sortides del motor (de qui són: perquè dos controls no triïn les mateixes)
+        JValue mouts = mixer::sync::array();
+        for (const auto& p : peers)
+            if (p->hello && ! p->gone && p->monPhys >= 0)
+            {
+                JValue o = object();
+                o.members.emplace_back ("key", number (p->monKey));
+                o.members.emplace_back ("name", str (p->name));
+                o.members.emplace_back ("phys", number (p->monPhys));
+                mouts.items.push_back (std::move (o));
+            }
+        set (t, "mouts", std::move (mouts));
         set (t, "name", str (motorName));
         set (t, "pid", number (natiu::processId()));                // (el control d'aquest Mac: per posar-lo al davant)
     }
@@ -538,9 +708,13 @@ private:
                     if ((eq[b] = m->eqDyn[(size_t) b].load (std::memory_order_relaxed)) != 0.0f) bands = b + 1;
                 w.strip (id, v, eq, bands);
             }
-        auto& mon = ses.engine.monitorMeters();
-        const auto b = w.finish (takePeak (mon.postL), takePeak (mon.postR));
-        for (auto& p : peers) if (p->hello) p->pipe->post (b, clink::MetersMsg);
+        for (auto& p : peers)
+            if (p->hello)
+            {
+                float l = 0.0f, r = 0.0f;
+                if (auto mm = ses.engine.monitorMeters (p->monKey)) { l = takePeak (mm->postL); r = takePeak (mm->postR); }
+                p->pipe->post (w.finish (l, r), clink::MetersMsg);                 // (cada control, el seu monitor)
+            }
         if (rtaPeer != nullptr && rtaPeer->hello && ses.engine.rtaSpectrum (rtaNow, rtaPeer->rtaBands))
         {
             juce::MemoryOutputStream s;
