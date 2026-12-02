@@ -4226,7 +4226,8 @@ public:
     bool moreThanOneInstanceAllowed() override
     {
         const auto p = getCommandLineParameters();
-        return p.contains ("--shot") || p.contains ("--template-test") || p.contains ("--link-test") || p.contains ("--view-test") || p.contains ("--front-test");
+        return p.contains ("--shot") || p.contains ("--template-test") || p.contains ("--link-test") || p.contains ("--view-test") || p.contains ("--front-test")
+            || p.contains ("--connect-test");
     }
 
     void initialise (const juce::String& cmd) override
@@ -4243,6 +4244,13 @@ public:
         if (args.contains ("--link-test")) { linkTest(); return; }
         // --front-test: les finestres del motor d'aquest Mac, al davant (cal engegar-lo amb open, perquè sigui l'app activa)
         if (args.contains ("--front-test")) { frontTest(); return; }
+        // --connect-test adreça [port]: es connecta a un motor com el control (sense desar res) i diu si ho aconsegueix o
+        // per què no (cal engegar-lo amb open: el permís de Xarxa local del Mac és el de l'app, no el del terminal)
+        if (const int ct = args.indexOf ("--connect-test"); ct >= 0)
+        {
+            connectTest (args[ct + 1].unquoted(), args[ct + 2].isNotEmpty() && ! args[ct + 2].startsWith ("--") ? args[ct + 2].getIntValue() : clink::kPort);
+            return;
+        }
         // --view-test [carpeta]: la finestra d'un plugin compartida per la xarxa (com si el motor fos en un altre
         // ordinador); amb una carpeta, hi desa el que veu el control (mirall_plugin.png)
         if (const int vt = args.indexOf ("--view-test"); vt >= 0)
@@ -5300,6 +5308,45 @@ private:
             if (c.connected() && ms < 20000) return false;
             check (! c.connected(), "el motor es tanca");
             finish();
+            return true;
+        };
+        linkStage->startTimer (50);
+    }
+
+    // Es connecta a un motor (adreça i port) i diu si ho aconsegueix (el nom del motor, les tires) o per què no. S'ha
+    // d'engegar amb open (open -n "Console Lab Mixer.app" --stdout fitxer --args --connect-test 10.0.1.30): des d'un
+    // terminal, el macOS hi aplica el permís de Xarxa local del terminal, no el de l'app.
+    std::unique_ptr<Session> probeSes;
+    void connectTest (const juce::String& host, int port)
+    {
+        auto finish = [this] (bool ok)
+        {
+            std::printf ("%s\n", ok ? "TOT CORRECTE" : "HI HA ERRORS");
+            std::fflush (stdout);
+            setApplicationReturnValue (ok ? 0 : 1);
+            juce::MessageManager::callAsync ([this] { linkStage = nullptr; probeSes = nullptr; quit(); });
+        };
+        if (host.isEmpty()) { std::printf ("Falta l'adreça: --connect-test 10.0.1.30 [port]\n"); finish (false); return; }
+        probeSes = std::make_unique<Session> (true);
+        probeSes->autoLaunch = false;
+        probeSes->connectTo (host, port);
+        std::printf ("Connectant amb %s:%d...\n", host.toRawUTF8(), port);
+        std::fflush (stdout);
+        const double t0 = juce::Time::getMillisecondCounterHiRes();
+        linkStage = std::make_unique<LinkStage>();
+        linkStage->step = [this, finish, t0]
+        {
+            Session& c = *probeSes;
+            const double ms = juce::Time::getMillisecondCounterHiRes() - t0;
+            if (c.connected())
+            {
+                std::printf ("ok     connectat al motor %s en %.0f ms (%d tires)\n", c.motorName().toRawUTF8(), ms, (int) c.model.stripIds().size());
+                finish (true);
+                return true;
+            }
+            if (ms < 8000) return false;
+            std::printf ("FALLA  %s\n", (c.lastError.isNotEmpty() ? c.lastError : U ("el motor no respon")).toRawUTF8());
+            finish (false);
             return true;
         };
         linkStage->startTimer (50);

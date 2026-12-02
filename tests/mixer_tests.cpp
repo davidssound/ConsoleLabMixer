@@ -22,6 +22,21 @@ static int failures = 0;
 
 using namespace mixer;
 
+// El temps de CPU de tot el procés, en ms. (A Windows, std::clock és el temps de rellotge des que ha començat, no el de
+// CPU: GetProcessTimes, declarada aquí per no portar <windows.h> i les seves macros.)
+#ifdef _WIN32
+extern "C" __declspec (dllimport) void* __stdcall GetCurrentProcess();
+extern "C" __declspec (dllimport) int __stdcall GetProcessTimes (void*, void*, void*, void*, void*);
+static double cpuMs()
+{
+    unsigned long long creation = 0, exited = 0, kernel = 0, user = 0;     // (FILETIME: unitats de 100 ns)
+    GetProcessTimes (GetCurrentProcess(), &creation, &exited, &kernel, &user);
+    return (double) (kernel + user) / 10000.0;
+}
+#else
+static double cpuMs() { return 1000.0 * (double) std::clock() / CLOCKS_PER_SEC; }
+#endif
+
 // Una targeta de prova: NI entrades i NO sortides de N mostres
 struct Card
 {
@@ -1661,14 +1676,14 @@ int main()
         std::atomic<long> sum { 0 };
         auto run = [&] (bool rest)
         {
-            const std::clock_t c0 = std::clock();
+            const double c0 = cpuMs();
             for (int b = 0; b < 150; ++b)
             {
                 pool.parallelFor (12, [] (void* c, int i) { static_cast<std::atomic<long>*> (c)->fetch_add (i + 1); }, &sum);
                 if (rest) pool.rest();
                 std::this_thread::sleep_for (std::chrono::milliseconds (2));
             }
-            return 1000.0 * (double) (std::clock() - c0) / CLOCKS_PER_SEC;
+            return cpuMs() - c0;
         };
         const double spinning = run (false), resting = run (true);
         CHECK (sum.load() == 2L * 150 * 78 && resting < spinning / 4,

@@ -600,12 +600,14 @@ private:
         juce::Thread::launch ([raw, h, port, flag, this]
         {
             const bool ok = raw->connectToSocket (h, port, 1500);
-            juce::MessageManager::callAsync ([raw, ok, flag, this]
+            const juce::String why = ok ? juce::String() : clink::whyNoConnect (h, port);     // (per dir-ho a la pantalla d'espera)
+            juce::MessageManager::callAsync ([raw, ok, why, flag, this]
             {
                 std::unique_ptr<clink::Pipe> got (raw);
                 if (! flag->load()) return;
                 connecting = false;
-                if (! ok) { onFailed(); return; }
+                std::fprintf (stderr, "DEPURA connect ok=%d\n", (int) ok);
+                if (! ok) { onFailed (why); return; }
                 pipe = std::move (got);
                 auto m = clink::msg ("hello");
                 clink::put (m, "name", mixer::sync::text (juce::SystemStats::getComputerName().toStdString()));
@@ -616,9 +618,9 @@ private:
         connecting = true;
     }
     bool connecting = false;
-    void onFailed()
+    void onFailed (const juce::String& why = {})
     {
-        lastError = U ("No hi ha cap motor a ") + motorHost + ":" + juce::String (motorPort);
+        lastError = why.isNotEmpty() ? why : U ("No hi ha cap motor a ") + motorHost + ":" + juce::String (motorPort);
         retryIn = 60;                                                     // (un altre intent d'aquí a un segon)
         if (autoLaunch && ! shot && isLocalMotor() && launchTries++ == 0) launchMotor();
         if (onConnection) onConnection();
@@ -662,8 +664,9 @@ private:
         if (kind == clink::MetersMsg) { engine.readMeters (b); return false; }
         if (kind == clink::RtaMsg) { engine.readRta (b); return false; }
         JValue m;
-        if (! clink::unpack (b, m)) return false;
+        if (! clink::unpack (b, m)) { std::fprintf (stderr, "DEPURA unpack falla: %d bytes, '%c'\n", (int) b.getSize(), static_cast<const char*> (b.getData())[0]); return false; }
         const std::string t = clink::typeOf (m);
+        std::fprintf (stderr, "DEPURA rep '%s' (%d bytes)\n", t.c_str(), (int) b.getSize());
         if (t == "full")
         {
             status.now = m.child ("st") != nullptr ? *m.child ("st") : mixer::sync::object();

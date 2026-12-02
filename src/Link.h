@@ -19,6 +19,15 @@
 #include <string>
 #include <vector>
 #include "mixer/Sync.h"
+#if ! JUCE_WINDOWS
+ #include <cerrno>
+ #include <cstring>
+ #include <fcntl.h>
+ #include <netdb.h>
+ #include <poll.h>
+ #include <sys/socket.h>
+ #include <unistd.h>
+#endif
 
 #if JUCE_WINDOWS
 std::vector<std::string> winAdreces (bool all);         // (WinAdreces.cpp)
@@ -96,6 +105,57 @@ inline bool isOwnAddress (const juce::String& ip)
     if (ip == "127.0.0.1" || ip == "::1" || ip.equalsIgnoreCase ("localhost")) return true;
     if (ip.endsWithIgnoreCase (".local")) return ip.equalsIgnoreCase (networkName());
     return ownAddresses (true).contains (ip);
+}
+
+// Per què no es pot connectar a host:port (després que connectar hagi fallat; en un altre fil: pot trigar fins a ms).
+// Buit: no se sap (a Windows, encara no ho mira). Al Mac, "no s'hi arriba" a una adreça de la xarxa local sol ser el
+// permís de Xarxa local de l'app (el macOS no la deixa sortir: ni hi intenta connectar)
+inline juce::String whyNoConnect (const juce::String& host, int port, int ms = 1500)
+{
+    auto u = [] (const char* s) { return juce::String::fromUTF8 (s); };
+   #if JUCE_WINDOWS
+    juce::ignoreUnused (host, port, ms, u);
+    return {};
+   #else
+    addrinfo hints {}, *res = nullptr;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo (host.toRawUTF8(), juce::String (port).toRawUTF8(), &hints, &res) != 0 || res == nullptr)
+        return u ("No trobo l'ordinador ") + host + u (" a la xarxa (el nom no es resol)");
+    int err = ETIMEDOUT;
+    for (auto* a = res; a != nullptr; a = a->ai_next)
+    {
+        const int fd = ::socket (a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (fd < 0) { err = errno; continue; }
+        ::fcntl (fd, F_SETFL, ::fcntl (fd, F_GETFL, 0) | O_NONBLOCK);
+        if (::connect (fd, a->ai_addr, a->ai_addrlen) == 0) err = 0;
+        else if (errno == EINPROGRESS)
+        {
+            pollfd p { fd, POLLOUT, 0 };
+            if (::poll (&p, 1, ms) > 0) { int e = 0; socklen_t l = sizeof (e); ::getsockopt (fd, SOL_SOCKET, SO_ERROR, &e, &l); err = e; }
+            else err = ETIMEDOUT;
+        }
+        else err = errno;
+        ::close (fd);
+        if (err == 0) break;
+    }
+    freeaddrinfo (res);
+    const juce::String where = host + ":" + juce::String (port);
+    switch (err)
+    {
+        case 0:            return {};                             // (ara sí: ja ho tornarà a provar)
+        case ECONNREFUSED: return u ("L'ordinador ") + host + u (" hi és, però no hi ha cap motor al port ") + juce::String (port);
+        case ETIMEDOUT:    return host + u (" no respon (apagat, en una altra xarxa o darrere un tallafoc)");
+        case EHOSTUNREACH: case ENETUNREACH: case EHOSTDOWN:
+           #if JUCE_MAC
+            return u ("No s'arriba a ") + host + u (". Si l'ordinador hi és, el Mac no deixa sortir el control a la xarxa local: "
+                                                     "Configuració del Sistema → Privadesa i seguretat → Xarxa local → Console Lab Mixer");
+           #else
+            return u ("No s'arriba a ") + host + u (" (una altra xarxa?)");
+           #endif
+        default:           return u ("No hi ha cap motor a ") + where + " (" + juce::String (std::strerror (err)) + ")";
+    }
+   #endif
 }
 
 // ---- Una connexió --------------------------------------------------------------------------------------------------
