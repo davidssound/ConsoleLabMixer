@@ -4126,7 +4126,7 @@ public:
     bool moreThanOneInstanceAllowed() override
     {
         const auto p = getCommandLineParameters();
-        return p.contains ("--shot") || p.contains ("--template-test") || p.contains ("--link-test");
+        return p.contains ("--shot") || p.contains ("--template-test") || p.contains ("--link-test") || p.contains ("--view-test") || p.contains ("--front-test");
     }
 
     void initialise (const juce::String& cmd) override
@@ -4141,6 +4141,15 @@ public:
         // --link-test: un motor i dos controls (aquí mateix, per TCP): el que fa un arriba a l'altre, les ordres, els
         // mesuradors i l'estat
         if (args.contains ("--link-test")) { linkTest(); return; }
+        // --front-test: les finestres del motor d'aquest Mac, al davant (cal engegar-lo amb open, perquè sigui l'app activa)
+        if (args.contains ("--front-test")) { frontTest(); return; }
+        // --view-test [carpeta]: la finestra d'un plugin compartida per la xarxa (com si el motor fos en un altre
+        // ordinador); amb una carpeta, hi desa el que veu el control (mirall_plugin.png)
+        if (const int vt = args.indexOf ("--view-test"); vt >= 0)
+        {
+            viewTest (args[vt + 1].isEmpty() || args[vt + 1].startsWith ("--") ? juce::File() : juce::File::getCurrentWorkingDirectory().getChildFile (args[vt + 1].unquoted()));
+            return;
+        }
         // (les proves del motor: --plugin-selftest, --record-test, --scene-test... són a l'app del motor)
         // la pantalla de càrrega primer; la finestra es veu quan el motor ha enviat el xou
         starting = true;
@@ -5066,6 +5075,263 @@ private:
             return true;
         };
         linkStage->startTimer (20);
+    }
+
+    // Les finestres del motor d'aquest Mac, al davant del control (Natiu.h). Amb el motor de debò (l'app del costat), com
+    // quan el control l'engega: engegar-lo no el posa al davant, i demanar-li la seva finestra sí. Després el tanca.
+    // S'ha d'engegar amb open (open -n "Console Lab Mixer.app" --stdout fitxer --args --front-test): des d'un terminal,
+    // l'app activa és el terminal, i el sistema no deixa que una altra li prengui el lloc.
+    std::unique_ptr<Session> frontSes;
+    void frontTest()
+    {
+        linkFails = 0;
+        auto check = [this] (bool ok, const juce::String& what)
+        {
+            std::printf ("%s  %s  (al davant: %s)\n", ok ? "ok   " : "FALLA", what.toRawUTF8(), natiu::frontmostName().toRawUTF8());
+            std::fflush (stdout);
+            if (! ok) ++linkFails;
+        };
+        auto finish = [this]
+        {
+            std::printf ("%s\n", linkFails == 0 ? "TOT CORRECTE" : "HI HA ERRORS");
+            std::fflush (stdout);
+            setApplicationReturnValue (linkFails == 0 ? 0 : 1);
+            juce::MessageManager::callAsync ([this] { linkStage = nullptr; frontSes = nullptr; quit(); });
+        };
+        juce::StreamingSocket probe;
+        if (probe.connect ("127.0.0.1", clink::kPort, 300)) { std::printf ("Ja hi ha un motor obert en aquest Mac: no es prova (no el toco)\n"); finish(); return; }
+        juce::Process::makeForegroundProcess();
+        frontSes = std::make_unique<Session> (true);
+        frontSes->autoLaunch = false;
+        check (frontSes->launchMotor(), "engego el motor (amagat)");
+        frontSes->connectTo ("127.0.0.1");
+        auto stage = std::make_shared<int> (0);
+        auto since = std::make_shared<double> (juce::Time::getMillisecondCounterHiRes());
+        linkStage = std::make_unique<LinkStage>();
+        linkStage->step = [this, check, finish, stage, since]
+        {
+            Session& c = *frontSes;
+            const double now = juce::Time::getMillisecondCounterHiRes(), ms = now - *since;
+            auto next = [&] { ++*stage; *since = now; };
+            const int motorPid = (int) mixer::Model::num (&c.motorStatus(), "pid", 0);
+            if (*stage == 0)
+            {
+                if (! c.connected() && ms < 30000) return false;
+                check (c.connected() && motorPid > 0, U ("es connecta al motor (") + juce::String (ms / 1000.0, 1) + " s)");
+                if (! c.connected()) { finish(); return true; }
+                check (natiu::frontmostPid() == natiu::processId(), U ("el motor no ha passat al davant del control en engegar-se"));
+                c.showMotorPanel ("window");
+                next();
+                return false;
+            }
+            if (*stage == 1)
+            {
+                if (natiu::frontmostPid() != motorPid && ms < 2000) return false;
+                check (natiu::frontmostPid() == motorPid, U ("Motor → Mostra la finestra del motor: el motor passa al davant"));
+                juce::Process::makeForegroundProcess();
+                c.quitMotor();
+                next();
+                return false;
+            }
+            if (c.connected() && ms < 20000) return false;
+            check (! c.connected(), "el motor es tanca");
+            finish();
+            return true;
+        };
+        linkStage->startTimer (50);
+    }
+
+    // La finestra d'un plugin compartida per la xarxa (PluginView.h, PluginMirror.h): un motor i un control aquí mateix
+    // (per TCP), com si el motor fos en un altre ordinador. Obre l'AUPeakLimiter d'Apple i mira que arribin les imatges (la
+    // mida, la barra al seu lloc), que el ratolí faci anar l'ON, el MIX i la roda, que un desplegable del motor surti al
+    // control i s'hi pugui triar, i que tancar-la a un costat la tanqui a l'altre. (Obre finestres i mou el cursor: és el
+    // que fa la finestra compartida.)
+    std::unique_ptr<LinkStage> viewStage;
+    std::unique_ptr<LocalMotor> viewMotor;
+    void viewTest (const juce::File& shotDir)
+    {
+        linkFails = 0;
+        auto check = [this] (bool ok, const juce::String& what) { std::printf ("%s  %s\n", ok ? "ok   " : "FALLA", what.toRawUTF8()); if (! ok) ++linkFails; };
+        auto finish = [this]
+        {
+            std::printf ("%s\n", linkFails == 0 ? "TOT CORRECTE" : "HI HA ERRORS");
+            setApplicationReturnValue (linkFails == 0 ? 0 : 1);
+            juce::MessageManager::callAsync ([this] { viewStage = nullptr; viewMotor = nullptr; quit(); });
+        };
+        viewMotor = std::make_unique<LocalMotor>();
+        LocalMotor& lm = *viewMotor;
+        Session& a = lm.ses;
+        a.forceMirror = true;
+        check (lm.ok, "el control es connecta al motor");
+        juce::OwnedArray<juce::PluginDescription> found;
+        for (auto* fmt : lm.motor.rack->formats.getFormats())
+            if (fmt->getName() == "AudioUnit")
+                for (const auto& pid : fmt->searchPathsForPlugins ({}, true, false))
+                    if (pid.contains ("appl") && pid.contains ("lmtr")) fmt->findAllTypesForFile (found, pid);
+        if (found.isEmpty()) { check (false, "no trobo l'AUPeakLimiter d'Apple"); finish(); return; }
+        const int ch = a.model.stripIds()[1];
+        a.model.addInsert (ch, PluginRack::fieldsFor (*found[0]));
+        const int k = a.model.insertCount (ch) - 1;
+        const std::string uid = a.model.getText (ch, "ins/" + std::to_string (k) + "/uid");
+        a.model.setNum (ch, "ins/" + std::to_string (k) + "/mix", 65);
+        lm.publish();
+        check (lm.motor.rack->find (uid) != nullptr, "el motor obre el plugin");
+        a.rack->openEditor (uid);
+        auto* motorWin = lm.motor.rack->editorWindow (uid);
+        check (a.mirrors->isOpen (uid) && motorWin != nullptr && motorWin->isAlwaysOnTop(),
+               U ("obrir-la al control: el motor obre la de debò (per sobre de tot) i el control, la seva"));
+        if (motorWin == nullptr || ! a.mirrors->isOpen (uid)) { finish(); return; }
+        // (una a cada banda de la pantalla: que no es toquin)
+        const auto area = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userArea;
+        motorWin->setTopLeftPosition (area.getX() + 40, area.getY() + 60);
+        if (auto* mw = a.mirrors->window (uid)) mw->setTopLeftPosition (area.getRight() - mw->getWidth() - 40, area.getY() + 60);
+        auto pic = a.mirrors->picture (uid);
+        auto input = [&a, uid] (int type, float x, float y, uint32_t sid = 0, float dy = 0.0f)
+        {
+            natiu::Input e;
+            e.type = type; e.x = x; e.y = y; e.dy = dy;
+            a.mirrors->input (uid, sid, e);
+        };
+        struct State { int stage = 0; double t0 = 0, since = 0; int frames = 0, picked = 0; double mix = 0; uint32_t popup = 0; juce::Point<float> item; };
+        auto st = std::make_shared<State>();
+        st->t0 = st->since = juce::Time::getMillisecondCounterHiRes();
+        viewStage = std::make_unique<LinkStage>();
+        viewStage->step = [this, check, finish, st, pic, input, uid, ch, k, shotDir]
+        {
+            LocalMotor& m = *viewMotor;
+            Session& c = m.ses;
+            auto& host = m.motor.rack->host;
+            const double now = juce::Time::getMillisecondCounterHiRes(), ms = now - st->since;
+            auto next = [&] { ++st->stage; st->since = now; st->frames = pic->frames.load(); };
+            auto surfaces = [&pic] { const std::lock_guard<std::mutex> l (pic->lock); return pic->surfaces; };
+            auto* content = m.motor.rack->editorContent (uid);
+            switch (st->stage)
+            {
+                case 0:                                                             // la primera imatge
+                {
+                    const auto s = surfaces();
+                    const bool sized = ! s.empty() && content != nullptr && s[0].at.getWidth() == content->getWidth() && s[0].at.getHeight() == content->getHeight();
+                    if (! sized && ms < 5000) return false;
+                    check (sized, U ("arriba la finestra, de la mida del contingut (") + (s.empty() ? juce::String ("res") : juce::String (s[0].at.getWidth()) + " x " + juce::String (s[0].at.getHeight()) + " punts, "
+                                     + juce::String (s[0].img.getWidth()) + " x " + juce::String (s[0].img.getHeight()) + U (" píxels")) + ")");
+                    if (! sized) { finish(); return true; }
+                    // la barra (ON, MIX) a dalt de tot: sota la barra de títol, no la barra de títol
+                    const float sc = (float) s[0].img.getWidth() / (float) s[0].at.getWidth();
+                    float r = 0, g = 0, b = 0; int n = 0;
+                    for (int y = (int) (10 * sc); y < (int) (28 * sc); ++y)
+                        for (int x = (int) (1 * sc); x < (int) (6 * sc); ++x) { auto px = s[0].img.getPixelAt (x, y); r += px.getFloatRed(); g += px.getFloatGreen(); b += px.getFloatBlue(); ++n; }
+                    const auto want = m32ui::panel;
+                    const float d = std::max ({ std::abs (r / (float) n - want.getFloatRed()), std::abs (g / (float) n - want.getFloatGreen()), std::abs (b / (float) n - want.getFloatBlue()) });
+                    check (d < 0.06f, U ("la barra del plugin és a dalt (el color del fons de la barra; diferència ") + juce::String (d, 3) + ")");
+                    const auto stats = m.server.viewStats (uid);
+                    std::printf ("       (la primera: %d kB)\n", stats.second / 1024);
+                    if (shotDir != juce::File() && shotDir.createDirectory())
+                    {
+                        const juce::File f = shotDir.getChildFile ("mirall_plugin.png");
+                        f.deleteFile();
+                        juce::FileOutputStream out (f);
+                        juce::PNGImageFormat().writeImageToStream (s[0].img, out);
+                    }
+                    next();
+                    return false;
+                }
+                case 1:                                                             // clic a l'ON
+                    if (ms < 300) return false;                                     // (que s'acabi de pintar)
+                    input (natiu::Down, 34, 19); input (natiu::Up, 34, 19);
+                    next();
+                    return false;
+                case 2:
+                    if (host.on (uid) != 0 && ms < 3000) return false;
+                    check (host.on (uid) == 0, U ("un clic a l'ON (al control) apaga el plugin al motor"));
+                    next();
+                    return false;
+                case 3:
+                    if (pic->frames.load() <= st->frames && ms < 3000) return false;
+                    check (pic->frames.load() > st->frames, U ("la imatge canvia (diu OFF)"));
+                    st->mix = host.mix (uid);
+                    input (natiu::Down, 130, 19);
+                    for (int x = 150; x <= 230; x += 20) input (natiu::Drag, (float) x, 19);
+                    input (natiu::Up, 230, 19);
+                    next();
+                    return false;
+                case 4:
+                    if (host.mix (uid) < 70.0 && ms < 3000) return false;
+                    check (host.mix (uid) > 70.0, U ("arrossegar el MIX (de ") + juce::String (st->mix, 0) + " a " + juce::String (host.mix (uid), 0) + " %)");
+                    st->mix = host.mix (uid);
+                    input (natiu::Wheel, 200, 19, 0, -0.5f);
+                    next();
+                    return false;
+                case 5:
+                    if (std::abs (host.mix (uid) - st->mix) < 0.5 && ms < 3000) return false;
+                    check (std::abs (host.mix (uid) - st->mix) >= 0.5, U ("la roda al MIX (") + juce::String (st->mix, 0) + " -> " + juce::String (host.mix (uid), 0) + " %)");
+                    {
+                        // un desplegable del motor, sobre la finestra del plugin
+                        juce::PopupMenu menu;
+                        for (auto* t : { "Un", "Dos", "Tres" }) menu.addItem (menu.getNumItems() + 1, t);
+                        menu.showMenuAsync (juce::PopupMenu::Options().withTargetScreenArea (content->getScreenBounds().withSize (140, 60).translated (110, 40)),
+                                            [st] (int r) { st->picked = r; });
+                    }
+                    next();
+                    return false;
+                case 6:
+                {
+                    const auto s = surfaces();
+                    if (s.size() < 2 && ms < 3000) return false;
+                    check (s.size() >= 2, U ("el desplegable arriba al control, com una finestra a part"));
+                    auto* menuWin = juce::Component::getCurrentlyModalComponent();
+                    if (s.size() < 2 || menuWin == nullptr || menuWin->getNumChildComponents() < 2) { finish(); return true; }
+                    st->popup = natiu::windowOf (*menuWin);
+                    st->item = menuWin->getChildComponent (1)->getBounds().getCentre().toFloat();
+                    bool placed = false;
+                    for (const auto& x : s)
+                        if (x.id == st->popup)
+                            placed = x.at.getPosition() == menuWin->getScreenPosition() - content->getScreenPosition();
+                    check (placed, U ("al mateix lloc respecte de la finestra"));
+                    input (natiu::Move, st->item.x, st->item.y, st->popup);
+                    next();
+                    return false;
+                }
+                case 7:
+                    if (ms < 250) return false;
+                    input (natiu::Down, st->item.x, st->item.y, st->popup);
+                    input (natiu::Up, st->item.x, st->item.y, st->popup);
+                    next();
+                    return false;
+                case 8:
+                    if (st->picked == 0 && ms < 3000) return false;
+                    check (st->picked == 2, U ("triar-ne una (al control) la tria al motor (") + juce::String (st->picked) + ")");
+                    next();
+                    return false;
+                case 9:
+                {
+                    if (surfaces().size() > 1 && ms < 3000) return false;
+                    check (surfaces().size() == 1, U ("el desplegable es tanca també al control"));
+                    const auto stats = m.server.viewStats (uid);
+                    std::printf ("       (%d imatges, %d kB en total)\n", stats.first, stats.second / 1024);
+                    c.mirrors->close (uid, true);
+                    next();
+                    return false;
+                }
+                case 10:
+                    if (m.motor.rack->editorWindow (uid) != nullptr && ms < 3000) return false;
+                    check (m.motor.rack->editorWindow (uid) == nullptr, U ("tancar-la al control la tanca al motor"));
+                    c.rack->openEditor (uid);
+                    next();
+                    return false;
+                case 11:
+                    if (ms < 300) return false;
+                    m.motor.rack->closeEditor (uid);
+                    next();
+                    return false;
+                default:
+                    if (c.mirrors->isOpen (uid) && ms < 3000) return false;
+                    check (! c.mirrors->isOpen (uid), U ("tancar-la al motor la tanca al control"));
+                    c.model.removeInsert (ch, k);
+                    finish();
+                    return true;
+            }
+        };
+        viewStage->startTimer (20);
     }
 
     class Window : public juce::DocumentWindow

@@ -1,0 +1,7 @@
+; L'ASIO de la xarxa (XarxaAsio.cpp): les entrades d'una DLL COM
+LIBRARY ConsoleLabXarxa
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE
+    DllRegisterServer PRIVATE
+    DllUnregisterServer PRIVATE

@@ -1,11 +1,20 @@
-// XarxaClient.h - Parlar amb el driver de la xarxa (Xarxa.h) des d'una app (el gestor, l'eina clmxarxa): trobar-lo,
-// llegir i escriure la configuració, llegir l'estat, trobar el dispositiu CLM, les targetes (i les seves fonts de
-// rellotge), els noms dels programes. CoreAudio (el de les apps). Només al Mac.
+// XarxaClient.h - Parlar amb la xarxa (Xarxa.h) des d'una app (el gestor, l'eina clmxarxa, el servei): si hi és,
+// llegir i escriure la configuració, llegir l'estat, les targetes (i les seves fonts de rellotge), els noms dels
+// programes. Al Mac, amb el driver (CoreAudio, el de les apps); a Windows, amb la memòria compartida
+// (win/XarxaClientWin.h). La mateixa interfície a tots dos:
+//   available(), getConfig, setConfig, getState, getService, setService, setLock, hardware(), clockSources,
+//   setClockSource, processName, programName, now()
 #pragma once
+#include "Xarxa.h"
+#include <string>
+#include <vector>
+
+#if defined (_WIN32)
+ #include "win/XarxaClientWin.h"
+#else
 #include "XarxaCF.h"
 #include <CoreAudio/CoreAudio.h>
 #include <libproc.h>
-#include <vector>
 
 namespace xarxa::client {
 
@@ -25,6 +34,11 @@ inline AudioObjectID driver()
     CFRelease (bid);
     return st == noErr ? id : kAudioObjectUnknown;
 }
+
+// Si el driver hi és (instal·lat, i el coreaudiod l'ha carregat)
+inline bool available() { return driver() != kAudioObjectUnknown; }
+// L'hora de l'estat del servei (ServiceState::time), en segons
+inline double now() { return CFAbsoluteTimeGetCurrent(); }
 
 inline bool getPlist (AudioObjectPropertySelector sel, CFPropertyListRef& out)
 {
@@ -201,6 +215,11 @@ inline std::string processName (int pid)
     }
     return p.substr (p.rfind ('/') + 1);
 }
+
+} // namespace xarxa::client
+#endif
+
+namespace xarxa::client {
 
 // El nom d'un programa: el que li ha posat l'usuari; si no, el de l'app (si és oberta) o el final de l'id
 // ("com.cockos.reaper": "reaper"). Les còpies de més ("... #2") el porten al final

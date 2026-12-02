@@ -98,9 +98,13 @@ struct Dev
     int inputs, outputs;
     int slot = -1;                                  // (els propis) el lloc: a gOwnId i a les destinacions
     std::string program;
+    // (gLock) La seva freqüència. Canvia només quan l'amfitrió el reconfigura a ell (PerformDeviceConfigurationChange):
+    // l'amfitrió compara cada dispositiu abans i després, i si ja la tingués (perquè un altre l'hagués canviat primer)
+    // no el refaria (es queda amb el format vell i no torna a engegar)
+    Float64 rate = 48000;
 };
-const Dev gMain { kDevice, kInStream, kOutStream, false, kDeviceUid, kDeviceName, kInputs, kChannels };
-const Dev gCardDev { kCardDevice, kCardInStream, kCardOutStream, true, kCardDeviceUid, kCardDeviceName, kCardChannels, kCardChannels };
+Dev gMain { kDevice, kInStream, kOutStream, false, kDeviceUid, kDeviceName, kInputs, kChannels };
+Dev gCardDev { kCardDevice, kCardInStream, kCardOutStream, true, kCardDeviceUid, kCardDeviceName, kCardChannels, kCardChannels };
 
 std::mutex gLock;
 AudioServerPlugInHostRef gHost = nullptr;
@@ -115,7 +119,8 @@ std::atomic<uint32_t> gRoute[kDests];               // la font de cada destinaci
 std::atomic<const Clock*> gClock { nullptr };
 std::atomic<int> gIo { 0 }, gCardIo { 0 };          // l'E/S engegada (StartIO - StopIO) de CLM i del dispositiu amagat
 int gCardClients = 0;                               // (gLock)
-Float64 gRate = 48000, gWantRate = 48000;           // (gLock) la d'ara i la que tindrà després del canvi
+Float64 gRate = 48000, gWantRate = 48000;           // (gLock) la del rellotge (la de la xarxa ara) i la que tindran tots
+                                                    // els dispositius després del canvi (la de cada un: Dev::rate)
 Config gConfig;                                     // (gLock) la que s'ha demanat (la que es desa)
 Lock gLockNow;                                      // (gLock) la targeta que fa de rellotge (uid buit: l'intern)
 ServiceState gService;                              // (gLock) el que diu el servei
@@ -377,7 +382,7 @@ void applyDevices (const Config& want, Notes& n)
         for (int k = 0; k < kMaxDevices && slot < 0; ++k)
             if (std::none_of (gOwn.begin(), gOwn.end(), [&] (const Dev& d) { return d.slot == k; })) slot = k;
         if (slot < 0) continue;
-        Dev d { gNextId, gNextId + 1, gNextId + 2, false, ownDeviceUid (p), name, kChannels, kChannels, slot, p };
+        Dev d { gNextId, gNextId + 1, gNextId + 2, false, ownDeviceUid (p), name, kChannels, kChannels, slot, p, gWantRate };
         gNextId += 3;
         gOwnIo[slot].store (0);
         gOwnId[slot].store (d.id, std::memory_order_release);
@@ -504,6 +509,13 @@ template <typename F> void eachDev (F f)
     f (gCardDev);
     for (const auto& d : gOwn) f (d);
 }
+Dev* devOf (AudioObjectID id)
+{
+    if (id == kDevice) return &gMain;
+    if (id == kCardDevice) return &gCardDev;
+    for (auto& d : gOwn) if (d.id == id) return &d;
+    return nullptr;
+}
 
 std::vector<AudioObjectID> streamIds (const Dev& d, AudioObjectPropertyScope scope)
 {
@@ -588,7 +600,7 @@ Value deviceValue (const Dev& d, const AudioObjectPropertyAddress& a, UInt32 qs,
         case kAudioDevicePropertyStreams:                       return pods (streamIds (d, a.mScope));
         case kAudioObjectPropertyControlList:                   return pods (std::vector<AudioObjectID>());
         case kAudioDevicePropertySafetyOffset:                  return pod<UInt32> (0);
-        case kAudioDevicePropertyNominalSampleRate:             return pod<Float64> (gRate);
+        case kAudioDevicePropertyNominalSampleRate:             return pod<Float64> (d.rate);
         case kAudioDevicePropertyAvailableNominalSampleRates:
         {
             std::vector<AudioValueRange> v;
@@ -619,7 +631,7 @@ Value streamValue (const Dev& d, bool input, const AudioObjectPropertyAddress& a
         case kAudioStreamPropertyStartingChannel:       return pod<UInt32> (1);
         case kAudioStreamPropertyLatency:               return pod<UInt32> (0);
         case kAudioStreamPropertyVirtualFormat:
-        case kAudioStreamPropertyPhysicalFormat:        return pod (format (gRate, ch));
+        case kAudioStreamPropertyPhysicalFormat:        return pod (format (d.rate, ch));
         case kAudioStreamPropertyAvailableVirtualFormats:
         case kAudioStreamPropertyAvailablePhysicalFormats:
         {
@@ -703,7 +715,7 @@ OSStatus Initialize (AudioServerPlugInDriverRef, AudioServerPlugInHostRef host)
         CFRelease (old);
     }
     normalize (c);
-    gRate = gWantRate = c.rate;
+    gRate = gWantRate = gMain.rate = gCardDev.rate = c.rate;
     setClock (c.rate);
     Notes n = apply (c);                            // (no cal dir res a l'amfitrió: encara no ha preguntat)
     if (n.save != nullptr) CFRelease (n.save);
@@ -763,10 +775,12 @@ OSStatus RemoveDeviceClient (AudioServerPlugInDriverRef, AudioObjectID id, const
 
 OSStatus PerformDeviceConfigurationChange (AudioServerPlugInDriverRef, AudioObjectID id, UInt64, void*)
 {
-    if (! isDevice (id)) return kAudioHardwareBadObjectError;
     std::lock_guard<std::mutex> l (gLock);
+    Dev* d = devOf (id);
+    if (d == nullptr) return kAudioHardwareBadObjectError;
     collect();
-    if (gRate != gWantRate) { gRate = gWantRate; setClock (gRate); }     // (el servei hi tornarà a enganxar la mestra)
+    d->rate = gWantRate;                            // (aquest; els altres, quan l'amfitrió els hi arribi)
+    if (gRate != gWantRate) { gRate = gWantRate; setClock (gRate); }     // (el rellotge, amb el primer; el servei hi tornarà a enganxar la mestra)
     return noErr;
 }
 OSStatus AbortDeviceConfigurationChange (AudioServerPlugInDriverRef, AudioObjectID, UInt64, void*) { return noErr; }

@@ -18,8 +18,9 @@ xarxa (vegeu "Motor i controls").
   ⌘Q o Motor → Tanca el motor... des d'un control.
 - **Console Lab Mixer** és la interfície de sempre (CANALS, CANAL, E/S, escenes, menús). Quan s'obre es connecta al
   motor de l'última vegada (la primera, el d'aquest Mac) i, si és aquest Mac i no n'hi ha cap d'engegat, l'engega sol
-  (sense la seva finestra). Mentre no hi és, la pantalla d'espera ho diu; si la connexió es talla, s'hi torna a
-  connectar sol i continua on era.
+  (sense la seva finestra i sense que passi al davant del control). Mentre no hi és, la pantalla d'espera ho diu; si la
+  connexió es talla, s'hi torna a connectar sol i continua on era. Si el motor és amagat, un clic a la seva icona del
+  Dock (o obrir-lo des del Finder) fa veure la seva finestra.
 - **Diversos controls alhora:** tots veuen i toquen el mateix xou. El que fa un (un fader, un canal nou, cridar una
   escena) apareix als altres de seguida; si dos toquen el mateix control alhora, guanya l'últim que arriba al motor, i
   tots acaben igual. Cada control té la seva vista: la pàgina, el canal obert, les finestres a part, "Sense gràfics".
@@ -27,15 +28,25 @@ xarxa (vegeu "Motor i controls").
 - **El menú Motor** (al control): quin motor és i on (i quants controls hi ha connectats), **Mostra la finestra del
   motor**, **Targetes de so...**, **Cerca plugins...** i **Llista de plugins...** (s'obren a la pantalla del motor), els
   **Fils de càlcul**, **Connecta't a un altre motor** (aquest Mac, els que es veuen a la xarxa, o una adreça) i **Tanca el
-  motor...**.
+  motor...**. Si el motor és aquest Mac, la finestra que s'obre passa al davant del control (abans quedava darrere: des
+  de macOS 14 una app no es pot posar al davant sola; el control li cedeix el lloc i el motor s'activa).
 - **A la xarxa:** el motor escolta al port TCP 52710 i s'anuncia per UDP (52711), de manera que els controls de la
   mateixa xarxa el troben sols (Motor → Connecta't a un altre motor). Per una xarxa on no arribi l'anunci: "Una
   adreça..." (la IP que diu la finestra del motor). El Mac pot demanar permís per acceptar connexions al motor.
 - **Els fitxers són de l'ordinador del control:** Obre, Desa, les plantilles i els recents fan servir el disc d'aquell
   Mac; el xou viatja al motor. Si el xou d'ara es va desar en un altre ordinador, Desa demana on (no trepitja res).
 - **Les finestres dels plugins** (VST3 / AU) **s'obren al Mac del motor** (és on sonen): clic al nom d'un insert, des de
-  qualsevol control. Les dels efectes nostres s'obren al control, però sense els mesuradors IN / OUT ni el SOLO del
-  C5-Combinator (són al motor).
+  qualsevol control. Si el control és el mateix Mac, la finestra passa al davant. **Si el control és un altre ordinador,
+  la finestra del plugin s'hi veu compartida per la xarxa:** el motor obre la de debò a la seva pantalla (per sobre de
+  tot, mentre es comparteix) i el control en mostra una còpia en una finestra seva, amb el ratolí (clic, arrossegar,
+  doble clic, botó dret, roda) i el teclat, que tornen al motor com si fossin de debò. Els desplegables i els menús del
+  plugin surten al control al mateix lloc. Tancar-la al control la tanca al motor (si s'havia obert per això), i tancar
+  la del motor la tanca al control; si el plugin es pot fer més gran, la del control també. Va a unes 30 imatges per
+  segon i només s'envia el que canvia (a trossos, en JPEG): un plugin quiet no gasta xarxa. Mentre algú la fa servir, el
+  cursor de la pantalla del motor es mou on és el ratolí del control (com un escriptori remot). No cal cap permís al Mac
+  del motor (les finestres que es capturen són seves). Els menús natius de macOS que obre algun plugin (no els de JUCE)
+  surten a la pantalla del motor, no al control. Les dels efectes nostres s'obren al control, però sense els mesuradors
+  IN / OUT ni el SOLO del C5-Combinator (són al motor).
 - L'RTA de l'EQ: n'hi ha un al motor; si dos controls el miren alhora, mana l'últim que ha canviat de canal.
 
 ## Què fa
@@ -398,7 +409,8 @@ xarxa (vegeu "Motor i controls").
 ## Xarxa d'àudio (com un Dante dins el Mac)
 
 Un driver de CoreAudio propi (`xarxa/`) per connectar programes i targetes de so entre ells i amb el mesclador, sense
-BlackHoles. Es gestiona amb una app petita a part (**Console Lab Xarxa**, la matriu). Només al Mac.
+BlackHoles. Es gestiona amb una app petita a part (**Console Lab Xarxa**, la matriu). Al Mac; a Windows, la mateixa
+xarxa amb un ASIO (vegeu "A Windows: l'ASIO CLM", al final d'aquesta secció).
 
 - **Un sol dispositiu, "CLM"**, per a tots els programes: cada un el tria com una targeta més.
 - **Les sortides són de cada programa.** El driver distingeix sol qui treu cada so (com els aparells de Dante a la
@@ -436,22 +448,22 @@ BlackHoles. Es gestiona amb una app petita a part (**Console Lab Xarxa**, la mat
 **El gestor** (`Console Lab Xarxa.app`, al costat de les altres apps; també l'obre "Configura..." de Configuració
 d'Àudio MIDI):
 
-- La matriu: les fonts a dalt (els programes que treuen so per CLM, les targetes de la xarxa i els programes tancats
-  que tenen rutes o dispositiu propi; amb un punt: verd, sona; groc, obert i callat; gris, tancat o no hi és;
-  vermell, error) i les destinacions a l'esquerra (les entrades de CLM, les dels programes amb dispositiu propi,
-  «CLM · REAPER · entrades», i les sortides de cada targeta). Un clic connecta o desconnecta; **majúscules + clic**, en
-  diagonal des de l'últim clic (p. ex. 1-16 → 1-16). Un clic al nom d'un grup el plega, tant si és de fonts com de
-  destinacions: una font plegada ensenya, a cada destinació, quin canal del grup hi arriba; una destinació plegada
-  queda en una fila que ensenya, a cada canal de font, a quina entrada (o sortida) del grup va («3+»: a la 3 i a més),
-  i quantes n'hi ha de connectades. Botó dret al nom d'una font: canviar-ne el nom, **donar-li entrades pròpies** (el
-  dispositiu «CLM · nom») o treure-les-hi, desconnectar-ho tot, oblidar el programa o treure la targeta. Botó dret a
-  una destinació: desconnectar-la (o tot el grup), plegar el grup i, si són les d'un programa, treure-li el
-  dispositiu.
+- La matriu: les fonts a dalt (els programes que treuen so per CLM, les targetes de la xarxa i els programes tancats que
+  tenen rutes o dispositiu propi; amb un punt: verd, sona; groc, obert i callat; gris, tancat o no hi és; vermell,
+  error) i les destinacions a l'esquerra (les entrades de CLM, les dels programes amb dispositiu propi, «CLM · REAPER ·
+  entrades», i les sortides de cada targeta). Un clic connecta o desconnecta; **majúscules + clic**, tota la diagonal
+  des d'aquella casella fins al final (p. ex. 1-64 → 1-64 de cop; si la casella ja era connectada, la desconnecta; si en
+  vols menys, tria'n menys a «Canals per programa»). Un clic al nom d'un grup el plega, tant si és de fonts com de
+  destinacions: una font plegada ensenya, a cada destinació, quin canal del grup hi arriba; una destinació plegada queda
+  en una fila que ensenya, a cada canal de font, a quina entrada (o sortida) del grup va («3+»: a la 3 i a més), i
+  quantes n'hi ha de connectades. Botó dret al nom d'una font: canviar-ne el nom, **donar-li entrades pròpies** (el
+  dispositiu «CLM · nom») o treure-les-hi, desconnectar-ho tot, oblidar el programa o treure la targeta. Botó dret a una
+  destinació: desconnectar-la (o tot el grup), plegar el grup i, si són les d'un programa, treure-li el dispositiu.
 - **Freqüència** (la de tota la xarxa), **Rellotge** (el de la xarxa: l'intern del Mac o una de les targetes, la
-  mestra), **Canals per programa** (quants se'n veuen: 8, 16, 32 o 64) i **Targetes…** (quines del Mac són a la xarxa,
-  i la **font de rellotge de cada targeta**: interna, word clock, ADAT..., com a Configuració d'Àudio MIDI; només les
-  que en tenen més d'una). A la dreta, l'estat: programes oberts, rutes, si el rellotge encara espera la targeta i si el
-  servei de les targetes no és engegat.
+  mestra), **Canals per programa** (quants se'n veuen: 8, 16, 32 o 64; d'entrada, 64) i **Targetes…** (quines del Mac
+  són a la xarxa, i la **font de rellotge de cada targeta**: interna, word clock, ADAT..., com a Configuració d'Àudio
+  MIDI; només les que en tenen més d'una). A la dreta, l'estat: programes oberts, rutes, si el rellotge encara espera la
+  targeta i si el servei de les targetes no és engegat.
 
 **Instal·lar:** `tools/instal_xarxa.sh` (el de Debug; `tools/instal_xarxa.sh Release`, el de Release; `--treu`, ho
 treu). Instal·la el driver i deixa el servei de les targetes al launchd (`~/Library/LaunchAgents`). Demana la contrasenya
@@ -496,6 +508,11 @@ clmxarxa freq 96000
   dispositiu és un sol programa.
 - Les targetes passen per un segon dispositiu, amagat (**CLM Targetes**, 256 entrades i 256 sortides, només per al
   servei): les seves sortides són les entrades de les targetes (una darrere l'altra) i les seves entrades, les sortides.
+- El canvi de freqüència: el driver demana a l'amfitrió que reconfiguri tots els seus dispositius, i cada un porta la
+  seva freqüència, que canvia només quan l'amfitrió el reconfigura a ell (el rellotge, amb el primer). L'amfitrió
+  compara cada dispositiu abans i després; si un ja tenia la freqüència nova perquè un altre l'havia canviada primer,
+  no el refeia i es quedava amb el format vell. Al **CLM Targetes**, això encallava el servei en engegar-lo (la targeta
+  quedava en vermell). El servei tampoc no l'engega fins que el driver hi té la freqüència nova.
 - El rellotge: el servei passa al driver, cada 100 ms, on és la targeta mestra (una mostra i la seva hora) i quants
   ticks fa cada mostra (`kPropClock`); la xarxa és la mateixa línia de temps més un offset fix. La mestra passa per dos
   anells indexats per l'hora (a la mostra, amb un retard fix); les altres, pel pont amb correcció de deriva
@@ -504,6 +521,47 @@ clmxarxa freq 96000
 - La configuració es llegeix i s'escriu sencera com una propietat del driver (`kPropConfig`; des d'una app,
   `XarxaClient.h`), i el driver la valida (`normalize`, a `Xarxa.h`). El servei hi escriu el seu estat cada segon
   (`kPropService`): el gestor en treu si sona cada targeta, la deriva i els talls.
+
+### A Windows: l'ASIO CLM
+
+(Preparat però **encara no compilat ni provat a Windows**.) La xarxa és la mateixa (la configuració, les rutes, la
+matriu del gestor, el servei de les targetes, `clmxarxa`), però **CLM és un controlador ASIO** (`xarxa/win/`):
+
+- Només el veuen els programes ASIO (el mesclador, REAPER, Cubase...). Un dispositiu que vegin tots els programes
+  (WDM) seria un driver del nucli de Windows, signat per Microsoft.
+- Cada programa que tria l'ASIO «CLM» el carrega dins seu (`ConsoleLabXarxa.dll`), i tots es troben a la memòria
+  compartida de la sessió (`xarxa/XarxaComu.h`: l'anell de les sortides de cada programa i de les entrades de cada
+  targeta, les rutes, el rellotge, la configuració i l'estat del servei). És el que al Mac fa el coreaudiod.
+- Un programa és el nom de l'executable sense `.exe` ("reaper"); la segona còpia, "reaper #2". Fins a 32 programes
+  amb CLM obert alhora. Si un peta sense tancar CLM, en surt sol.
+- 64 entrades i 64 sortides. Les entrades són les de CLM (les de tothom) o, si el programa té **entrades pròpies**,
+  les seves: a Windows no hi ha dispositius «CLM · REAPER» (un ASIO no en pot publicar d'altres); el menú de la matriu
+  les hi dona o les hi treu, i les entrades del seu ASIO canvien al moment.
+- El buffer, de 32 a 2048 (potències de 2), el tria cada programa. La latència entre programes és la d'un cable (el
+  buffer de sortida d'un i el d'entrada de l'altre), com al Mac. Cada ASIO té un fil en temps real (MMCSS, "Pro
+  Audio") que es desperta al ritme de la xarxa: un temporitzador d'alta resolució i, els últims 0,2 ms, espera activa.
+- La freqüència és la de tota la xarxa: si un programa la canvia, canvia per a tots, i els altres tornen a obrir
+  l'ASIO sols (l'ASIO els ho demana).
+- El rellotge: el del sistema (QueryPerformanceCounter) o el de la targeta mestra, que hi posa el servei.
+- La configuració la desa qui la canvia, a `%APPDATA%\Console Lab\Xarxa\xarxa.json`. La memòria compartida només hi és
+  mentre algun programa de la xarxa és obert; el primer que l'obre la torna a fer amb la configuració desada.
+- **El servei de les targetes** (`Console Lab Xarxa Servei.exe`, sense finestra; Windows l'engega en entrar) obre les
+  targetes amb JUCE: els ASIO i les entrades i sortides de Windows (WASAPI compartit: cada una és una targeta). Dels
+  ASIO només obre els de la configuració (obrir-ne un per saber-ne els canals el trauria al programa que el fes
+  servir: molts ASIO només admeten un programa); els canals se saben quan l'obre, i si en té menys dels de la
+  configuració, la corregeix. La mestra ha d'anar a la freqüència de la xarxa; les altres, si no hi poden anar, van a
+  la seva i el pont la converteix. JUCE no dona l'hora del maquinari de cada cicle: el servei la treu de l'hora en què
+  arriben, filtrada (`TimeFilter`, a `XarxaPont.h`). Latència d'una targeta: dues vegades el seu buffer i uns 3 ms
+  (més, amb correcció de deriva). El registre: `%APPDATA%\Console Lab\Xarxa\servei.log`.
+- La font de rellotge de cada targeta no es tria des del gestor (cada ASIO té el seu tauler). El tauler de l'ASIO CLM
+  obre el gestor.
+- Només de 64 bits (els programes de 32 bits no el veuen).
+- **Instal·lar** (PowerShell com a administrador; abans, tanca els programes que tinguin l'ASIO CLM obert):
+  `powershell -ExecutionPolicy Bypass -File tools\instal_xarxa.ps1` (el de Release; `... instal_xarxa.ps1 Debug`, el de
+  Debug; `-Treu`, ho treu). Ho copia a `C:\Program Files\Console Lab\Xarxa`, registra l'ASIO (regsvr32), deixa el servei
+  a l'inici de la sessió (engegat com a l'usuari) i posa `clmxarxa` al PATH. Prova de punta a punta: `clmxarxa prova`
+  (dos programes de prova, cada un amb el seu ASIO CLM).
+- L'SDK d'ASIO (el que porta JUCE) és de Steinberg: per donar l'ASIO CLM a altres, cal la seva llicència d'ASIO (o la GPLv3).
 
 ## Compilar
 
@@ -528,9 +586,15 @@ l'escriptori amb C++" (porta CMake; per al 2026 cal CMake 4.2 o més) i Git. Des
 ```
 cmake -B build -A x64                     # (agafa el Visual Studio més nou)
 cmake --build build --config Release --target ConsoleLabMixer
+cmake --build build --config Release --target ConsoleLabXarxa clmxarxa ConsoleLabXarxaGestor ConsoleLabXarxaServei
+cmake --build build --config Release --target xarxa_tests    # i des de tests\: ..\build\Release\xarxa_tests.exe
 ```
 
-Les apps: `build\ConsoleLabMixer_artefacts\Release\Console Lab Mixer.exe` i `Console Lab Mixer Motor.exe`. Targetes: ASIO (recomanat), WASAPI o DirectSound.
+Les apps: `build\ConsoleLabMixer_artefacts\Release\Console Lab Mixer.exe` i `Console Lab Mixer Motor.exe` (el control
+engega el motor del costat). Targetes: ASIO (recomanat), WASAPI o DirectSound. La primera vegada el motor obre l'ASIO de
+la targeta (CLM, l'ASIO de la xarxa, només si no n'hi ha cap altre). A la mateixa carpeta, la xarxa d'àudio:
+`ConsoleLabXarxa.dll` (l'ASIO CLM), `clmxarxa.exe`, `Console Lab Xarxa.exe` (el gestor) i `Console Lab Xarxa
+Servei.exe`; s'instal·len amb `tools\instal_xarxa.ps1` (vegeu "A Windows: l'ASIO CLM").
 A Windows, Motor -> Targetes de so és més senzill: el controlador (ASIO, WASAPI o DirectSound), la targeta (o
 l'entrada i la sortida, si el controlador les separa), TAULER DE LA TARGETA (el de l'ASIO: sovint el buffer només es tria
 allà), la freqüència, el buffer i la latència d'anada i tornada. La primera vegada, si hi ha algun controlador ASIO,
@@ -556,23 +620,41 @@ El plugin LTC no es copia sol a la carpeta de VST3.
   una targeta), el rellotge de la mestra (les marques a l'hora de la targeta, les correccions, tornar a l'intern) i
   l'estat del servei; i el pont amb correcció de deriva, simulat (dos rellotges desviats +100 ppm sense saber-ho i -300
   ppm amb soroll a l'hora dels cicles: cap tall, el llaç troba la deriva, i cada mostra es compara amb el valor exacte:
-  uns -95 dB; un agut a 96 kHz; l'escriptor que s'atura i torna). Ha de dir TOT CORRECTE.
-- `clmxarxa prova` (amb el driver instal·lat): dos programes de prova (aquest procés i una còpia seva) obren CLM amb
+  uns -95 dB; un agut a 96 kHz; l'escriptor que s'atura i torna). A tot arreu (també a Windows, on no hi ha el driver
+  del Mac): el filtre de l'hora dels cicles (cicles de 10 ms amb ±1 ms de soroll, de 128 mostres amb ±150 µs, una
+  targeta que s'atura), la configuració com a text (accents, cometes, un locale de coma decimal, textos dolents) i la
+  xarxa de Windows (`XarxaComu.h`, en un bloc de memòria normal, com el que comparteixen els ASIO): preparar-la amb la
+  configuració desada, cada procés el seu programa ("reaper #2"), dos clients del mateix procés sumats, el so a la
+  mostra amb buffers diferents, el silenci quan la font s'atura, les entrades pròpies, una targeta (entrades i
+  sortides; un pont vell no escriu al lloc d'una altra), la freqüència, la mestra, els processos que han petat, 300
+  programes al llarg del temps i l'estat del servei. Ha de dir TOT CORRECTE.
+- `clmxarxa prova` (amb el driver instal·lat; a Windows, l'ASIO CLM): dos programes de prova (aquest procés i una còpia seva) obren CLM amb
   buffers diferents (128 i 512) i tots dos treuen un senyal per la sortida 1 (cada un el seu, que depèn de l'hora). Amb
   CLM IN 1 ← A OUT 1 i IN 2 ← B OUT 1, tots dos han de rebre el d'A per l'1 i el de B per la 2, exactes i a la mateixa
-  hora, mostra a mostra, i res per la 3. Després torna a deixar les rutes com eren. El terminal ha de tenir permís per
-  al micròfon. Ha de dir TOT CORRECTE.
+  hora, mostra a mostra, i res per la 3. Després torna a deixar les rutes com eren. Al Mac, el terminal ha de tenir
+  permís per al micròfon. Ha de dir TOT CORRECTE.
 - El plugin generador d'LTC: el so (`LtcWriter`) és a les proves de `mixer_tests` (les sis freqüències a 44,1, 48 i
   96 kHz, salts, polaritat, flancs). El plugin passa `auval -v aufx Ltcg Dvsd`.
 - Les proves del motor són de l'app del motor (`"Console Lab Mixer Motor" --plugin-selftest`, `--scene-test`,
   `--record-test`, `--multicard-test`, `--talls-test`, `--scan-test`, `--check-open`, `--render`, `--render-batch`,
   `--params`, `--latency-info`); les de la interfície, del control (`"Console Lab Mixer" --shot`, `--template-test`,
-  `--link-test`), que porta un motor a dins per a les proves (sense targeta, per TCP al mateix Mac).
+  `--link-test`, `--view-test`, `--front-test`), que porta un motor a dins per a les proves (sense targeta, per TCP al
+  mateix Mac).
 - `"Console Lab Mixer" --link-test`: un motor i dos controls (aquí mateix, per TCP): un fader, un bus i un envio d'un
   arriben al motor i a l'altre; el mateix pan des dels dos alhora (tots acaben igual); una ordre (escena nova) i
   cridar-la; els canvis sense desar; els mesuradors; quants controls hi ha i quan un se'n va. Després, amb el bucle de
   missatges de l'app: un control que es connecta sol, un fader seu que arriba als altres sense fer res més, i el motor
   que cau i torna (el control s'hi torna a connectar sol).
+- `"Console Lab Mixer" --view-test [carpeta]`: la finestra d'un plugin compartida per la xarxa (un motor i un control
+  aquí mateix, com si el motor fos en un altre ordinador), amb l'AUPeakLimiter d'Apple: arriba la imatge (de la mida del
+  contingut, amb la barra al seu lloc), un clic a l'ON l'apaga al motor i la imatge canvia, arrossegar el MIX i la roda
+  el mouen, un desplegable del motor surt al control al mateix lloc i triar-ne una opció la tria al motor, i tancar-la a
+  un costat la tanca a l'altre. Obre les dues finestres uns segons i mou el cursor. Amb una carpeta, hi desa el que veu
+  el control (`mirall_plugin.png`).
+- `open -n "Console Lab Mixer.app" --stdout fitxer --args --front-test`: amb el motor de debò, com quan el control
+  l'engega: engegar-lo no el posa al davant del control, i demanar-li la seva finestra (Motor → Mostra la finestra del
+  motor) sí; després el tanca. S'ha d'engegar amb `open` (des d'un terminal, l'app activa és el terminal). Si ja hi ha
+  un motor obert en aquest Mac, no fa res.
 - `"Console Lab Mixer Motor" --plugin-selftest`: obre plugins AU d'Apple com a inserts (so, latència, estat, enganxar-los a un
   altre canal amb els mateixos paràmetres, una escena que en torna el paràmetre, el MIX i l'ON / OFF de la finestra:
   al 0 % només el sec, alineat amb el plugin; al 50 %, la meitat de cada un; i tornar a obrir el xou desat: els plugins
@@ -633,7 +715,7 @@ i després compilar i passar les proves. `ui/Graphs.*`, `ui/WingLook.h`, `ui/M32
 
 ```
 src/MixerMain.cpp    el control (la interfície): pàgines CANALS / CANAL / E/S, diàlegs, menús, --shot, --template-test,
-                     --link-test
+                     --link-test, --view-test, --front-test
 src/ControlSession.h la sessió del control: la còpia del xou (Sync.h), els mesuradors i l'estat del motor, les ordres,
                      els fitxers, la connexió (i engegar el motor)
 src/MotorMain.cpp    el motor (l'app Console Lab Mixer Motor): la seva finestra i les proves del motor (--plugin-selftest,
@@ -642,18 +724,25 @@ src/MotorSession.h   la sessió del motor: xou, motor, fils, targeta, plugins, M
 src/MotorServer.h    el motor escolta els controls: el protocol, l'estat ("t") i els mesuradors
 src/MotorPanels.h    les finestres de la targeta del motor (diverses targetes; el controlador a Windows)
 src/TallsLog.h       el registre de talls del motor (talls.log): els últims blocs i el que ha passat abans
-src/Link.h           la connexió (TCP, el port i l'anunci a la xarxa; els mesuradors en binari)
+src/Link.h           la connexió (TCP, el port i l'anunci a la xarxa; els mesuradors i les imatges dels plugins en binari)
 src/ScenesWindow.h   la finestra de les escenes (menú Escenes) i l'indicador ESCENA / TC de la barra
 src/PluginRack.h     els plugins VST3 / AU dels inserts (obrir, estat, latència, MIX, finestres amb ON / OFF i MIX)
+src/PluginView.h     la finestra d'un plugin compartida per la xarxa: el motor (capturar, comparar a trossos, JPEG)
+src/PluginMirror.h   la finestra d'un plugin compartida per la xarxa: el control (la còpia, el ratolí i el teclat)
+src/Natiu.h, .mm     el que demana el sistema (Mac): portar una app al davant, engegar-ne una sense que hi passi, les
+                     imatges de les finestres pròpies, el ratolí i el teclat com si fossin de debò
 src/PluginScan.h     la cerca de plugins (al fil principal, dient per on va)
 src/PluginBrowser.h  "+ PLUGIN": la finestra per triar-ne un (cerca, fabricants, plugins, recents)
 src/MultiCard.*      diverses targetes a la vegada: l'agregat de CoreAudio (Mac)
 plugins/ltcgen/      el plugin CLM Generador LTC (VST3, AU, app autònoma)
-xarxa/               la xarxa d'àudio (Mac): el driver (XarxaDriver.cpp, Info.plist; CLM i CLM Targetes), l'anell
-                     (XarxaRing.h), el pont amb correcció de deriva (XarxaPont.h), la configuració (Xarxa.h; en
-                     CFPropertyList, XarxaCF.h), parlar-hi des d'una app (XarxaClient.h: també els noms dels programes
-                     i les targetes del Mac), l'eina clmxarxa.cpp, el gestor (gestor/: GestorMain.cpp, Matrix.h) i el
-                     servei de les targetes (servei/: ServeiMain.cpp, Info.plist)
+xarxa/               la xarxa d'àudio: el driver del Mac (XarxaDriver.cpp, Info.plist; CLM i CLM Targetes), l'anell
+                     (XarxaRing.h), el pont amb correcció de deriva i el filtre de l'hora (XarxaPont.h), la configuració
+                     (Xarxa.h; en CFPropertyList, XarxaCF.h; en text, XarxaText.h), parlar-hi des d'una app
+                     (XarxaClient.h: també els noms dels programes i les targetes), l'eina clmxarxa.cpp, el gestor
+                     (gestor/: GestorMain.cpp, Matrix.h) i el servei de les targetes (servei/: ServeiMain.cpp, Info.plist;
+                     a Windows, ServeiWin.cpp). Windows: la xarxa a la memòria compartida (XarxaComu.h) i win/: l'ASIO
+                     CLM (XarxaAsio.cpp, .def), el sistema (XarxaWin.h, .cpp: la memòria, el mutex, l'hora, els
+                     processos, el temps real) i el client (XarxaClientWin.h, .cpp)
 core/mixer/          el nucli del mesclador (vegeu core/mixer/README.md): MixerModel (el xou), Sync (el xou entre el
                      motor i els controls), MixerEngine (motor),
                      TaskPool (fils), FxInsert (els efectes nostres als inserts), MixerState, ProEq (l'EQ: la Pro-Q 3),
@@ -663,8 +752,9 @@ core/...             el nucli copiat de M32Emu (tools/nucli.txt)
 fxkit/               els efectes com a plugins (so, pantalla, finestra), compartit amb Console Lab (fxkit/README.md)
 ui/                  aspecte de la WING (WingLook.h), gràfics d'EQ i de dinàmica (Graphs.*), CPU (CpuMeter.h)
 tests/mixer_tests.cpp  (i proq3_refs.h, proq3_dyn_refs.h: la Pro-Q 3 mesurada, generats per tools/proq3/)
-tests/xarxa_tests.cpp  el driver de la xarxa d'àudio
-tools/               actualitza_nucli.sh i nucli.txt; instal_xarxa.sh (el driver i el servei de la xarxa); proq3/ (les referències de la Pro-Q 3 per a les proves de l'EQ:
+tests/xarxa_tests.cpp  la xarxa d'àudio: el driver del Mac; el pont, el filtre, el text i la xarxa de Windows
+tools/               actualitza_nucli.sh i nucli.txt; instal_xarxa.sh (el driver i el servei de la xarxa; a Windows,
+                     instal_xarxa.ps1); proq3/ (les referències de la Pro-Q 3 per a les proves de l'EQ:
                      mesura.py i referencies.py, l'estàtica; dinamica.py, les bandes dinàmiques)
 resources/           la icona de l'app (icona.png; la dibuixa icona.py: python3 resources/icona.py)
 ```
@@ -674,3 +764,4 @@ resources/           la icona de l'app (icona.png; la dibuixa icona.py: python3 
 DCA, enllaç de faders, temps de fos entre escenes, que Console Lab (M32Emu) faci servir fxkit
 (`fxkit/PER_A_M32EMU.md`), els efectes de la M32 als inserts (ara hi ha els de la WING). La xarxa d'àudio: el mesclador dins la
 xarxa (els noms de les tires als canals; que el motor hi sigui sense passar per CLM) i, si cal, més entrades a CLM.
+Windows: compilar-ho i provar-ho de debò (les apps i la xarxa: l'ASIO CLM, el servei, `clmxarxa prova`).

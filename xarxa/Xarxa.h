@@ -1,6 +1,10 @@
-// Xarxa.h - La xarxa d'àudio de Console Lab: com un Dante dins el Mac. El que comparteixen el driver (XarxaDriver.cpp),
-// les apps que el configuren (XarxaClient.h: el gestor, l'eina clmxarxa), el servei de les targetes (clmxarxad) i les
-// proves. Sense CoreAudio.
+// Xarxa.h - La xarxa d'àudio de Console Lab: com un Dante dins l'ordinador. El que comparteixen el driver (al Mac,
+// XarxaDriver.cpp; a Windows, l'ASIO: win/XarxaAsio.cpp), les apps que el configuren (XarxaClient.h: el gestor, l'eina
+// clmxarxa), el servei de les targetes i les proves. Sense CoreAudio ni Windows.
+//
+// A Windows, "CLM" és un controlador ASIO: cada programa que l'obre el carrega dins seu, i tots es troben a la memòria
+// compartida (XarxaComu.h). Allà no hi ha dispositius propis: un programa amb entrades pròpies les rep per les entrades
+// del seu ASIO CLM, en lloc de les de tothom.
 //
 // Hi ha un sol dispositiu, "CLM", i tots els programes l'obren. Les sortides són de cada programa: el driver els
 // distingeix (cada programa és com un aparell de Dante a la xarxa: apareix sol quan obre CLM) i cada un té les seves 64
@@ -49,15 +53,17 @@ inline constexpr uint32_t kPropState = 'xest';      // l'estat (State; només le
 inline constexpr uint32_t kPropClock = 'xclk';      // el rellotge de la targeta mestra (Lock; l'escriu el servei)
 inline constexpr uint32_t kPropService = 'xsrv';    // l'estat del servei i de les targetes (ServiceState; l'escriu el servei)
 
-// Un programa es coneix pel bundle de l'app (p. ex. "com.cockos.reaper"); sense bundle, pel nom del procés. Si n'hi ha
-// dos d'oberts amb el mateix (dues còpies de l'app), el segon és "... #2". Una targeta, com a font, és "card:" + UID
+// Un programa es coneix pel bundle de l'app (p. ex. "com.cockos.reaper"); sense bundle, pel nom del procés. A Windows,
+// pel nom de l'executable sense ".exe" ("reaper"). Si n'hi ha dos d'oberts amb el mateix (dues còpies de l'app), el
+// segon és "... #2". Una targeta, com a font, és "card:" + UID
 struct Program
 {
     std::string id, name;           // name: el que li posa l'usuari (si no, el de l'app)
 };
 struct Card                         // una targeta de so a la xarxa
 {
-    std::string uid, name;          // uid: el de CoreAudio (kAudioDevicePropertyDeviceUID)
+    std::string uid, name;          // uid: al Mac, el de CoreAudio (kAudioDevicePropertyDeviceUID); a Windows, el
+                                    // controlador i el nom ("ASIO:Focusrite USB ASIO", "WASAPI:out:Altaveus (Realtek)")
     int inputs = 0, outputs = 0;    // les que fa servir la xarxa (des de la 1)
 };
 inline std::string cardId (const std::string& uid) { return "card:" + uid; }
@@ -259,8 +265,11 @@ struct CardState
 };
 struct ServiceState
 {
-    double time = 0;                // quan l'ha escrit (CFAbsoluteTime): si fa estona, el servei no hi és
+    double time = 0;                // quan l'ha escrit (client::now(): al Mac, CFAbsoluteTime): si fa estona, el servei no hi és
     std::vector<CardState> cards;
+    std::vector<Card> hardware;     // (Windows) les targetes de l'ordinador, per afegir-les a la xarxa. -1 canals: no se
+                                    // sap (un ASIO que encara no s'ha obert: obrir-lo per saber-ho trauria la targeta
+                                    // al programa que l'estigués fent servir)
 };
 
 } // namespace xarxa

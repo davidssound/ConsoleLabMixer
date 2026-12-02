@@ -13,10 +13,14 @@
 //  - Els fitxers (obrir, desar, plantilles, recents) són d'aquest ordinador: el xou va en text al motor, i el motor diu
 //    on es va desar per últim cop (si el fitxer és aquí, Desa hi escriu).
 //  - La connexió: al motor que es va fer servir l'última vegada (per defecte, aquest Mac). Si es talla, s'hi torna a
-//    connectar sol. Si és aquest Mac i no hi ha cap motor, l'engega (Console Lab Mixer Motor.app).
+//    connectar sol. Si és aquest Mac i no hi ha cap motor, l'engega (Console Lab Mixer Motor.app, sense passar al davant).
+//  - Les finestres dels plugins: si el motor és aquest Mac, les obre el motor i es posen al davant (Natiu.h); si és un
+//    altre ordinador, es veuen aquí, compartides per la xarxa (PluginMirror.h).
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Link.h"
+#include "Natiu.h"
+#include "PluginMirror.h"
 #include "PluginRack.h"                                 // PluginCatalog, fieldsFor
 #include "mixer/MixerEngine.h"                          // Engine::Meters
 #include "mixer/Scenes.h"
@@ -168,6 +172,10 @@ public:
         }
         rack = std::make_unique<RackView> (*this);
         rack->status = &status.now;
+        mirrors = std::make_unique<pview::Mirrors>();
+        mirrors->call = [this] (const char* fn, JValue a) { return call (fn, std::move (a)); };
+        mirrors->cast = [this] (const char* fn, JValue a) { cast (fn, std::move (a)); };
+        mirrors->send = [this] (const JValue& m) { if (pipe != nullptr && ready) pipe->post (m); };
         model.newScene (0);
         sync = std::make_unique<mixer::sync::Control> (model);
         startTimerHz (60);
@@ -178,6 +186,7 @@ public:
         closing = true;
         *alive = false;
         if (pipe != nullptr) flushOps();
+        mirrors->closeAll();
         pipe = nullptr;
     }
 
@@ -201,6 +210,7 @@ public:
         dropPipe();
         auto p = std::make_unique<clink::Pipe>();
         p->onReceive = [this] { drain(); };
+        p->onRaw = [in = mirrors->inbox] (clink::Pipe& pp, const juce::MemoryBlock& b) { return in->receive (pp, b); };
         if (! p->connectToSocket (host, port, 1500)) return false;
         pipe = std::move (p);
         auto m = clink::msg ("hello");
@@ -223,6 +233,19 @@ public:
     void fetchPlugins() { wantList = false; rack->setList (call ("plugins", {}, 20000)); }
     void connectToLast() { connectTo (settings->getValue ("motorHost", "127.0.0.1"), settings->getIntValue ("motorPort", clink::kPort)); }
     bool isLocalMotor() const { return motorHost == "127.0.0.1" || motorHost == "localhost" || motorHost == juce::IPAddress::getLocalAddress().toString(); }
+    // Les finestres dels plugins: aquí, compartides per la xarxa (el motor és en un altre ordinador)
+    bool mirrorPlugins() const { return forceMirror || ! isLocalMotor(); }
+    bool forceMirror = false;                        // (les proves: també amb el motor d'aquí)
+    std::unique_ptr<pview::Mirrors> mirrors;
+    // Una ordre que obre una finestra del motor: si el motor és aquest Mac, la finestra es posa al davant (Natiu.h)
+    void bringMotorForward (const std::function<void()>& f)
+    {
+        const int pid = (int) mixer::Model::num (&status.now, "pid", 0);
+        const bool other = isLocalMotor() && pid > 0 && pid != natiu::processId();
+        if (other) natiu::yieldTo (pid);
+        f();
+        if (other) natiu::activateApp (pid);
+    }
     bool connected() const { return ready; }
     juce::String motorName() const { return motorTitle.isNotEmpty() ? motorTitle : motorHost; }
     juce::String host() const { return motorHost; }
@@ -367,7 +390,7 @@ public:
     void undo() { call ("undo"); if (model.strip (selected) == nullptr) selected = -1; changed(); }
     void redo() { call ("redo"); if (model.strip (selected) == nullptr) selected = -1; changed(); }
     // Les finestres del motor (a la seva pantalla): "window", "audio", "plugins"
-    void showMotorPanel (const juce::String& which) { call ("panel", mixer::sync::text (which.toStdString())); }
+    void showMotorPanel (const juce::String& which) { bringMotorForward ([&] { call ("panel", mixer::sync::text (which.toStdString())); }); }
     void quitMotor() { call ("quit"); }
     void clearTalls() { call ("clearTalls"); }
 
@@ -552,6 +575,7 @@ private:
         const bool was = ready;
         ready = false;
         later.clear();
+        mirrors->closeAll();
         // (pot ser que siguem dins d'una crida del mateix Pipe: s'esborra després)
         if (pipe != nullptr) juce::MessageManager::callAsync ([p = std::shared_ptr<clink::Pipe> (pipe.release())] {});
         if (was && onConnection) onConnection();
@@ -561,6 +585,7 @@ private:
         if (closing || pipe != nullptr) return;
         auto p = std::make_unique<clink::Pipe>();
         p->onReceive = [this] { drain(); };
+        p->onRaw = [in = mirrors->inbox] (clink::Pipe& pp, const juce::MemoryBlock& b) { return in->receive (pp, b); };
         p->onDown = [this] { lastError = U ("S'ha perdut la connexió amb el motor"); dropPipe(); retryIn = 30; };
         // (connectar pot trigar si l'adreça no hi és: en un altre fil)
         auto* raw = p.release();
@@ -594,21 +619,27 @@ private:
         if (onConnection) onConnection();
     }
 public:
-    // L'app del motor (al costat d'aquesta, o a Aplicacions)
+    // L'app del motor (al costat d'aquesta, o a Aplicacions; a Windows, l'.exe del costat)
     static juce::File motorApp()
     {
         const juce::File me = juce::File::getSpecialLocation (juce::File::currentApplicationFile);
+       #if JUCE_WINDOWS
+        const juce::File f = me.getSiblingFile ("Console Lab Mixer Motor.exe");
+        return f.existsAsFile() ? f : juce::File();
+       #else
         for (const auto& f : { me.getSiblingFile ("Console Lab Mixer Motor.app"),
                                me.getParentDirectory().getParentDirectory().getChildFile ("ConsoleLabMixerMotor_artefacts").getChildFile (me.getParentDirectory().getFileName()).getChildFile ("Console Lab Mixer Motor.app"),
                                juce::File ("/Applications/Console Lab Mixer Motor.app") })
             if (f.exists()) return f;
         return {};
+       #endif
     }
     bool launchMotor()
     {
         const juce::File app = motorApp();
         if (! app.exists()) { lastError = U ("No trobo l'app Console Lab Mixer Motor"); return false; }
-        return app.startAsProcess ("--hidden");                           // (sense la seva finestra: Motor → Mostra la finestra del motor)
+        // (sense la seva finestra: Motor → Mostra la finestra del motor; i sense passar al davant del control)
+        return natiu::launchApp (app, { "--hidden" }, false);
     }
 private:
     // Els missatges que han arribat
@@ -660,6 +691,7 @@ private:
             }
         }
         else if (t == "ack") { if (const JValue* s = m.child ("seq")) sync->acked ((uint32_t) s->number()); }
+        else if (t == "vend") { if (const JValue* u = m.child ("uid")) mirrors->close (u->str(), false); }
         else if (t == "ret")
         {
             const JValue* id = m.child ("id");
@@ -763,7 +795,11 @@ inline int RackView::measureLatency (const juce::PluginDescription& d)
     if (n >= 0 && ses.sampleRate() > 0) lats[d.createIdentifierString()] = 1000.0 * n / ses.sampleRate();
     return n;
 }
-inline void RackView::openEditor (const std::string& uid) { ses.call ("editor", mixer::sync::text (uid)); }
+inline void RackView::openEditor (const std::string& uid)
+{
+    if (ses.mirrorPlugins()) { ses.mirrors->open (uid, ses.motorName()); return; }
+    ses.bringMotorForward ([&] { ses.call ("editor", mixer::sync::text (uid)); });
+}
 inline void RackView::captureStates (mixer::Model&, int only) { ses.call ("capture", mixer::sync::number (only)); }
 
 } // namespace control

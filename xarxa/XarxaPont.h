@@ -12,6 +12,8 @@
 // que es vol. Si el lector es queda sense mostres o l'escriptor el passa, es torna a començar (un tall, es compta).
 //
 // Fils: un sol escriptor i un sol lector, sense bloquejar ni reservar memòria (prepare, fora del fil d'E/S).
+//
+// TimeFilter (al final): l'hora dels cicles d'una targeta, filtrada (Windows: JUCE no en dona l'hora del maquinari).
 #pragma once
 #include <algorithm>
 #include <atomic>
@@ -199,6 +201,60 @@ private:
     {
         std::fill (out, out + (size_t) frames * (size_t) stride, 0.0f);
     }
+};
+
+// L'hora dels cicles d'una targeta, filtrada (Windows: JUCE no dona l'hora del maquinari, només hi ha l'hora en què
+// arriba cada cicle, i balla fins a un mil·lisegon o més). Un llaç de segon ordre (DLL) en treu una recta: l'hora de cada
+// mostra i quants ticks fa cada mostra (el rellotge de la targeta, vist des del del sistema). Comença ample, per trobar-la
+// de pressa, i s'estreny. Si un cicle arriba molt lluny d'on tocava (la targeta s'ha aturat, un tall), torna a començar.
+// Un sol fil (el de la targeta).
+class TimeFilter
+{
+public:
+    // tps: ticks per segon del rellotge del sistema; rate: la freqüència nominal de la targeta
+    void reset (double tps, double rate)
+    {
+        ticksPerSecond = tps;
+        nominal = tps / rate;
+        r = nominal;
+        started = false;
+        restarts = 0;
+        n0 = 0;
+    }
+    // Un cicle de n mostres, vist a l'hora now (ticks; just després del bloc). Torna l'hora filtrada del final del bloc
+    // (la de la mostra count(), comptant-lo)
+    double update (double now, int n)
+    {
+        n0 += n;
+        const double p = t + r * n;                     // on havia de ser
+        const double e = now - p;
+        if (! started || std::abs (e) > kRestartPeriods * n * r)
+        {
+            if (started) ++restarts;
+            if (std::abs (r / nominal - 1.0) > 0.01) r = nominal;
+            t = now;
+            elapsed = 0;
+            started = true;
+            return t;
+        }
+        elapsed += n * r / ticksPerSecond;
+        const double bw = elapsed < kWideSeconds ? kWideHz : kNarrowHz;
+        const double w = 2.0 * M_PI * bw * n * r / ticksPerSecond;
+        t = p + std::sqrt (2.0) * w * e;
+        r += w * w * e / n;
+        return t;
+    }
+    double time() const { return t; }               // l'hora de la mostra count()
+    double ticksPerFrame() const { return r; }
+    int64_t count() const { return n0; }            // les mostres que han passat (fins al final de l'últim bloc)
+    int restartCount() const { return restarts; }
+
+private:
+    static constexpr double kWideHz = 1.0, kNarrowHz = 0.1, kWideSeconds = 3.0, kRestartPeriods = 4.0;
+    double ticksPerSecond = 1.0e9, nominal = 1, r = 1, t = 0, elapsed = 0;
+    int64_t n0 = 0;
+    bool started = false;
+    int restarts = 0;
 };
 
 } // namespace xarxa

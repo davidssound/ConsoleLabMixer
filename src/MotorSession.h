@@ -393,16 +393,26 @@ public:
         for (const auto& t : juce::StringArray::fromLines (s)) if (t.trim().isNotEmpty()) v.push_back (t.trim().toStdString());
         return v;
     }
-    // L'ASIO, si n'hi ha cap (Windows: és el que va amb menys latència); si no s'obre, el controlador d'abans
+    // L'ASIO, si n'hi ha cap (Windows: és el que va amb menys latència); si no s'obre, el controlador d'abans. El de la
+    // targeta: CLM (l'ASIO de la xarxa d'àudio) només si no n'hi ha cap altre
     void preferAsio()
     {
         for (auto* t : dm.getAvailableDeviceTypes())
             if (t->getTypeName() == "ASIO")
             {
                 t->scanForDevices();
-                if (t->getDeviceNames().isEmpty()) return;
+                const auto names = t->getDeviceNames();
+                if (names.isEmpty()) return;
+                juce::String pick = names[0];
+                for (const auto& n : names) if (n != "CLM") { pick = n; break; }
                 const auto was = dm.getCurrentAudioDeviceType();
                 dm.setCurrentAudioDeviceType ("ASIO", true);
+                auto setup = dm.getAudioDeviceSetup();
+                if (setup.outputDeviceName != pick)
+                {
+                    setup.outputDeviceName = setup.inputDeviceName = pick;
+                    dm.setAudioDeviceSetup (setup, true);
+                }
                 if (dm.getCurrentAudioDevice() == nullptr) dm.setCurrentAudioDeviceType (was, true);
                 return;
             }

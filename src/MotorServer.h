@@ -5,6 +5,7 @@
 //     { "t": "hello", "name": "MacBook", "proto": 1 }     en connectar-se; el motor respon "full"
 //     { "t": "ops", "seq": n, "ops": [...] }              els canvis del xou fets al control (Sync.h); el motor respon "ack"
 //     { "t": "call", "id": n, "fn": "...", "a": ... }     una ordre (vegeu call()); el motor respon "ret"
+//     { "t": "vack" / "vin" / "vsize", ... }              la finestra compartida d'un plugin (PluginView.h)
 //   motor -> control
 //     { "t": "full", "doc": {...}, "st": {...}, "ack": n }  el xou sencer (Sync.h: Mirror::full) i l'estat del motor
 //     { "t": "ops", "ops": [...] }                        canvis: del xou (d'un altre control o del motor) i de l'estat ("t")
@@ -12,12 +13,19 @@
 //     { "t": "ret", "id": n, "v": ... }                   la resposta d'una ordre (abans hi van els canvis que ha fet)
 //     { "t": "bye", "why": "..." }                        no el vol (una altra versió del protocol)
 //     'M' ... / 'R' ...                                   els mesuradors (30 per segon) i l'espectre de l'RTA
+//     'V' ... / { "t": "vend", "uid" }                    la finestra compartida d'un plugin (PluginView.h)
 //
 // L'estat del motor ("t", status()): el que no és del xou i la interfície vol ensenyar: la targeta, la CPU, els talls,
 // la latència, l'escena d'ara, el timecode, el MIDI, la gravació, desfer, els fils, la càrrega dels plugins, el nom del xou.
+//
+// Les finestres que demana un control d'aquest mateix Mac (la d'un plugin, les del motor) es posen al davant del control
+// (Natiu.h: el control cedeix el lloc i el motor s'activa).
 #pragma once
+#include <set>
 #include "Link.h"
 #include "MotorSession.h"
+#include "Natiu.h"
+#include "PluginView.h"
 
 namespace motor
 {
@@ -41,6 +49,7 @@ public:
     ~Server() override
     {
         stopTimer();
+        sharer.stop();
         advertiser = nullptr;
         stop();
         cancelPendingUpdate();
@@ -101,6 +110,16 @@ private:
     double lastMidiAt = 0.0;
     Peer* rtaPeer = nullptr;
     std::vector<float> rtaNow;
+    pview::Sharer sharer;                                    // les finestres dels plugins que miren els controls
+    std::set<std::string> sharedOpened;                      // (les que s'han obert perquè un control les vol mirar)
+public:
+    // (les proves) el que s'ha enviat d'una finestra compartida: imatges i bytes
+    std::pair<int, int> viewStats (const std::string& uid)
+    {
+        for (auto& v : sharer.all()) if (v->uid == uid) return { v->frames.load(), v->bytes.load() };
+        return { 0, 0 };
+    }
+private:
 
     // (fil del servidor) un control nou
     juce::InterprocessConnection* createConnectionObject() override
@@ -121,6 +140,7 @@ private:
         adopt();
         const auto n = peers.size();
         for (auto& p : peers) if (p->gone && rtaPeer == p.get()) { rtaPeer = nullptr; ses.engine.setRta (-1, true); }
+        for (auto& p : peers) if (p->gone) for (const auto& uid : sharer.remove (p.get())) closeShared (uid);
         peers.erase (std::remove_if (peers.begin(), peers.end(), [] (const auto& p) { return p->gone; }), peers.end());
         if (peers.size() != n && onControls) onControls();
     }
@@ -203,6 +223,24 @@ private:
                 send (p, r);
             }
             else if (t == "full?" && p.hello) { flush(); sendFull (p); }
+            // la finestra compartida d'un plugin: el ratolí i el teclat, la resposta a una imatge, la mida
+            else if (t == "vin" && p.hello)
+            {
+                if (auto v = sharer.find (&p, str (m, "uid")))
+                {
+                    const auto sid = (uint32_t) mixer::Model::num (&m, "s", 0);
+                    const natiu::Input e = pview::inputOf (m);
+                    if (sid == 0) natiu::inject (v->win.load(), (float) v->top.load(), e);
+                    else natiu::inject (sid, 0.0f, e);
+                }
+            }
+            else if (t == "vack" && p.hello)
+            {
+                if (auto v = sharer.find (&p, str (m, "uid")))
+                    v->acked = std::max (v->acked.load(), (int) mixer::Model::num (&m, "seq", 0));
+            }
+            else if (t == "vsize" && p.hello)
+                ses.rack->setEditorSize (str (m, "uid"), (int) mixer::Model::num (&m, "w", 0), (int) mixer::Model::num (&m, "h", 0));
         }
     }
 
@@ -250,9 +288,11 @@ private:
         else if (fn == "open") return text (ses.openText (str (a, "text"), S (str (a, "path")), S (str (a, "tpl"))).toStdString());
         else if (fn == "saved") ses.markSaved (S (a.str()));
         else if (fn == "capture") { ses.captureStates ((int) a.number (-1)); force = true; }
-        else if (fn == "editor") ses.rack->openEditor (a.str());
+        else if (fn == "editor") { ses.rack->openEditor (a.str()); if (isLocal (p)) natiu::activateSelf(); }
+        else if (fn == "viewOpen") return viewOpen (p, a.str());
+        else if (fn == "viewClose") { sharer.remove (&p, a.str()); closeShared (a.str()); }
         else if (fn == "clearTalls") ses.blockLoad.clearTalls();
-        else if (fn == "panel") { if (onPanel) onPanel (S (a.str())); }
+        else if (fn == "panel") { if (onPanel) onPanel (S (a.str())); if (isLocal (p)) natiu::activateSelf(); }
         else if (fn == "quit") { if (onQuit) juce::MessageManager::callAsync ([q = onQuit] { q(); }); }
         else if (fn == "rta")
         {
@@ -292,6 +332,69 @@ private:
         }
         return {};
     }
+
+    // Un control d'aquest mateix Mac (les finestres que demana, al davant)
+    static bool isLocal (const Peer& p)
+    {
+        return p.ip == "127.0.0.1" || p.ip == "::1" || p.ip == "localhost" || p.ip == juce::IPAddress::getLocalAddress().toString();
+    }
+
+    // ---- La finestra compartida d'un plugin (PluginView.h) ---------------------------------------------------------
+    // L'obre (si no ho era) i la comença a enviar a aquest control
+    wing::JValue viewOpen (Peer& p, const std::string& uid)
+    {
+        using namespace mixer::sync;
+        if (ses.rack->find (uid) == nullptr) return {};
+        if (ses.rack->editorWindow (uid) == nullptr) { ses.rack->openEditor (uid); sharedOpened.insert (uid); }
+        auto* w = ses.rack->editorWindow (uid);
+        if (w == nullptr || w->getContentComponent() == nullptr) return {};
+        w->setAlwaysOnTop (true);                                  // (per sobre de tot a la pantalla del motor: PluginView.h)
+        updateView (*sharer.add (&p, p.pipe.get(), uid), *w);
+        auto boolean = [] (bool b) { JValue v; v.setBool (b); return v; };
+        JValue o = object();
+        o.members.emplace_back ("name", text (w->getName().toStdString()));
+        o.members.emplace_back ("where", text (ses.rack->host.where ? ses.rack->host.where (uid).toStdString() : std::string()));
+        o.members.emplace_back ("w", number (w->getContentComponent()->getWidth()));
+        o.members.emplace_back ("h", number (w->getContentComponent()->getHeight()));
+        o.members.emplace_back ("resizable", boolean (w->isResizable()));
+        return o;
+    }
+    void updateView (pview::Sharer::View& v, juce::DocumentWindow& w)
+    {
+        v.win = natiu::windowOf (w);
+        v.top = w.getPeer() != nullptr ? w.getPeer()->getFrameSize().getTop() : 0;
+        v.resizable = w.isResizable();
+    }
+    // Ja no la mira ningú: si s'havia obert per a això, es tanca; si no, torna a ser una finestra normal
+    void closeShared (const std::string& uid)
+    {
+        if (sharer.anyFor (uid)) return;
+        const bool opened = sharedOpened.erase (uid) > 0;
+        juce::MessageManager::callAsync ([this, uid, opened, alive = juce::WeakReference<Server> (this)]
+        {
+            if (alive == nullptr || sharer.anyFor (uid)) return;
+            if (opened) ses.rack->closeEditor (uid);
+            else if (auto* w = ses.rack->editorWindow (uid)) w->setAlwaysOnTop (false);
+        });
+    }
+    // (30 vegades per segon) on és cada finestra; les que s'han tancat al motor, s'acaben també al control
+    void updateViews()
+    {
+        for (auto& v : sharer.all())
+        {
+            if (auto* w = ses.rack->editorWindow (v->uid); w != nullptr && w->isVisible()) { updateView (*v, *w); continue; }
+            for (auto& p : peers)
+                if (p.get() == v->owner)
+                {
+                    auto end = clink::msg ("vend");
+                    clink::put (end, "uid", mixer::sync::text (v->uid));
+                    p->pipe->post (end);
+                    sharer.remove (p.get(), v->uid);
+                }
+            sharedOpened.erase (v->uid);
+        }
+    }
+    JUCE_DECLARE_WEAK_REFERENCEABLE (Server)
 
     // ---- L'estat del motor -------------------------------------------------------------------------------------
     void rebuildStatus (bool cpuToo)
@@ -410,6 +513,7 @@ private:
         set (t, "plugList", number (ses.rack->known.getNumTypes() * 7919 + ses.rack->listVersion));
         set (t, "controls", number ((double) controls().size()));
         set (t, "name", str (motorName));
+        set (t, "pid", number (natiu::processId()));                // (el control d'aquest Mac: per posar-lo al davant)
     }
 
     // ---- Els mesuradors i l'RTA (30 per segon) ---------------------------------------------------------------------
@@ -417,6 +521,7 @@ private:
     {
         ++tick;
         adopt();
+        updateViews();
         flush (false, tick % 5 == 0);
         bool any = false;
         for (auto& p : peers) any |= p->hello;

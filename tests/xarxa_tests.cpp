@@ -1,28 +1,43 @@
-// xarxa_tests.cpp - Proves del driver de la xarxa d'àudio (xarxa/XarxaDriver.cpp, compilat aquí mateix), sense
-// instal·lar-lo: un amfitrió de mentida (el que fa el coreaudiod: el magatzem, els avisos, els canvis de configuració, els
-// clients) i cicles d'E/S fets a mà. El dispositiu CLM, els programes (cada client, el seu), el so de les sortides d'un
-// programa a les entrades de CLM (a la mostra, amb buffers diferents; el mateix per a tots els que llegeixen), dos
-// programes per la mateixa sortida, el silenci quan la font s'atura, els canvis de rutes i de freqüència, dos clients del
-// mateix programa, dues còpies d'una app, molts programes al llarg del temps, i el que es desa.
+// xarxa_tests.cpp - Proves de la xarxa d'àudio, sense instal·lar res:
+//  - Al Mac, el driver (xarxa/XarxaDriver.cpp, compilat aquí mateix): un amfitrió de mentida (el que fa el coreaudiod: el
+//    magatzem, els avisos, els canvis de configuració, els clients) i cicles d'E/S fets a mà. El dispositiu CLM, els
+//    programes (cada client, el seu), el so de les sortides d'un programa a les entrades de CLM (a la mostra, amb buffers
+//    diferents; el mateix per a tots els que llegeixen), dos programes per la mateixa sortida, el silenci quan la font
+//    s'atura, els canvis de rutes i de freqüència, dos clients del mateix programa, dues còpies d'una app, molts
+//    programes al llarg del temps, i el que es desa.
+//  - A tot arreu: el pont amb correcció de deriva i el filtre de l'hora dels cicles (XarxaPont.h), la configuració com a
+//    text (XarxaText.h) i la xarxa de Windows (XarxaComu.h, en un bloc de memòria normal: el mateix que fan els ASIO de
+//    cada programa i el servei a la memòria compartida).
 #include "../xarxa/Xarxa.h"
-#include "../xarxa/XarxaCF.h"
+#include "../xarxa/XarxaComu.h"
 #include "../xarxa/XarxaPont.h"
-#include <CoreAudio/AudioServerPlugIn.h>
-#include <random>
-#include <mach/mach_time.h>
-#include <unistd.h>
+#include "../xarxa/XarxaText.h"
+#include <clocale>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <random>
 #include <vector>
+#if defined (__APPLE__)
+#include "../xarxa/XarxaCF.h"
+#include <CoreAudio/AudioServerPlugIn.h>
+#include <mach/mach_time.h>
+#include <unistd.h>
 
 extern "C" void* ConsoleLabXarxa_Create (CFAllocatorRef, CFUUIDRef);
 extern "C" void ConsoleLabXarxa_ResetForTests();
+#endif
 
 static int failures = 0;
 #define CHECK(cond, ...) do { const bool ok_ = (cond); std::printf ("%s  ", ok_ ? "ok   " : "FALLA"); std::printf (__VA_ARGS__); std::printf ("\n"); if (! ok_) ++failures; } while (0)
 
 using namespace xarxa;
 
+// El senyal de cada sortida (exacte en float: k / 65536 - 0,5)
+static float sig (int salt, int ch, int64_t t) { return (float) ((t * 7919 + ch * 104729 + salt * 15485863) % 65536) / 65536.0f - 0.5f; }
+
+#if defined (__APPLE__)
 // ---- L'amfitrió de mentida -------------------------------------------------------------------------------------
 namespace host {
 CFMutableDictionaryRef storage = nullptr;
@@ -76,7 +91,7 @@ static std::vector<AudioObjectID> ids (AudioObjectID o, AudioObjectPropertySelec
     v.resize (size / sizeof (AudioObjectID));
     return v;
 }
-static std::string text (AudioObjectID o, AudioObjectPropertySelector s)
+static std::string textOf (AudioObjectID o, AudioObjectPropertySelector s)
 {
     CFStringRef r = get<CFStringRef> (o, s);
     std::string x = cf::string (r);
@@ -182,8 +197,6 @@ static bool silent (const std::vector<float>& v)
     for (float x : v) if (x != 0.0f) return false;
     return true;
 }
-// El senyal de cada sortida (exacte en float: k / 65536 - 0,5)
-static float sig (int salt, int ch, int64_t t) { return (float) ((t * 7919 + ch * 104729 + salt * 15485863) % 65536) / 65536.0f - 0.5f; }
 
 // Un client que envia (tx: escriu, si writing) i un que llegeix les entrades (rx), cada un amb el seu buffer. A cada hora 'now'
 // de la xarxa (múltiple de 32), el que toca: tx escriu el seu buffer a now + buffer (l'hora de sortida), rx llegeix el
@@ -250,6 +263,8 @@ struct Sim
 };
 
 
+#endif
+
 // ---- El pont amb correcció de deriva (XarxaPont.h): una simulació ------------------------------------------------
 // L'escriptor (fsW, que va desviat driftW) i el lector (fsR), cada un amb el seu buffer i, si cal, soroll a l'hora dels
 // cicles. L'escriptor treu un sinus (canal 1; el 2, el mateix girat); cada mostra que surt es compara amb el valor
@@ -314,7 +329,8 @@ struct PontSim
     }
 };
 
-int main()
+#if defined (__APPLE__)
+static void driverTests()
 {
     host::storage = CFDictionaryCreateMutable (kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     {
@@ -334,7 +350,7 @@ int main()
     CHECK (get<UInt32> (cardDev, kAudioDevicePropertyIsHidden) == 1 && get<UInt32> (dev, kAudioDevicePropertyIsHidden) == 0
                && get<UInt32> (cardDev, kAudioDevicePropertyDeviceCanBeDefaultDevice) == 0,
            "el del servei (CLM Targetes) és amagat i no pot ser el de sortida");
-    CHECK (text (dev, kAudioObjectPropertyName) == "CLM" && text (dev, kAudioDevicePropertyDeviceUID) == kDeviceUid, "es diu CLM");
+    CHECK (textOf (dev, kAudioObjectPropertyName) == "CLM" && textOf (dev, kAudioDevicePropertyDeviceUID) == kDeviceUid, "es diu CLM");
     CHECK (findDevice ("un altre") == kAudioObjectUnknown, "cap altre UID");
     CHECK (ids (kAudioObjectPlugInObject, kAudioObjectPropertyCustomPropertyInfoList).size() * sizeof (AudioObjectID)
                == 4 * sizeof (AudioServerPlugInCustomPropertyInfo), "quatre propietats pròpies (configuració, estat, rellotge i servei)");
@@ -588,6 +604,14 @@ int main()
         CHECK (DRV->SetPropertyData (drv, dev, 0, &a, 0, nullptr, sizeof (bad), &bad) != noErr, "una freqüència que no hi és, no");
         CHECK (DRV->SetPropertyData (drv, dev, 0, &a, 0, nullptr, sizeof (rate), &rate) == noErr && host::requests.size() == 2 && host::requests[0] == dev && host::requests[1] == cardDev,
                "canviar la freqüència es demana a l'amfitrió (per als dos dispositius)");
+        // L'amfitrió els reconfigura d'un en un, i compara cada un abans i després: el que encara no ha fet no ha de
+        // tenir ja la nova (si no, no el refaria i es quedaria amb el format vell: el servei no hi podia tornar a engegar)
+        const Float64 old = get<Float64> (cardDev, kAudioDevicePropertyNominalSampleRate);
+        DRV->PerformDeviceConfigurationChange (drv, dev, 0, nullptr);
+        host::requests.erase (host::requests.begin());
+        CHECK (get<Float64> (dev, kAudioDevicePropertyNominalSampleRate) == 96000 && old != 96000
+                   && get<Float64> (cardDev, kAudioDevicePropertyNominalSampleRate) == old,
+               "cada dispositiu canvia de freqüència quan l'amfitrió el reconfigura a ell (no abans)");
         perform();
         Float64 s3 = 0;
         UInt64 h3 = 0, seed3 = 0;
@@ -711,7 +735,7 @@ int main()
         const auto ins = ids (own, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput);
         const auto outs = ids (own, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput);
         CHECK (own != kAudioObjectUnknown && ids (kAudioObjectPlugInObject, kAudioPlugInPropertyDeviceList).size() == 3
-                   && text (own, kAudioObjectPropertyName) == "CLM · REAPER" && ins.size() == 1 && outs.size() == 1
+                   && textOf (own, kAudioObjectPropertyName) == "CLM · REAPER" && ins.size() == 1 && outs.size() == 1
                    && get<AudioStreamBasicDescription> (ins[0], kAudioStreamPropertyVirtualFormat).mChannelsPerFrame == (UInt32) kChannels
                    && host::saw (kAudioObjectPlugInObject, kAudioPlugInPropertyDeviceList),
                "apareix el dispositiu «CLM · REAPER» (64 entrades i 64 sortides), i l'amfitrió se n'assabenta");
@@ -754,7 +778,7 @@ int main()
         c = config();
         c.setName (R, "DAW");
         setConfig (c);
-        CHECK (text (own, kAudioObjectPropertyName) == "CLM · DAW" && host::saw (own, kAudioObjectPropertyName), "si el programa canvia de nom, el dispositiu també");
+        CHECK (textOf (own, kAudioObjectPropertyName) == "CLM · DAW" && host::saw (own, kAudioObjectPropertyName), "si el programa canvia de nom, el dispositiu també");
         c.setDevice (R, false);
         c.setName (R, {});
         setConfig (c);
@@ -818,6 +842,390 @@ int main()
                "l'estat del servei: el desa el driver i n'avisa (per al gestor)");
     }
 
+}
+#endif
+
+// ---- El filtre de l'hora dels cicles (XarxaPont.h: TimeFilter) ------------------------------------------------------
+// Una targeta (desviada drift) que fa cicles de n mostres, i l'hora en què arriben: la de debò, més una latència fixa i
+// soroll (±jitter). El filtre n'ha de treure la recta: l'hora de cada cicle i els ticks per mostra.
+struct FilterSim
+{
+    double tps = 1.0e7, rate = 48000, drift = 0, jitter = 0, gapAt = -1;
+    int n = 480;
+    double maxErr = 0, tpfMean = 0, tpfMax = 0; // (des de measureFrom) l'hora (s); els ticks per mostra (relatiu): la
+    int restarts = 0;                           // mitjana (si s'hi acosta) i el pitjor (com balla)
+
+    void run (double seconds, double measureFrom)
+    {
+        TimeFilter f;
+        f.reset (tps, rate);
+        std::mt19937 rng (11);
+        std::uniform_real_distribution<double> noise (-jitter * tps, jitter * tps);
+        const double tpf = tps / (rate * (1 + drift)), latency = 0.003 * tps, start = 123.0 * tps;
+        int64_t count = 0;
+        double gap = 0, sum = 0;
+        int measured = 0;
+        bool gapped = false;
+        while ((double) count * tpf / tps < seconds)
+        {
+            count += n;
+            const double secs = (double) count * tpf / tps;
+            if (gapAt >= 0 && ! gapped && secs >= gapAt) { gap = 0.2 * tps; gapped = true; }     // (la targeta s'atura 200 ms)
+            const double truth = start + (double) count * tpf + gap + latency;
+            const double t = f.update (truth + noise (rng), n);
+            if (secs >= measureFrom)
+            {
+                maxErr = std::max (maxErr, std::abs (t - truth) / tps);
+                const double e = f.ticksPerFrame() / tpf - 1.0;
+                tpfMax = std::max (tpfMax, std::abs (e));
+                sum += e;
+                ++measured;
+            }
+        }
+        tpfMean = measured > 0 ? std::abs (sum / measured) : 1.0;
+        restarts = f.restartCount();
+    }
+};
+
+// (El ball dels ticks per mostra, unes desenes de ppm amb molt soroll, no fa res: el servei passa el rellotge cada
+// 100 ms, i 50 ppm en 100 ms són 5 µs. El que compta és l'hora, i que la mitjana no se n'allunyi)
+static void timeFilterTests()
+{
+    FilterSim z;                                // sense soroll: exacte
+    z.drift = 80.0e-6;
+    z.run (30, 10);
+    CHECK (z.restarts == 0 && z.maxErr < 1.0e-6 && z.tpfMax < 1.0e-7, "el filtre de l'hora: sense soroll, la recta exacta (+80 ppm)");
+    FilterSim a;                                // WASAPI: 10 ms, ±1 ms de soroll, +80 ppm
+    a.drift = 80.0e-6;
+    a.jitter = 1.0e-3;
+    a.run (60, 20);
+    CHECK (a.restarts == 0 && a.maxErr < 2.5e-4 && a.tpfMean < 5.0e-6 && a.tpfMax < 1.0e-4,
+           "cicles de 10 ms amb ±1 ms de soroll i +80 ppm → l'hora a %.0f µs com a molt; el rellotge, %.1f ppm de mitjana (balla %.0f)",
+           a.maxErr * 1e6, a.tpfMean * 1e6, a.tpfMax * 1e6);
+    FilterSim b;                                // ASIO: 128 mostres, ±150 µs, -200 ppm
+    b.n = 128;
+    b.drift = -200.0e-6;
+    b.jitter = 150.0e-6;
+    b.run (40, 15);
+    CHECK (b.restarts == 0 && b.maxErr < 3.0e-5 && b.tpfMean < 2.0e-6 && b.tpfMax < 1.0e-5,
+           "cicles de 128 mostres amb ±150 µs i -200 ppm → %.0f µs; %.1f ppm (balla %.1f)", b.maxErr * 1e6, b.tpfMean * 1e6, b.tpfMax * 1e6);
+    FilterSim c;                                // la targeta s'atura: torna a començar, i es retroba
+    c.drift = 30.0e-6;
+    c.jitter = 0.5e-3;
+    c.gapAt = 10;
+    c.run (60, 30);
+    CHECK (c.restarts == 1 && c.maxErr < 2.5e-4 && c.tpfMean < 5.0e-6, "si la targeta s'atura, el filtre torna a començar (%d) i es retroba (%.0f µs)",
+           c.restarts, c.maxErr * 1e6);
+}
+
+// ---- La configuració com a text (XarxaText.h) ---------------------------------------------------------------------
+static void textTests()
+{
+    Config c;
+    c.rate = 96000;
+    c.programs = { { "reaper", "REAPER \"x64\" · gravació" }, { "Console Lab Mixer Motor", "Motor\\1\n" } };
+    c.cards = { { "ASIO:Focusrite USB ASIO", "Scarlett 18i20", 18, 20 }, { "WASAPI:out:Altaveus (Realtek)", "Altaveus", 0, 2 } };
+    c.master = "ASIO:Focusrite USB ASIO";
+    c.devices = { "reaper" };
+    c.connect ("reaper", 3, 7);
+    c.connect (cardId ("ASIO:Focusrite USB ASIO"), 0, 1, cardId ("WASAPI:out:Altaveus (Realtek)"));
+    c.connect ("Console Lab Mixer Motor", 1, 2, "reaper");
+    const char* const locales[] = { "ca_ES.UTF-8", "de_DE.UTF-8", "fr_FR.UTF-8", "de_DE", "German" };
+    bool comma = false;
+    for (const char* l : locales) if (std::setlocale (LC_NUMERIC, l) != nullptr) { comma = true; break; }     // (una coma decimal)
+    const std::string t = text::toText (c);
+    Config b;
+    const bool ok = text::fromText (t, b);
+    std::setlocale (LC_NUMERIC, "C");
+    bool same = ok && b.rate == c.rate && b.master == c.master && b.devices == c.devices && b.programs.size() == 2 && b.cards.size() == 2
+             && b.routes.size() == 3;
+    for (size_t i = 0; same && i < 2; ++i)
+        same = b.programs[i].id == c.programs[i].id && b.programs[i].name == c.programs[i].name && b.cards[i].uid == c.cards[i].uid
+            && b.cards[i].name == c.cards[i].name && b.cards[i].inputs == c.cards[i].inputs && b.cards[i].outputs == c.cards[i].outputs;
+    for (size_t i = 0; same && i < 3; ++i)
+        same = b.routes[i].in == c.routes[i].in && b.routes[i].tx == c.routes[i].tx && b.routes[i].txCh == c.routes[i].txCh && b.routes[i].rx == c.routes[i].rx;
+    CHECK (same, "la configuració com a text: va i torna igual (accents, cometes, salts de línia%s)", comma ? ", amb un locale de coma decimal" : "");
+
+    ServiceState s;
+    s.time = 12345.678;
+    s.cards = { { "ASIO:X", true, true, 1.0000234, 7, "no va a 96000 Hz" } };
+    s.hardware = { { "ASIO:X", "X", -1, -1 }, { "WASAPI:in:Micro", "Micro", 2, 0 } };
+    ServiceState v;
+    CHECK (text::fromText (text::toText (s), v) && std::abs (v.time - s.time) < 1e-9 && v.cards.size() == 1 && std::abs (v.cards[0].ratio - s.cards[0].ratio) < 1e-12
+           && v.cards[0].dropouts == 7 && v.cards[0].error == s.cards[0].error && v.hardware.size() == 2 && v.hardware[0].inputs == -1 && v.hardware[1].inputs == 2,
+           "l'estat del servei com a text, amb les targetes de l'ordinador (-1 canals: no se sap)");
+
+    Config x;
+    std::string deep (100, '[');
+    CHECK (! text::fromText ("{\"rate\": 48000, \"routes\": [", x) && ! text::fromText ("no", x) && ! text::fromText (deep, x)
+           && text::fromText ("{\"rate\":4.41e4,\"programs\":[{\"id\":\"a\\u00e0\\ud83c\\udfb5\",\"name\":\"n\"}]}", x) && x.rate == 44100
+           && x.programs.size() == 1 && x.programs[0].id == "a\xC3\xA0\xF0\x9F\x8E\xB5",
+           "un text dolent no es llegeix (ni un de massa fondo); els \\u i els exponents, sí");
+}
+
+// ---- La xarxa de Windows (XarxaComu.h), en un bloc de memòria normal ----------------------------------------------
+// Els clients escriuen les seves sortides a now + buffer i el que llegeix, les seves entrades a now - buffer (com
+// l'ASIO: cada un al seu ritme, a múltiples del seu buffer).
+struct ComuSim
+{
+    comu::Shared& s;
+    struct Writer { int slot; int buf; int salt; int64_t first = -1, end = -1; bool writing = true; };
+    std::vector<Writer*> writers;
+    int readBase = 0, bufR = 256, count = kInputs;
+    std::vector<int64_t> times;
+    std::vector<std::vector<float>> got;
+
+    void run (int64_t from, int64_t to)
+    {
+        got.assign ((size_t) count, {});
+        times.clear();
+        std::vector<float> buf;
+        for (int64_t now = from; now < to; now += 32)
+        {
+            for (auto* w : writers)
+                if (w->writing && now % w->buf == 0)
+                {
+                    const int64_t t0 = now + w->buf;
+                    comu::write (s, w->slot, t0, w->buf, 1000, [&] (int c, int i) { return sig (w->salt, c, t0 + i); });
+                    if (w->first < 0) w->first = t0;
+                    w->end = t0 + w->buf;
+                }
+            if (now % bufR == 0 && now - bufR >= from)
+            {
+                buf.assign ((size_t) bufR * (size_t) count, 99.0f);
+                comu::fill (s, readBase, count, now - bufR, bufR, [&] (int d) { return comu::Out { buf.data() + d, count }; });
+                for (int i = 0; i < bufR; ++i)
+                {
+                    times.push_back (now - bufR + i);
+                    for (int c = 0; c < count; ++c) got[(size_t) c].push_back (buf[(size_t) i * (size_t) count + (size_t) c]);
+                }
+            }
+        }
+    }
+    // L'entrada c, comparada amb el que hi havien d'enviar (la suma de les fonts: escriptor, canal). Torna quantes no
+    // quadren; n, quantes n'ha comparat amb so
+    int check (int c, std::vector<std::pair<const Writer*, int>> from, int& n) const
+    {
+        int bad = 0;
+        n = 0;
+        for (size_t i = 0; i < times.size(); ++i)
+        {
+            const int64_t t = times[i];
+            float want = 0;
+            bool has = false;
+            for (const auto& [w, ch] : from)
+                if (t >= w->first && t < w->end) { want += sig (w->salt, ch, t); has = true; }
+            if (got[(size_t) c][i] != want) ++bad;
+            if (has) ++n;
+        }
+        return bad;
+    }
+    bool silentExcept (std::initializer_list<int> routed) const
+    {
+        for (int c = 0; c < count; ++c)
+        {
+            if (std::find (routed.begin(), routed.end(), c) != routed.end()) continue;
+            for (float x : got[(size_t) c]) if (x != 0.0f) return false;
+        }
+        return true;
+    }
+};
+
+static void comuTests()
+{
+    using namespace comu;
+    const double tps = 1.0e7;
+    double now = 5000.0 * tps;
+    std::unique_ptr<void, decltype (&std::free)> mem (std::calloc (1, kSize), &std::free);
+    auto& s = *(Shared*) mem.get();
+    Config saved;
+    saved.rate = 48000;
+    saved.connect ("reaper", 0, 5);             // (una ruta d'una altra vegada: REAPER OUT 1 → CLM IN 6)
+    const bool first = attach (mem.get(), saved, now, tps);
+    const bool again = attach (mem.get(), Config {}, now, tps);
+    Clock c0;
+    CHECK (first && again && config (s).routes.size() == 1 && clock (s, c0) && c0.seed == 1 && c0.rate == 48000,
+           "Windows: el primer que obre la xarxa la prepara (amb la configuració desada); els altres la troben feta (%.1f MB)", kSize / 1048576.0);
+    {
+        std::unique_ptr<void, decltype (&std::free)> other (std::calloc (1, sizeof (uint32_t) * 2), &std::free);
+        ((uint32_t*) other.get())[0] = kMagic;
+        ((uint32_t*) other.get())[1] = kVersion + 1;
+        CHECK (! attach (other.get(), saved, now, tps), "la d'una altra versió, no");
+    }
+
+    // Tres processos: el REAPER (dos clients: dos ASIO dins el mateix procés), el motor i una segona còpia del REAPER
+    uint64_t gA = 0, gA2 = 0, gB = 0, gC = 0;
+    const int a = open (s, 100, 7, "reaper", gA), a2 = open (s, 100, 7, "reaper", gA2), b = open (s, 200, 7, "Console Lab Mixer Motor", gB),
+              cc = open (s, 300, 9, "reaper", gC);
+    State st = state (s, now, tps);
+    auto programOf = [&] (int pid) { for (const auto& x : state (s, now, tps).clients) if (x.pid == pid) return x.program; return std::string(); };
+    CHECK (a >= 0 && a2 >= 0 && b >= 0 && cc >= 0 && st.clients.size() == 4 && programOf (100) == "reaper" && programOf (200) == "Console Lab Mixer Motor"
+           && programOf (300) == "reaper #2" && s.slots[a].program.load() == s.slots[a2].program.load(),
+           "cada procés és un programa (el nom de l'executable; la segona còpia, \"reaper #2\"), i dos clients del mateix procés, el mateix");
+
+    // El so: el REAPER (buffer de 128) i el motor (512) cap a les entrades de CLM; qui llegeix, amb 256
+    Config cfg = config (s);
+    cfg.connect ("Console Lab Mixer Motor", 0, 0);
+    cfg.connect ("Console Lab Mixer Motor", 1, 1);
+    cfg.connect ("reaper #2", 2, 9);
+    const std::string saveText = apply (s, cfg, now, tps);
+    Config back;
+    CHECK (! saveText.empty() && text::fromText (saveText, back) && back.routes.size() == 4 && s.configGen.load() == 2, "les rutes s'apliquen (i el text que es desa)");
+    ComuSim sim { s };
+    ComuSim::Writer wA { a, 128, 1 }, wA2 { a2, 128, 2 }, wB { b, 512, 3 }, wC { cc, 64, 4 };
+    sim.writers = { &wA, &wA2, &wB, &wC };
+    sim.run (100000, 140000);
+    int n5 = 0, n0 = 0, n1 = 0, n9 = 0;
+    const int b5 = sim.check (5, { { &wA, 0 }, { &wA2, 0 } }, n5), b0 = sim.check (0, { { &wB, 0 } }, n0), b1 = sim.check (1, { { &wB, 1 } }, n1),
+              b9 = sim.check (9, { { &wC, 2 } }, n9);
+    CHECK (b5 == 0 && n5 > 30000, "REAPER OUT 1 → CLM IN 6: els dos clients del procés, sumats, a la mostra (%d mostres, %d que no quadren)", n5, b5);
+    CHECK (b0 == 0 && b1 == 0 && n0 > 30000 && n1 > 30000 && b9 == 0 && n9 > 30000 && sim.silentExcept ({ 0, 1, 5, 9 }),
+           "el motor (buffer de 512) → CLM IN 1-2 i la segona còpia (64) → CLM IN 10, cada un el seu; la resta, silenci");
+
+    // La font s'atura: silenci (no es repeteix l'anell); i torna
+    wB.writing = false;
+    sim.run (140000, 160000);
+    int nb = 0;
+    const int bb = sim.check (0, { { &wB, 0 } }, nb);
+    CHECK (bb == 0 && nb < 1024, "si el motor s'atura, a CLM IN 1 hi ha silenci (%d mostres del final)", nb);
+    wB.writing = true;
+    wB.first = -1;
+    sim.run (160000, 180000);
+    nb = 0;
+    CHECK (sim.check (0, { { &wB, 0 } }, nb) == 0 && nb > 18000, "i quan torna, torna a sonar (el forat, silenci)");
+
+    // Entrades pròpies: el motor en té; REAPER OUT 2 → les entrades 1 del motor. Els altres segueixen amb les de CLM
+    cfg = config (s);
+    cfg.setDevice ("Console Lab Mixer Motor", true);
+    cfg.connect ("reaper", 1, 0, "Console Lab Mixer Motor");
+    apply (s, cfg, now, tps);
+    const int baseB = inputBase (s, s.slots[b].program.load()), baseA = inputBase (s, s.slots[a].program.load());
+    ComuSim own { s };
+    own.writers = { &wA, &wA2 };
+    own.readBase = baseB;
+    own.run (180000, 200000);
+    int no = 0;
+    const int bo = own.check (0, { { &wA, 1 }, { &wA2, 1 } }, no);
+    CHECK (baseB >= kOwnBase && baseA == 0 && bo == 0 && no > 18000 && own.silentExcept ({ 0 }),
+           "entrades pròpies: el motor llegeix les seves (REAPER OUT 2 → IN 1), i el REAPER, les de CLM");
+
+    // Una targeta: les seves entrades són una font (Scarlett IN 3 → CLM IN 11) i les seves sortides, destinacions
+    // (REAPER OUT 1 → Scarlett OUT 2)
+    cfg = config (s);
+    cfg.cards = { { "WASAPI:out:Altaveus", "Altaveus", 0, 2 }, { "ASIO:Scarlett", "Scarlett", 8, 4 } };
+    cfg.connect (cardId ("ASIO:Scarlett"), 2, 10);
+    cfg.connect ("reaper", 0, 1, cardId ("ASIO:Scarlett"));
+    apply (s, cfg, now, tps);
+    uint32_t kgen = 0;
+    const int ks = cardSlot (s, "ASIO:Scarlett", kgen);
+    int64_t cFirst = -1, cEnd = -1;
+    std::vector<float> outs;
+    std::vector<int64_t> outTimes;
+    for (int64_t t = 200000; t < 220000; t += 256)
+    {
+        if (ks >= 0) writeCard (s, ks, kgen, t + 256, 256, [&] (int ch, int i) { return sig (9, ch, t + 256 + i); });
+        if (cFirst < 0) cFirst = t + 256;
+        cEnd = t + 512;
+        comu::write (s, a, t + 256, 256, 1000, [&] (int ch, int i) { return sig (1, ch, t + 256 + i); });
+        comu::write (s, a2, t + 256, 256, 1000, [&] (int, int) { return 0.0f; });
+        if (t - 256 >= 200256)                  // (abans, un forat de quan el REAPER escrivia amb el seu buffer)
+        {
+            std::vector<float> o (256 * 4, 99.0f);
+            fill (s, kInputs + 2, 4, t - 256, 256, [&] (int d) { return Out { o.data() + d, 4 }; });     // (les sortides de la Scarlett: després de les 2 dels altaveus)
+            for (int i = 0; i < 256; ++i) { outTimes.push_back (t - 256 + i); outs.push_back (o[(size_t) i * 4 + 1]); }
+        }
+    }
+    std::vector<float> in11 (256);
+    fill (s, 0, kInputs, 210000, 256, [&] (int d) { return Out { d == 10 ? in11.data() : nullptr, 1 }; });
+    bool cardIn = ks >= 0, cardOut = ! outs.empty();
+    for (int i = 0; i < 256; ++i) cardIn = cardIn && in11[(size_t) i] == sig (9, 2, 210000 + i);
+    for (size_t i = 0; i < outs.size(); ++i) cardOut = cardOut && outs[i] == sig (1, 0, outTimes[i]);
+    CHECK (cardIn && cardOut, "una targeta: les seves entrades són una font (Scarlett IN 3 → CLM IN 11) i les sortides, destinacions (REAPER OUT 1 → Scarlett OUT 2)");
+
+    // La Scarlett surt i n'entra una altra (al mateix lloc): el pont vell de la Scarlett ja no hi pot escriure
+    cfg = config (s);
+    cfg.removeCard ("ASIO:Scarlett");
+    apply (s, cfg, now, tps);
+    cfg.cards.push_back ({ "ASIO:Altra", "Altra", 4, 0 });
+    cfg.connect (cardId ("ASIO:Altra"), 0, 11);
+    apply (s, cfg, now, tps);
+    uint32_t ogen = 0;
+    const int ko = cardSlot (s, "ASIO:Altra", ogen);
+    writeCard (s, ks, kgen, 230000, 256, [] (int, int) { return 0.75f; });
+    std::vector<float> in12 (256, 99.0f);
+    fill (s, 0, kInputs, 230000, 256, [&] (int dd) { return Out { dd == 11 ? in12.data() : nullptr, 1 }; });
+    CHECK (ko == ks && ogen != kgen && std::all_of (in12.begin(), in12.end(), [] (float x) { return x == 0.0f; }),
+           "una targeta nova al lloc d'una altra: el pont vell ja no hi escriu");
+
+    // La freqüència: una línia de temps nova, endavant i a un múltiple de kPeriod
+    Clock c1, c2;
+    clock (s, c1);
+    now += 10.0 * tps;
+    cfg = config (s);
+    cfg.rate = 96000;
+    apply (s, cfg, now, tps);
+    clock (s, c2);
+    CHECK (c2.seed == c1.seed + 1 && c2.rate == 96000 && std::fmod (c2.base, kPeriod) == 0 && c2.base > c1.sampleAt (now) && state (s, now, tps).rate == 96000,
+           "la freqüència (96 kHz): per a tots, amb una línia de temps nova que no torna enrere");
+
+    // La mestra (el servei): enganxa el rellotge; les correccions de cada poc no el tornen a començar
+    Lock l { "ASIO:Scarlett", 3.0 * kPeriod, 1000.0, now, tps / 96000.0 * (1 + 20e-6) };
+    Clock c3, c4, c5;
+    const bool f1 = follow (s, l, now, tps);
+    clock (s, c3);
+    l.sample += 9600;
+    l.host += 0.1 * tps;
+    const bool f2 = follow (s, l, now, tps);
+    clock (s, c4);
+    Lock bad = l;
+    bad.ticksPerFrame *= 1.02;
+    CHECK (f1 && f2 && c3.seed == c2.seed + 1 && c4.seed == c3.seed && std::abs (c4.sampleAt (l.host) - (l.sample + l.offset)) < 1e-6
+           && state (s, now, tps).clock == "ASIO:Scarlett" && ! follow (s, bad, now, tps),
+           "la targeta mestra: la xarxa hi va enganxada (les correccions no la tornen a començar; una deriva de més de l'1%%, no)");
+    CHECK (follow (s, Lock {}, now, tps) && clock (s, c5) && c5.seed == c4.seed + 1 && state (s, now, tps).clock.empty(), "sense mestra: el rellotge intern");
+
+    // Els processos que han petat (sense tancar CLM): fora. I un client vell no treu el nou del mateix lloc
+    const int gone = reap (s, [] (uint32_t pid, uint64_t) { return pid != 300; });
+    uint64_t gD = 0;
+    const int d = open (s, 300, 10, "reaper", gD);
+    close (s, cc, gC);                          // (el client vell d'aquell lloc: no ha de treure el nou)
+    CHECK (gone == 1 && d == cc && programOf (300) == "reaper #2" && state (s, now, tps).clients.size() == 4,
+           "un procés que ha petat surt de la xarxa; si torna, és el mateix programa (i el tancament vell no el treu)");
+    close (s, a2, gA2);
+    CHECK (state (s, now, tps).clients.size() == 3 && programOf (100) == "reaper", "un client que tanca: fora (el seu procés hi segueix)");
+
+    // Molts programes al llarg del temps: els números es reaprofiten, i els que tenen rutes o entrades pròpies es queden
+    bool allOpen = true;
+    for (int i = 0; i < 300; ++i)
+    {
+        uint64_t g = 0;
+        const int k = open (s, 1000 + (uint32_t) i, 1, "app" + std::to_string (i), g);
+        allOpen = allOpen && k >= 0 && s.slots[k].program.load() >= 0;
+        close (s, k, g);
+    }
+    cfg = config (s);
+    ComuSim later { s };
+    later.writers = { &wA };
+    wA.first = -1;
+    later.run (300000, 320000);
+    int nl = 0;
+    CHECK (allOpen && later.check (5, { { &wA, 0 } }, nl) == 0 && nl > 18000 && inputBase (s, s.slots[b].program.load()) >= kOwnBase,
+           "300 programes més, l'un darrere l'altre: tots hi caben, i les rutes i les entrades pròpies d'abans hi són");
+
+    // L'estat del servei (el gestor el llegeix)
+    ServiceState sv;
+    sv.time = 77;
+    sv.hardware = { { "ASIO:Scarlett", "Scarlett", 18, 20 } };
+    ServiceState sb;
+    CHECK (setService (s, sv) && (sb = service (s)).time == 77 && sb.hardware.size() == 1, "l'estat del servei, a la memòria compartida");
+}
+
+int main()
+{
+#if defined (__APPLE__)
+    driverTests();
+#endif
+
     // ---- El pont amb correcció de deriva ----
     {
         PontSim a;                              // +100 ppm, sense saber-ho: el llaç ho ha de trobar sol
@@ -849,6 +1257,10 @@ int main()
         d.run (40, 20);
         CHECK (d.drops >= 1 && d.dropsLate == 0 && d.maxErr < 3.0e-5, "si l'escriptor s'atura: un tall (%d), i després torna sol, net", d.drops);
     }
+
+    timeFilterTests();
+    textTests();
+    comuTests();
 
     std::printf (failures == 0 ? "TOT CORRECTE\n" : "HI HA ERRORS (%d)\n", failures);
     return failures == 0 ? 0 : 1;

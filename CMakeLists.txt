@@ -54,6 +54,12 @@ function (clmixer_app target product bundle)
         target_sources (${target} PRIVATE src/WinRealtime.cpp)       # (els fils de les tires: MMCSS)
         target_link_libraries (${target} PRIVATE avrt)
     endif()
+    if (APPLE)
+        # (portar una app al davant, les imatges de les finestres pròpies, el ratolí i el teclat: src/Natiu.h)
+        target_sources (${target} PRIVATE src/Natiu.mm)
+        set_source_files_properties (src/Natiu.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-O2")
+        target_link_libraries (${target} PRIVATE "-weak_framework ScreenCaptureKit")
+    endif()
     target_link_libraries (${target}
         PRIVATE
             juce::juce_audio_utils
@@ -121,25 +127,86 @@ if (CLMIXER_BUILD_TESTS)
     add_test (NAME mixer_tests COMMAND mixer_tests WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 endif()
 
-# ---- La xarxa d'àudio (xarxa/, només Mac): el driver, l'eina clmxarxa i les proves --------------------------------
-# El driver (ConsoleLabXarxa.driver, un AudioServerPlugIn de CoreAudio) surt al costat de les apps i s'instal·la amb
-# tools/instal_xarxa.sh (demana la contrasenya d'administrador). Sense JUCE.
+# ---- La xarxa d'àudio (xarxa/): al Mac, un driver de CoreAudio; a Windows, un ASIO ----------------------------------
+# Al costat de les apps: el driver (o l'ASIO), l'eina clmxarxa, el gestor (la matriu) i el servei de les targetes. El
+# driver i el servei s'instal·len a part: tools/instal_xarxa.sh (Mac) o tools\instal_xarxa.ps1 (Windows), com a
+# administrador.
+set (CLMIXER_OUT "${CMAKE_BINARY_DIR}/ConsoleLabMixer_artefacts/$<CONFIG>")
 if (APPLE)
+    # El driver (ConsoleLabXarxa.driver, un AudioServerPlugIn de CoreAudio). Sense JUCE.
     add_library (ConsoleLabXarxa MODULE xarxa/XarxaDriver.cpp)
     set_target_properties (ConsoleLabXarxa PROPERTIES
         BUNDLE TRUE
         BUNDLE_EXTENSION driver
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/xarxa/Info.plist"
-        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ConsoleLabMixer_artefacts/$<CONFIG>"
+        LIBRARY_OUTPUT_DIRECTORY "${CLMIXER_OUT}"
         XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "-"
         XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER com.davidssound.consolelabmixer.xarxa)
     target_link_libraries (ConsoleLabXarxa PRIVATE "-framework CoreAudio" "-framework CoreFoundation")
 
     add_executable (clmxarxa xarxa/clmxarxa.cpp)
     target_link_libraries (clmxarxa PRIVATE "-framework CoreAudio" "-framework CoreFoundation")
-    set_target_properties (clmxarxa PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ConsoleLabMixer_artefacts/$<CONFIG>")
+    set_target_properties (clmxarxa PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CLMIXER_OUT}")
 
-    # El gestor (Console Lab Xarxa.app): la matriu. És l'app que obre "Configura..." a Configuració d'Àudio MIDI
+    # El servei de les targetes (Console Lab Xarxa Servei.app, sense finestra): l'engega el launchd en entrar
+    add_executable (ConsoleLabXarxaServei MACOSX_BUNDLE xarxa/servei/ServeiMain.cpp)
+    set_target_properties (ConsoleLabXarxaServei PROPERTIES
+        OUTPUT_NAME "Console Lab Xarxa Servei"
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/xarxa/servei/Info.plist"
+        RUNTIME_OUTPUT_DIRECTORY "${CLMIXER_OUT}"
+        XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "-"
+        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER com.davidssound.consolelabmixer.xarxaservei)
+    target_link_libraries (ConsoleLabXarxaServei PRIVATE "-framework CoreAudio" "-framework CoreFoundation")
+elseif (WIN32)
+    # L'ASIO CLM (ConsoleLabXarxa.dll, una DLL COM que carrega cada programa). Sense JUCE: només les capçaleres de l'SDK
+    # d'ASIO que porta JUCE. El runtime de C++, a dins (la carreguen programes de tota mena)
+    set (CLMIXER_ASIO_SDK "${JUCE_MODULES_DIR}/juce_audio_devices/native/asio")
+    set (CLMIXER_WIN_LIBS ole32 advapi32 avrt winmm shell32)
+    add_library (ConsoleLabXarxa SHARED xarxa/win/XarxaAsio.cpp xarxa/win/XarxaWin.cpp xarxa/win/XarxaAsio.def)
+    target_include_directories (ConsoleLabXarxa PRIVATE "${CLMIXER_ASIO_SDK}")
+    target_compile_definitions (ConsoleLabXarxa PRIVATE _CRT_SECURE_NO_WARNINGS _USE_MATH_DEFINES)
+    target_link_libraries (ConsoleLabXarxa PRIVATE ${CLMIXER_WIN_LIBS})
+    set_target_properties (ConsoleLabXarxa PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CLMIXER_OUT}"
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+    add_executable (clmxarxa xarxa/clmxarxa.cpp xarxa/win/XarxaClientWin.cpp xarxa/win/XarxaWin.cpp)
+    target_include_directories (clmxarxa PRIVATE "${CLMIXER_ASIO_SDK}")
+    target_compile_definitions (clmxarxa PRIVATE _CRT_SECURE_NO_WARNINGS _USE_MATH_DEFINES)
+    target_link_libraries (clmxarxa PRIVATE ${CLMIXER_WIN_LIBS})
+    set_target_properties (clmxarxa PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CLMIXER_OUT}"
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+    # El servei de les targetes (Console Lab Xarxa Servei.exe, sense finestra): l'engega Windows en entrar. JUCE (ASIO i WASAPI)
+    juce_add_gui_app (ConsoleLabXarxaServei
+        PRODUCT_NAME   "Console Lab Xarxa Servei"
+        COMPANY_NAME   "DavidsSound"
+        BUNDLE_ID      com.davidssound.consolelabmixer.xarxaservei
+        ICON_BIG       "${CMAKE_CURRENT_SOURCE_DIR}/resources/icona.png")
+    target_sources (ConsoleLabXarxaServei PRIVATE xarxa/servei/ServeiWin.cpp xarxa/win/XarxaWin.cpp)
+    target_compile_definitions (ConsoleLabXarxaServei PRIVATE
+        JUCE_ASIO=1
+        JUCE_WEB_BROWSER=0
+        JUCE_USE_CURL=0
+        JUCE_APPLICATION_NAME_STRING="Console Lab Xarxa Servei"
+        JUCE_APPLICATION_VERSION_STRING="0.1.0"
+        _USE_MATH_DEFINES)
+    target_link_libraries (ConsoleLabXarxaServei
+        PRIVATE
+            juce::juce_audio_devices
+            juce::juce_gui_basics
+            ${CLMIXER_WIN_LIBS}
+        PUBLIC
+            juce::juce_recommended_config_flags
+            juce::juce_recommended_lto_flags
+            juce::juce_recommended_warning_flags)
+    set_target_properties (ConsoleLabXarxaServei PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CLMIXER_OUT}")
+endif()
+
+if (APPLE OR WIN32)
+    # El gestor (Console Lab Xarxa): la matriu. Al Mac l'obre "Configura..." de Configuració d'Àudio MIDI; a Windows, el
+    # tauler de l'ASIO CLM
     juce_add_gui_app (ConsoleLabXarxaGestor
         PRODUCT_NAME   "Console Lab Xarxa"
         COMPANY_NAME   "DavidsSound"
@@ -155,34 +222,35 @@ if (APPLE)
     target_link_libraries (ConsoleLabXarxaGestor
         PRIVATE
             juce::juce_gui_basics
-            "-framework CoreAudio"
         PUBLIC
             juce::juce_recommended_config_flags
             juce::juce_recommended_lto_flags
             juce::juce_recommended_warning_flags)
-    set_target_properties (ConsoleLabXarxaGestor PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ConsoleLabMixer_artefacts/$<CONFIG>")
+    if (APPLE)
+        target_link_libraries (ConsoleLabXarxaGestor PRIVATE "-framework CoreAudio")
+    else()
+        target_sources (ConsoleLabXarxaGestor PRIVATE xarxa/win/XarxaClientWin.cpp xarxa/win/XarxaWin.cpp)
+        target_link_libraries (ConsoleLabXarxaGestor PRIVATE ${CLMIXER_WIN_LIBS})
+    endif()
+    set_target_properties (ConsoleLabXarxaGestor PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CLMIXER_OUT}")
+endif()
 
-    # El servei de les targetes (Console Lab Xarxa Servei.app, sense finestra): l'engega el launchd en entrar
-    add_executable (ConsoleLabXarxaServei MACOSX_BUNDLE xarxa/servei/ServeiMain.cpp)
-    set_target_properties (ConsoleLabXarxaServei PROPERTIES
-        OUTPUT_NAME "Console Lab Xarxa Servei"
-        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/xarxa/servei/Info.plist"
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ConsoleLabMixer_artefacts/$<CONFIG>"
-        XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "-"
-        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER com.davidssound.consolelabmixer.xarxaservei)
-    target_link_libraries (ConsoleLabXarxaServei PRIVATE "-framework CoreAudio" "-framework CoreFoundation")
-
-    if (CLMIXER_BUILD_TESTS)
-        add_executable (xarxa_tests tests/xarxa_tests.cpp xarxa/XarxaDriver.cpp)        # (el driver, compilat a dins)
+# Les proves de la xarxa (des de tests/): al Mac, també el driver (compilat a dins); a tot arreu, el pont, el filtre de
+# l'hora, el text de la configuració i la xarxa de Windows (XarxaComu.h)
+if (CLMIXER_BUILD_TESTS)
+    add_executable (xarxa_tests tests/xarxa_tests.cpp)
+    target_compile_definitions (xarxa_tests PRIVATE _USE_MATH_DEFINES)
+    if (APPLE)
+        target_sources (xarxa_tests PRIVATE xarxa/XarxaDriver.cpp)
         target_compile_definitions (xarxa_tests PRIVATE XARXA_TESTS=1)
         target_link_libraries (xarxa_tests PRIVATE "-framework CoreAudio" "-framework CoreFoundation")
-        add_test (NAME xarxa_tests COMMAND xarxa_tests WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     endif()
+    add_test (NAME xarxa_tests COMMAND xarxa_tests WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 endif()
 
 # ---- MSVC: les fonts són UTF-8 (sense /utf-8, U ("...") rep els accents malmesos) i MixerMain.cpp és gran (/bigobj)
 if (MSVC)
-    foreach (t ConsoleLabMixer ConsoleLabMixerMotor CLMLtcGen mixer_tests)
+    foreach (t ConsoleLabMixer ConsoleLabMixerMotor CLMLtcGen mixer_tests xarxa_tests ConsoleLabXarxa clmxarxa ConsoleLabXarxaGestor ConsoleLabXarxaServei)
         if (TARGET ${t})
             target_compile_options (${t} PRIVATE /utf-8 /bigobj)
         endif()

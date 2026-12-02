@@ -10,6 +10,7 @@
 //
 // La finestra d'un plugin porta una barra a dalt: ON / OFF (el mateix "on" de l'insert o del lloc GATE / COMP) i MIX
 // (sec / processat, "mix" 0..100 dins l'objecte del plugin a l'escena; el fa PluginInsert, amb el sec alineat).
+// La finestra s'obre al motor; un control d'un altre ordinador la veu per la xarxa (PluginView.h).
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <map>
@@ -378,6 +379,16 @@ public:
     }
     // el contingut d'una finestra oberta (la barra i l'editor; per a les captures)
     juce::Component* editorContent (const std::string& uid) { auto it = editors.find (uid); return it != editors.end() ? it->second->getContentComponent() : nullptr; }
+    // la finestra (la compartida per la xarxa: PluginView.h)
+    juce::DocumentWindow* editorWindow (const std::string& uid) { auto it = editors.find (uid); return it != editors.end() ? it->second.get() : nullptr; }
+    void closeEditor (const std::string& uid) { editors.erase (uid); }
+    // (un control que la mira per la xarxa l'ha fet més gran o més petita) el contingut, d'aquesta mida
+    void setEditorSize (const std::string& uid, int w, int h)
+    {
+        auto* win = editorWindow (uid);
+        if (win == nullptr || ! win->isResizable()) return;
+        win->setContentComponentSize (std::max (EditorFrame::kMinW, w), std::max (EditorFrame::kBar + 120, h));
+    }
     void closeEditors() { editors.clear(); }
     void forgetClosed() { closedStates.clear(); }               // (escena nova o oberta: ja no es pot desfer)
     // Un xou obert: s'obliden tots els plugins, i els del xou s'obren de nou amb l'estat del fitxer (si no, un uid que ja

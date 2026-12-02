@@ -5,7 +5,7 @@
 //   clmxarxa ruta ORIGEN:CANAL DESTÍ [N]        d'ORIGEN (un programa o una targeta) a DESTÍ: una entrada de CLM ("5")
 //                                               o una sortida d'una targeta ("Scarlett:3"); N canals seguits
 //   clmxarxa desconnecta DESTÍ [N]
-//   clmxarxa targetes                           les targetes del Mac (les que són a la xarxa, marcades)
+//   clmxarxa targetes                           les targetes de l'ordinador (les que són a la xarxa, marcades)
 //   clmxarxa targeta afegeix|treu NOM           una targeta a la xarxa (o fora), pel nom o l'UID
 //   clmxarxa mestra NOM|intern                  la targeta que fa de rellotge de la xarxa
 //   clmxarxa nom PROGRAMA NOM                   el nom que es veu ("" el treu: torna el de l'app)
@@ -13,21 +13,36 @@
 //   clmxarxa freq HZ                            la freqüència de tota la xarxa
 //   clmxarxa prova                              dos programes de prova, cada un per la seva entrada: TOT CORRECTE
 // Els canals es compten des de 1. Un programa es pot dir pel nom (el de l'app o el que li has posat) o pel bundle
-// (com.cockos.reaper); pel bundle, també abans que hagi obert CLM.
+// (com.cockos.reaper); pel bundle, també abans que hagi obert CLM. A Windows, pel nom de l'executable (reaper), i la
+// prova obre CLM com un programa qualsevol (l'ASIO); les targetes les diu el servei.
 #include "XarxaClient.h"
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <spawn.h>
+#include <cstring>
 #include <string>
-#include <sys/wait.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
-
+#if defined (_WIN32)
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #include <windows.h>
+ #include <objbase.h>
+ #include <shellapi.h>
+ #include "asiosys.h"
+ #include "asio.h"
+ #include "iasiodrv.h"
+ #include "win/XarxaWin.h"
+#else
+ #include <spawn.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
 extern char** environ;
+#endif
 
 using namespace xarxa;
 
@@ -38,7 +53,11 @@ void wait (double s) { std::this_thread::sleep_for (std::chrono::duration<double
 
 bool load (Config& c, State& s)
 {
-    if (client::driver() == kAudioObjectUnknown) { fail ("El driver de la xarxa no hi és: instal·la'l (tools/instal_xarxa.sh)"); return false; }
+#if defined (_WIN32)
+    if (! client::available()) { fail ("L'ASIO de la xarxa (CLM) no hi és: instal·la'l (tools\\instal_xarxa.ps1, com a administrador)"); return false; }
+#else
+    if (! client::available()) { fail ("El driver de la xarxa no hi és: instal·la'l (tools/instal_xarxa.sh)"); return false; }
+#endif
     if (! client::getConfig (c) || ! client::getState (s)) { fail ("No puc llegir la configuració de la xarxa"); return false; }
     return true;
 }
@@ -141,7 +160,7 @@ void print (const Config& c, const State& s)
     {
         ServiceState sv;
         client::getService (sv);
-        const bool alive = sv.time > 0 && CFAbsoluteTimeGetCurrent() - sv.time < 3.0;
+        const bool alive = sv.time > 0 && client::now() - sv.time < 3.0;
         std::printf ("Targetes (rellotge: %s%s)%s:\n", c.master.empty() ? "intern" : cardNamed (c, c.master)->name.c_str(),
                      ! c.master.empty() && s.clock.empty() ? ", encara no" : "", alive ? "" : " · el servei de les targetes no és engegat");
         for (const auto& k : c.cards)
@@ -182,14 +201,6 @@ void print (const Config& c, const State& s)
 constexpr uint32_t kSalt[2] = { 0x1234, 0xABCD };         // A, B
 constexpr double kSecondsB = 4.5;
 
-struct Side
-{
-    uint32_t salt = 0;
-    std::vector<double> t;
-    std::vector<float> v[2];                                // el que arriba per les entrades 1 i 2
-    std::atomic<size_t> n { 0 };
-    std::atomic<bool> otherHeard { false };                 // l'entrada 3
-};
 float sig (double t, uint32_t salt)
 {
     uint64_t x = (uint64_t) (int64_t) t * 0x9E3779B97F4A7C15ull + salt;
@@ -198,35 +209,40 @@ float sig (double t, uint32_t salt)
     x ^= x >> 29;
     return (float) ((int) (x & 0xFFFF) - 32768) / 65536.0f;
 }
-OSStatus io (AudioObjectID, const AudioTimeStamp*, const AudioBufferList* in, const AudioTimeStamp* inTime, AudioBufferList* out,
-             const AudioTimeStamp* outTime, void* user)
+struct Side
 {
-    auto& s = *(Side*) user;
-    if (out != nullptr && outTime != nullptr && out->mNumberBuffers > 0)
+    uint32_t salt = 0;
+    std::vector<double> t;
+    std::vector<float> v[2];                                // el que arriba per les entrades 1 i 2
+    std::atomic<size_t> n { 0 };
+    std::atomic<bool> otherHeard { false };                 // l'entrada 3
+
+    void resize (size_t frames)
     {
-        auto& b = out->mBuffers[0];
-        const int ch = (int) b.mNumberChannels, frames = ch > 0 ? (int) (b.mDataByteSize / (4u * (UInt32) ch)) : 0;
-        auto* d = (float*) b.mData;
+        t.resize (frames);
+        v[0].resize (frames);
+        v[1].resize (frames);
+    }
+    // Un cicle del programa de prova: el seu senyal per la sortida 1, a l'hora de sortida (out (i, c): on va la mostra i
+    // del canal c), i el que arriba per les entrades 1-3, a l'hora d'entrada (in (i, c))
+    template <typename Out> void produce (double outTime, int frames, int channels, Out&& out) const
+    {
         for (int i = 0; i < frames; ++i)
-            for (int c = 0; c < ch; ++c) d[i * ch + c] = c == 0 ? sig (outTime->mSampleTime + i, s.salt) : 0.0f;
+            for (int c = 0; c < channels; ++c) out (i, c) = c == 0 ? sig (outTime + i, salt) : 0.0f;
     }
-    if (in != nullptr && inTime != nullptr && in->mNumberBuffers > 0)
+    template <typename In> void record (double inTime, int frames, int channels, In&& in)
     {
-        const auto& b = in->mBuffers[0];
-        const int ch = (int) b.mNumberChannels, frames = ch > 0 ? (int) (b.mDataByteSize / (4u * (UInt32) ch)) : 0;
-        const auto* d = (const float*) b.mData;
-        size_t k = s.n.load (std::memory_order_relaxed);
-        for (int i = 0; i < frames && k < s.t.size() && ch >= 3; ++i, ++k)
+        size_t k = n.load (std::memory_order_relaxed);
+        for (int i = 0; i < frames && k < t.size() && channels >= 3; ++i, ++k)
         {
-            s.t[k] = inTime->mSampleTime + i;
-            s.v[0][k] = d[i * ch];
-            s.v[1][k] = d[i * ch + 1];
-            if (d[i * ch + 2] != 0.0f) s.otherHeard = true;
+            t[k] = inTime + i;
+            v[0][k] = in (i, 0);
+            v[1][k] = in (i, 1);
+            if (in (i, 2) != 0.0f) otherHeard = true;
         }
-        s.n.store (k, std::memory_order_release);
+        n.store (k, std::memory_order_release);
     }
-    return noErr;
-}
+};
 // El que r ha rebut per l'entrada k (del primer so a l'últim), comparat amb el senyal salt. Torna quantes mostres; bad,
 // les que no quadren
 int compare (const Side& r, int k, uint32_t salt, int& bad, int offset = 0)
@@ -254,6 +270,28 @@ int bestOffset (const Side& r, int k, uint32_t salt)
     return best;
 }
 
+#if ! defined (_WIN32)
+// ---- Mac: CLM és un dispositiu de CoreAudio ----
+OSStatus io (AudioObjectID, const AudioTimeStamp*, const AudioBufferList* in, const AudioTimeStamp* inTime, AudioBufferList* out,
+             const AudioTimeStamp* outTime, void* user)
+{
+    auto& s = *(Side*) user;
+    if (out != nullptr && outTime != nullptr && out->mNumberBuffers > 0)
+    {
+        auto& b = out->mBuffers[0];
+        const int ch = (int) b.mNumberChannels, frames = ch > 0 ? (int) (b.mDataByteSize / (4u * (UInt32) ch)) : 0;
+        auto* d = (float*) b.mData;
+        s.produce (outTime->mSampleTime, frames, ch, [&] (int i, int c) -> float& { return d[i * ch + c]; });
+    }
+    if (in != nullptr && inTime != nullptr && in->mNumberBuffers > 0)
+    {
+        const auto& b = in->mBuffers[0];
+        const int ch = (int) b.mNumberChannels, frames = ch > 0 ? (int) (b.mDataByteSize / (4u * (UInt32) ch)) : 0;
+        const auto* d = (const float*) b.mData;
+        s.record (inTime->mSampleTime, frames, ch, [&] (int i, int c) { return d[i * ch + c]; });
+    }
+    return noErr;
+}
 double rateOf (AudioObjectID dev)
 {
     Float64 rate = 48000;
@@ -262,22 +300,19 @@ double rateOf (AudioObjectID dev)
     AudioObjectGetPropertyData (dev, &a, 0, nullptr, &size, &rate);
     return rate;
 }
-
 // Un programa de prova: obre CLM amb el seu buffer i hi fa sonar io
 struct Run
 {
     AudioObjectID dev = kAudioObjectUnknown;
     AudioDeviceIOProcID proc = nullptr;
-    bool start (Side& s, double seconds, UInt32 buffer)
+    bool start (Side& s, double seconds, int buffer)
     {
         dev = client::device();
         if (dev == kAudioObjectUnknown) return false;
-        const auto frames = (size_t) (rateOf (dev) * seconds);
-        s.t.resize (frames);
-        s.v[0].resize (frames);
-        s.v[1].resize (frames);
+        s.resize ((size_t) (rateOf (dev) * seconds));
         const auto a = client::addr (kAudioDevicePropertyBufferFrameSize);
-        AudioObjectSetPropertyData (dev, &a, 0, nullptr, sizeof (buffer), &buffer);
+        const auto frames = (UInt32) buffer;
+        AudioObjectSetPropertyData (dev, &a, 0, nullptr, sizeof (frames), &frames);
         return AudioDeviceCreateIOProcID (dev, io, &s, &proc) == noErr && AudioDeviceStart (dev, proc) == noErr;
     }
     void stop()
@@ -285,7 +320,126 @@ struct Run
         if (proc != nullptr) { AudioDeviceStop (dev, proc); AudioDeviceDestroyIOProcID (dev, proc); }
         proc = nullptr;
     }
+    double rate() const { return rateOf (dev); }
 };
+// L'altre programa de prova: aquesta eina, un altre procés ("clmxarxa prova-b")
+struct Child
+{
+    pid_t child = 0;
+    bool start()
+    {
+        char self[PROC_PIDPATHINFO_MAXSIZE] = {};
+        proc_pidpath (getpid(), self, sizeof (self));
+        char* args[] = { self, (char*) "prova-b", nullptr };
+        return posix_spawn (&child, self, nullptr, nullptr, args, environ) == 0;
+    }
+    int pid() const { return (int) child; }
+    bool finishedOk()
+    {
+        int status = 0;
+        waitpid (child, &status, 0);
+        return WIFEXITED (status) && WEXITSTATUS (status) == 0;
+    }
+};
+int selfPid() { return (int) getpid(); }
+constexpr const char* kNothingArrives = "       (no hi arriba res: si el terminal no té permís per al micròfon, dona-li'l a Configuració del "
+                                        "Sistema → Privacitat i seguretat → Micròfon)\n";
+#else
+// ---- Windows: CLM és un ASIO (el programa de prova el carrega com qualsevol altre) ----
+struct Run
+{
+    IASIO* asio = nullptr;
+    ASIOBufferInfo infos[4] {};
+    ASIOCallbacks cb {};
+    Side* side = nullptr;
+    long buffer = 0;
+    double sr = 48000;
+    bool com = false;
+    static inline Run* current = nullptr;
+
+    bool start (Side& s, double seconds, int buf)
+    {
+        com = SUCCEEDED (CoInitialize (nullptr));
+        const auto& g = win::kAsioClsid;
+        const GUID clsid { g.a, g.b, g.c, { g.d[0], g.d[1], g.d[2], g.d[3], g.d[4], g.d[5], g.d[6], g.d[7] } };
+        if (CoCreateInstance (clsid, nullptr, CLSCTX_INPROC_SERVER, clsid, (void**) &asio) != S_OK || asio == nullptr) { asio = nullptr; return false; }
+        if (! asio->init (GetConsoleWindow()))
+        {
+            char msg[128] = {};
+            asio->getErrorMessage (msg);
+            std::printf ("       (l'ASIO diu: %s)\n", msg);
+            return false;
+        }
+        asio->getSampleRate (&sr);
+        s.resize ((size_t) (sr * seconds));
+        for (int k = 0; k < 3; ++k) { infos[k].isInput = ASIOTrue; infos[k].channelNum = k; }
+        infos[3].isInput = ASIOFalse;
+        infos[3].channelNum = 0;
+        cb.bufferSwitch = &bufferSwitch;
+        cb.sampleRateDidChange = &rateChanged;
+        cb.asioMessage = &message;
+        cb.bufferSwitchTimeInfo = &bufferSwitchTimeInfo;
+        side = &s;
+        buffer = buf;
+        current = this;
+        return asio->createBuffers (infos, 4, buf, &cb) == ASE_OK && asio->start() == ASE_OK;
+    }
+    void stop()
+    {
+        if (asio != nullptr) { asio->stop(); asio->disposeBuffers(); asio->Release(); }
+        asio = nullptr;
+        current = nullptr;
+        if (com) CoUninitialize();
+        com = false;
+    }
+    double rate() const { return sr; }
+
+private:
+    static void bufferSwitch (long index, ASIOBool) { if (current != nullptr) current->cycle (index); }
+    static ASIOTime* bufferSwitchTimeInfo (ASIOTime*, long index, ASIOBool) { if (current != nullptr) current->cycle (index); return nullptr; }
+    static void rateChanged (ASIOSampleRate) {}
+    static long message (long selector, long value, void*, double*)
+    {
+        if (selector == kAsioSelectorSupported) return value == kAsioEngineVersion ? 1 : 0;
+        return selector == kAsioEngineVersion ? 2 : 0;
+    }
+    // (les hores de la xarxa del cicle: les diu l'ASIO, kAsioTimesSelector)
+    void cycle (long index)
+    {
+        win::CycleTimes t;
+        if (asio->future (win::kAsioTimesSelector, &t) != ASE_SUCCESS) return;
+        float* out = (float*) infos[3].buffers[index];
+        const float* in[3] = { (const float*) infos[0].buffers[index], (const float*) infos[1].buffers[index], (const float*) infos[2].buffers[index] };
+        side->produce ((double) t.output, (int) buffer, 1, [&] (int i, int) -> float& { return out[i]; });
+        side->record ((double) t.input, (int) buffer, 3, [&] (int i, int c) { return in[c][i]; });
+    }
+};
+struct Child
+{
+    PROCESS_INFORMATION pi {};
+    bool start()
+    {
+        std::wstring self (32768, L'\0');
+        self.resize (GetModuleFileNameW (nullptr, self.data(), (DWORD) self.size()));
+        std::wstring cmd = L"\"" + self + L"\" prova-b";
+        STARTUPINFOW si {};
+        si.cb = sizeof (si);
+        return CreateProcessW (self.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi) != 0;
+    }
+    int pid() const { return (int) pi.dwProcessId; }
+    bool finishedOk()
+    {
+        WaitForSingleObject (pi.hProcess, INFINITE);
+        DWORD code = 1;
+        GetExitCodeProcess (pi.hProcess, &code);
+        CloseHandle (pi.hProcess);
+        CloseHandle (pi.hThread);
+        return code == 0;
+    }
+};
+int selfPid() { return (int) GetCurrentProcessId(); }
+constexpr const char* kNothingArrives = "       (no hi arriba res: el servei o un altre programa té la xarxa en una altra versió?)\n";
+#endif
 
 struct Checks
 {
@@ -316,9 +470,7 @@ struct Checks
                 std::printf ("       amb %d mostres de diferència: %d mostres, %d que no quadren\n", off, n2, bad2);
             }
         }
-        if (none)
-            std::printf ("       (no hi arriba res: si el terminal no té permís per al micròfon, dona-li'l a Configuració del "
-                         "Sistema → Privacitat i seguretat → Micròfon)\n");
+        if (none) std::printf ("%s", kNothingArrives);
         (*this) (! r.otherHeard.load(), "CLM IN 3 (sense ruta), en silenci");
     }
 };
@@ -335,7 +487,7 @@ int provaB()
     check (started, "obre CLM i sona (buffer de 512)");
     if (started) wait (kSecondsB);
     run.stop();
-    if (started) check.received (B, rateOf (run.dev));
+    if (started) check.received (B, run.rate());
     return check.failures == 0 ? 0 : 1;
 }
 
@@ -353,11 +505,8 @@ int prova()
     check (started, "obre CLM i sona (buffer de 128)");
     if (! started) { std::printf ("HI HA ERRORS (1)\n"); return 1; }
 
-    char self[PROC_PIDPATHINFO_MAXSIZE] = {};
-    proc_pidpath (getpid(), self, sizeof (self));
-    char* args[] = { self, (char*) "prova-b", nullptr };
-    pid_t child = 0;
-    const bool spawned = posix_spawn (&child, self, nullptr, nullptr, args, environ) == 0;
+    Child child;
+    const bool spawned = child.start();
     check (spawned, "B (un altre procés) s'engega");
 
     // Els dos programes a la xarxa: quan hi són, les rutes (les de les entrades 1-3, de moment fora)
@@ -368,8 +517,8 @@ int prova()
         if (! client::getState (st)) continue;
         for (const auto& cl : st.clients)
         {
-            if (cl.pid == getpid()) idA = cl.program;
-            if (cl.pid == child) idB = cl.program;
+            if (cl.pid == selfPid()) idA = cl.program;
+            if (cl.pid == child.pid()) idB = cl.program;
         }
     }
     const bool both = ! idA.empty() && ! idB.empty() && idA != idB;
@@ -384,14 +533,13 @@ int prova()
         c.disconnect (2);
         check (client::setConfig (c), "les rutes s'apliquen");
     }
-    int status = 0;
-    if (spawned) waitpid (child, &status, 0);
+    const bool bOk = spawned && child.finishedOk();
     run.stop();
     save (orig);                                // (les rutes d'abans, com eren)
     if (both)
     {
-        check (WIFEXITED (status) && WEXITSTATUS (status) == 0, "B ha rebut bé el que li toca");
-        check.received (A, rateOf (run.dev));
+        check (bOk, "B ha rebut bé el que li toca");
+        check.received (A, run.rate());
     }
     std::printf (check.failures == 0 ? "TOT CORRECTE\n" : "HI HA ERRORS (%d)\n", check.failures);
     return check.failures == 0 ? 0 : 1;
@@ -399,7 +547,7 @@ int prova()
 
 } // namespace
 
-int main (int argc, char** argv)
+int run (int argc, char** argv)
 {
     const std::string cmd = argc > 1 ? argv[1] : "";
     if (cmd == "prova") return prova();
@@ -432,8 +580,15 @@ int main (int argc, char** argv)
     }
     else if (cmd == "targetes" && argc == 2)
     {
-        for (const auto& h : client::hardware())
-            std::printf ("  %s %-32s %2d in · %2d out   %s\n", c.card (h.uid) != nullptr ? "*" : " ", h.name.c_str(), h.inputs, h.outputs, h.uid.c_str());
+        const auto hw = client::hardware();
+        auto count = [] (int n) { return n < 0 ? std::string (" ?") : (n < 10 ? " " : "") + std::to_string (n); };
+        for (const auto& h : hw)
+            std::printf ("  %s %-32s %s in · %s out   %s\n", c.card (h.uid) != nullptr ? "*" : " ", h.name.c_str(), count (h.inputs).c_str(),
+                         count (h.outputs).c_str(), h.uid.c_str());
+#if defined (_WIN32)
+        if (hw.empty()) std::printf ("(les diu el servei de les targetes, i no és engegat)\n");
+        else std::printf ("(? : un ASIO, fins que el servei l'obre)\n");
+#endif
         std::printf ("(* a la xarxa: clmxarxa targeta afegeix|treu NOM)\n");
         return 0;
     }
@@ -450,9 +605,11 @@ int main (int argc, char** argv)
         {
             const auto hw = client::hardware();
             auto it = std::find_if (hw.begin(), hw.end(), [&] (const client::Hardware& h) { return h.uid == name || lower (h.name) == lower (name); });
-            if (it == hw.end()) return fail ("No hi ha cap targeta al Mac que es digui \"" + name + "\" (mira-les amb: clmxarxa targetes)");
+            if (it == hw.end()) return fail ("No hi ha cap targeta a l'ordinador que es digui \"" + name + "\" (mira-les amb: clmxarxa targetes)");
             if (c.card (it->uid) != nullptr) return fail ("Ja és a la xarxa");
-            c.cards.push_back ({ it->uid, it->name, std::min (it->inputs, kChannels), std::min (it->outputs, kChannels) });
+            // (els canals que no se saben, tots: el servei hi deixa els que té quan l'obre)
+            c.cards.push_back ({ it->uid, it->name, it->inputs < 0 ? kChannels : std::min (it->inputs, kChannels),
+                                 it->outputs < 0 ? kChannels : std::min (it->outputs, kChannels) });
         }
     }
     else if (cmd == "mestra" && argc == 3)
@@ -494,7 +651,7 @@ int main (int argc, char** argv)
                      "  clmxarxa                                    l'estat\n"
                      "  clmxarxa ruta ORIGEN:CANAL DESTÍ [N]        DESTÍ: una entrada de %s (5), TARGETA:SORTIDA o PROGRAMA:ENTRADA\n"
                      "  clmxarxa desconnecta DESTÍ [N]\n"
-                     "  clmxarxa targetes                           les targetes del Mac\n"
+                     "  clmxarxa targetes                           les targetes de l'ordinador\n"
                      "  clmxarxa targeta afegeix|treu NOM           una targeta a la xarxa (o fora)\n"
                      "  clmxarxa mestra NOM|intern                  el rellotge de la xarxa\n"
                      "  clmxarxa entrades PROGRAMA si|no            el seu dispositiu (\"CLM · NOM\": entrades pròpies)\n"
@@ -511,4 +668,32 @@ int main (int argc, char** argv)
     wait (0.1);
     if (load (c, s)) print (c, s);
     return 0;
+}
+
+int main (int argc, char** argv)
+{
+#if defined (_WIN32)
+    (void) argc;
+    (void) argv;
+    // (la consola, en UTF-8; i els arguments, també: els de main vénen en la pàgina de codis del sistema)
+    SetConsoleOutputCP (CP_UTF8);
+    int n = 0;
+    LPWSTR* w = CommandLineToArgvW (GetCommandLineW(), &n);
+    std::vector<std::string> args;
+    for (int i = 0; i < n; ++i)
+    {
+        const int len = WideCharToMultiByte (CP_UTF8, 0, w[i], -1, nullptr, 0, nullptr, nullptr);
+        std::string a ((size_t) std::max (len, 1), '\0');
+        WideCharToMultiByte (CP_UTF8, 0, w[i], -1, a.data(), len, nullptr, nullptr);
+        a.resize (std::strlen (a.c_str()));
+        args.push_back (a);
+    }
+    LocalFree (w);
+    std::vector<char*> ptrs;
+    for (auto& a : args) ptrs.push_back (a.data());
+    ptrs.push_back (nullptr);
+    return run ((int) args.size(), ptrs.data());
+#else
+    return run (argc, argv);
+#endif
 }

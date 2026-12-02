@@ -8,6 +8,7 @@
 #include "MotorSession.h"
 #include "MotorServer.h"
 #include "MotorPanels.h"
+#include "Natiu.h"
 #include "PluginScan.h"
 #include "PluginBrowser.h"                          // (latui: la latència en text)
 #include "CpuMeter.h"
@@ -40,15 +41,20 @@ CpuSource statusCpu (motor::Server& sv)
     return c;
 }
 
-// L'app del control (al costat d'aquesta, o a Aplicacions)
+// L'app del control (al costat d'aquesta, o a Aplicacions; a Windows, l'.exe del costat)
 juce::File controlApp()
 {
     const juce::File me = juce::File::getSpecialLocation (juce::File::currentApplicationFile);
+   #if JUCE_WINDOWS
+    const juce::File f = me.getSiblingFile ("Console Lab Mixer.exe");
+    return f.existsAsFile() ? f : juce::File();
+   #else
     for (const auto& f : { me.getSiblingFile ("Console Lab Mixer.app"),
                            me.getParentDirectory().getParentDirectory().getChildFile ("ConsoleLabMixer_artefacts").getChildFile (me.getParentDirectory().getFileName()).getChildFile ("Console Lab Mixer.app"),
                            juce::File ("/Applications/Console Lab Mixer.app") })
         if (f.exists()) return f;
     return {};
+   #endif
 }
 
 // ============================================================================================================
@@ -216,6 +222,8 @@ public:
         server->onQuit = [this] { systemRequestedQuit(); };
         window = std::make_unique<Window> (*ses, *server, [this] (const juce::String& p) { showPanel (p); });
         if (! hidden) showWindow();
+        // (engegat amagat pel control: un clic a la icona del Dock, o obrir-lo des del Finder, fa veure la finestra)
+        natiu::onReopen ([this] { showWindow(); });
         if (! server->listening())
             juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("Console Lab Mixer Motor"),
                                                     U ("No es pot escoltar al port ") + juce::String (clink::kPort) + U (": potser ja hi ha un altre motor obert en aquest Mac."));

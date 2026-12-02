@@ -3,7 +3,8 @@
 // les sortides de les targetes), els noms dels programes, les targetes de la xarxa (i la font de rellotge de cada una),
 // el rellotge de la xarxa (l'intern o una targeta, la mestra) i la freqüència. Llegeix i escriu la configuració del driver (XarxaClient.h) i se n'assabenta quan canvia (l'avisen el
 // driver i un temporitzador, per a l'estat dels programes i del servei). És l'app que obre "Configura..." a
-// Configuració d'Àudio MIDI.
+// Configuració d'Àudio MIDI. A Windows, la memòria compartida de la xarxa (només el temporitzador), i l'obre el tauler
+// de l'ASIO CLM.
 //   --shot fitxer.png [amplada alçada]    una captura amb una xarxa d'exemple (sense el driver) i surt
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "Matrix.h"
@@ -49,7 +50,7 @@ public:
         };
         addAndMakeVisible (clock);
         for (int n : { 8, 16, 32, 64 }) chans.addItem (juce::String (n), n);
-        chans.setSelectedId (16, juce::dontSendNotification);
+        chans.setSelectedId (xarxa::kChannels, juce::dontSendNotification);
         chans.onChange = [this] { matrix.setChannelsShown (chans.getSelectedId()); };
         addAndMakeVisible (chans);
         cards.setButtonText (U ("Targetes…"));
@@ -69,7 +70,7 @@ public:
         {
             model.load();
             listen (true);
-            startTimer (1000);
+            startTimer (kPoll);
         }
         update();
         setSize (1240, 720);
@@ -109,7 +110,12 @@ private:
     juce::ComboBox rate, clock, chans;
     juce::String clockItems;                        // (les de la llista del rellotge, per refer-la només si canvien)
     juce::TextButton cards;
+   #if JUCE_MAC
+    static constexpr int kPoll = 1000;              // (els canvis, els avisa el driver)
     AudioObjectID listening = kAudioObjectUnknown;
+   #else
+    static constexpr int kPoll = 300;
+   #endif
 
     int rateIndex() const
     {
@@ -136,7 +142,11 @@ private:
         if (! model.config.master.empty() && model.state.clock.empty() && ! demo) text << U (" · el rellotge encara és l'intern (esperant la targeta)");
         if (! model.config.cards.empty() && ! model.serviceAlive() && ! demo) text << U (" · el servei de les targetes no és engegat");
         bool bad = ! model.driver && ! demo;
+       #if JUCE_WINDOWS
+        if (bad) text = U ("L'ASIO de la xarxa (CLM) no hi és: instal·la'l (tools\\instal_xarxa.ps1, com a administrador)");
+       #else
         if (bad) text = U ("El driver de la xarxa no hi és: instal·la'l (tools/instal_xarxa.sh)");
+       #endif
         else if (! model.config.cards.empty() && ! model.serviceAlive() && ! demo) bad = true;
         status.setText (text, juce::dontSendNotification);
         status.setColour (juce::Label::textColourId, bad ? m32ui::mute : m32ui::dimText);
@@ -145,7 +155,11 @@ private:
     // El rellotge de la xarxa: l'intern o una de les targetes de la xarxa (la mestra)
     void updateClock()
     {
+       #if JUCE_WINDOWS
+        juce::StringArray names { U ("Intern (el de l'ordinador)") };
+       #else
         juce::StringArray names { U ("Intern (el del Mac)") };
+       #endif
         for (const auto& k : model.config.cards) names.add (S (k.name));
         if (const auto key = names.joinIntoString ("\n"); key != clockItems)
         {
@@ -160,9 +174,13 @@ private:
     }
     void timerCallback() override
     {
+       #if JUCE_MAC
         if (listening == kAudioObjectUnknown) listen (true);       // (el driver s'acaba d'instal·lar)
+       #endif
         if (model.load()) update();
     }
+
+   #if JUCE_MAC
 
     // El driver avisa quan canvia la configuració o l'estat (des d'un fil seu: es torna a llegir al de missatges)
     static OSStatus changed (AudioObjectID, UInt32, const AudioObjectPropertyAddress*, void* self)
@@ -186,6 +204,9 @@ private:
             listening = kAudioObjectUnknown;
         }
     }
+   #else
+    void listen (bool) {}
+   #endif
 
     // Les targetes: quines són a la xarxa (de les del Mac) i la font de rellotge de cada una (la seva: interna, word
     // clock, ADAT...; com a Configuració d'Àudio MIDI), si en tenen per triar
@@ -204,13 +225,18 @@ private:
             return [this, f] { auto c = model.config; f (c); apply (c); };
         };
         m.addSectionHeader (U ("Les targetes a la xarxa"));
+       #if JUCE_WINDOWS
+        if (hw.empty() && ! demo) m.addItem (-1, U ("(les diu el servei de les targetes, i no és engegat)"), false);
+       #endif
         for (const auto& h : hw)
         {
             const bool in = model.config.card (h.uid) != nullptr;
-            const juce::String what = S (h.name) + "  (" + juce::String (h.inputs) + " in, " + juce::String (h.outputs) + " out)";
+            // (-1 canals: un ASIO que el servei encara no ha obert; s'hi posen tots, i el servei hi deixa els que té)
+            const juce::String what = S (h.name) + (h.inputs < 0 ? U ("  (ASIO)") : "  (" + juce::String (h.inputs) + " in, " + juce::String (h.outputs) + " out)");
             add (m, what, in, change ([h, in] (xarxa::Config& c) {
                 if (in) c.removeCard (h.uid);
-                else c.cards.push_back ({ h.uid, h.name, std::min (h.inputs, xarxa::kChannels), std::min (h.outputs, xarxa::kChannels) });
+                else c.cards.push_back ({ h.uid, h.name, h.inputs < 0 ? xarxa::kChannels : std::min (h.inputs, xarxa::kChannels),
+                                         h.outputs < 0 ? xarxa::kChannels : std::min (h.outputs, xarxa::kChannels) });
             }));
         }
         for (const auto& k : model.config.cards)

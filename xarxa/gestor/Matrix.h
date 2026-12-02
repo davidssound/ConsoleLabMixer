@@ -1,8 +1,8 @@
 // Matrix.h - La matriu del gestor de la xarxa (com la del Dante Controller): les fonts a dalt (les sortides de cada
 // programa i les entrades de cada targeta) i les destinacions a l'esquerra (les entrades de CLM, les dels programes que
 // tenen dispositiu propi i les sortides de cada targeta), totes en grups que es poden plegar. Un clic en una casella
-// connecta aquella font a aquella destinació (o la desconnecta, si ja hi era); amb majúscules, en diagonal des de
-// l'últim clic. Una font plegada ensenya, a cada destinació, quin canal del grup hi arriba; una destinació plegada, a
+// connecta aquella font a aquella destinació (o la desconnecta, si ja hi era); amb majúscules, tota la diagonal des
+// d'aquí fins al final (fins a l'últim canal que es veu). Una font plegada ensenya, a cada destinació, quin canal del grup hi arriba; una destinació plegada, a
 // cada canal de font, a quina entrada (o sortida) del grup va. El model (Model) és la configuració i l'estat del driver
 // (i del servei); la matriu només el llegeix i en demana canvis (onChange).
 #pragma once
@@ -33,7 +33,7 @@ struct Model
         xarxa::Config c;
         xarxa::State s;
         xarxa::ServiceState v;
-        const bool d = xarxa::client::driver() != kAudioObjectUnknown && xarxa::client::getConfig (c) && xarxa::client::getState (s);
+        const bool d = xarxa::client::available() && xarxa::client::getConfig (c) && xarxa::client::getState (s);
         if (d) xarxa::client::getService (v);
         const bool alive = serviceAlive();
         const bool changed = d != driver || ! same (c, config) || ! same (s, state) || ! same (v, service);
@@ -42,7 +42,7 @@ struct Model
         return changed || alive != serviceAlive();
     }
     // El servei escriu el seu estat cada segon: si fa més de 3 s, no hi és
-    bool serviceAlive() const { return service.time > 0 && CFAbsoluteTimeGetCurrent() - service.time < 3.0; }
+    bool serviceAlive() const { return service.time > 0 && xarxa::client::now() - service.time < 3.0; }
     const xarxa::CardState* cardState (const std::string& uid) const
     {
         if (! serviceAlive()) return nullptr;
@@ -360,28 +360,22 @@ public:
         if (row.in == kFold) { toggleDest (row.rx); return; }    // (un grup plegat: el desplega)
         if (col.ch < 0) { toggle (col.id); return; }
         auto cfg = model.config;
-        if (e.mods.isShiftDown() && anchorIn >= 0 && anchorId == col.id && anchorRx == row.rx)
+        const xarxa::Route* src = cfg.source (row.in, row.rx);
+        const bool on = src != nullptr && src->tx == col.id && src->txCh == col.ch;
+        if (e.mods.isShiftDown())
         {
-            // En diagonal des de l'últim clic: destinacions seguides, canals seguits
-            const int dir = row.in >= anchorIn ? 1 : -1, n = cfg.destChannels (row.rx);
-            for (int k = 0; ; ++k)
+            // Amb majúscules, tota la diagonal des d'aquí fins al final (fins a l'últim canal que es veu de la font o
+            // l'última destinació del grup): la connecta, o la desconnecta si aquesta casella ja hi era
+            const int n = cfg.destChannels (row.rx), m = std::min (shown, col.channels);
+            for (int k = 0; row.in + k < n && col.ch + k < m; ++k)
             {
-                const int in = anchorIn + k * dir, ch = anchorCh + k * dir;
-                if (in < 0 || in >= n || ch < 0 || ch >= col.channels) break;
-                cfg.connect (col.id, ch, in, row.rx);
-                if (in == row.in) break;
+                const int in = row.in + k, ch = col.ch + k;
+                if (! on) cfg.connect (col.id, ch, in, row.rx);
+                else if (const auto* s = cfg.source (in, row.rx); s != nullptr && s->tx == col.id && s->txCh == ch) cfg.disconnect (in, row.rx);
             }
         }
-        else
-        {
-            const xarxa::Route* src = cfg.source (row.in, row.rx);
-            if (src != nullptr && src->tx == col.id && src->txCh == col.ch) cfg.disconnect (row.in, row.rx);
-            else cfg.connect (col.id, col.ch, row.in, row.rx);
-            anchorIn = row.in;
-            anchorRx = row.rx;
-            anchorCh = col.ch;
-            anchorId = col.id;
-        }
+        else if (on) cfg.disconnect (row.in, row.rx);
+        else cfg.connect (col.id, col.ch, row.in, row.rx);
         if (onChange) onChange (cfg);
     }
 
@@ -394,15 +388,13 @@ private:
     struct Row { std::string rx; int in; juce::String label, group; Model::Status status; int y, h; };
 
     Model& model;
-    int shown = 16;
+    int shown = xarxa::kChannels;               // (els canals que es veuen de cada font)
     std::set<std::string> folded;               // les fonts plegades
     std::set<std::string> destFolded;           // les destinacions plegades (pel seu rx: "", les entrades de CLM)
     std::vector<Group> groups;
     std::vector<Col> cols;
     std::vector<Row> rows;
     int contentW = 0, contentH = 0, scrollX = 0, scrollY = 0, hoverCol = -1, hoverRow = -1;
-    int anchorIn = -1, anchorCh = 0;
-    std::string anchorId, anchorRx;
     juce::ScrollBar hbar { false }, vbar { true };
 
     juce::Rectangle<int> cellArea() const { return { kRowHeadW, kHeadH, getWidth() - kRowHeadW - kBar, getHeight() - kHeadH - kBar }; }
@@ -561,8 +553,13 @@ private:
         {
             m.addSeparator();
             const bool own = model.config.hasDevice (id);
+           #if JUCE_WINDOWS
+            m.addItem (6, own ? U ("Treu-li les entrades pròpies (tornarà a rebre les de CLM)")
+                              : U ("Dona-li entrades pròpies (a l'ASIO CLM, en lloc de les de tothom)"));
+           #else
             m.addItem (6, own ? U ("Treu-li les entrades pròpies (el dispositiu «") + S (model.config.deviceName (id)) + U ("»)")
                               : U ("Dona-li entrades pròpies (un dispositiu «CLM · ") + model.name (id) + U ("»)"));
+           #endif
         }
         m.addSeparator();
         m.addItem (4, U ("Desconnecta-ho tot"));
@@ -602,7 +599,11 @@ private:
         if (! rx.empty() && ! xarxa::isCard (rx))
         {
             m.addSeparator();
+           #if JUCE_WINDOWS
+            m.addItem (3, U ("Treu-li les entrades pròpies (tornarà a rebre les de CLM)"));
+           #else
             m.addItem (3, U ("Treu-li les entrades pròpies (el dispositiu «") + S (model.config.deviceName (rx)) + U ("»)"));
+           #endif
         }
         m.showMenuAsync (juce::PopupMenu::Options(), [this, rx, in] (int r) {
             if (r == 4) { toggleDest (rx); return; }

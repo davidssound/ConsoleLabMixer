@@ -276,6 +276,7 @@ struct Service
                 std::string err;
                 b = start (k, dev, inBase, outBase, master, err);
                 cs.error = err;
+                if (! err.empty() && (status.count (k.uid) == 0 || status[k.uid].error != err)) log ("targeta " + k.name + ": " + err);
             }
             cs.running = b != nullptr;
             st[k.uid] = cs;
@@ -292,7 +293,11 @@ struct Service
 
     Bridge* start (const Card& k, AudioObjectID dev, int inBase, int outBase, bool master, std::string& err)
     {
-        if (! startHidden()) { err = "no trobo el dispositiu CLM Targetes (el driver)"; return nullptr; }
+        // (el dispositiu amagat, ja a la freqüència nova: si l'amfitrió encara l'està reconfigurant, engegar-lo s'encalla)
+        const AudioObjectID h = client::deviceByUid (kCardDeviceUid);
+        if (h == kAudioObjectUnknown) { err = "no trobo el dispositiu CLM Targetes (el driver)"; return nullptr; }
+        if (hiddenProc == nullptr && std::abs (deviceRate (h) - rate) > 0.5) { err = "el driver encara no és a " + std::to_string ((int) rate) + " Hz"; return nullptr; }
+        if (! startHidden()) { err = "no s'engega el dispositiu CLM Targetes (el driver)"; return nullptr; }
         int slot = -1;
         for (int s = 0; s < kMaxCards && slot < 0; ++s) if (gBridges[s].load() == nullptr) slot = s;
         if (slot < 0) { err = "massa targetes"; return nullptr; }

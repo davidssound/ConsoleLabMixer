@@ -5,6 +5,7 @@
 //   'J'  un objecte JSON: { "t": "...", ... }  (vegeu el protocol a MotorServer.h i ControlSession.h)
 //   'M'  els mesuradors (binari: vegeu Meters a MotorServer.h)
 //   'R'  l'espectre de l'RTA (binari)
+//   'V'  una imatge de la finestra d'un plugin (binari: PluginView.h)
 //
 // Pipe: una connexió. Enviar no espera mai: els blocs van a una cua que buida un fil seu (si la xarxa va lenta, un
 // bloc de mesuradors substitueix el que encara no havia sortit). El que arriba va a una altra cua, que l'amo buida al
@@ -25,7 +26,7 @@ inline constexpr const char* kService = "consolelab.mixer.motor";
 inline constexpr juce::uint32 kMagic = 0x434c4d31; // "CLM1"
 inline constexpr int kProto = 1;                    // la versió del protocol (el motor no accepta controls d'una altra)
 
-enum : char { Json = 'J', MetersMsg = 'M', RtaMsg = 'R' };
+enum : char { Json = 'J', MetersMsg = 'M', RtaMsg = 'R', ViewMsg = 'V' };
 
 inline juce::MemoryBlock pack (const wing::JValue& v)
 {
@@ -98,6 +99,9 @@ public:
 
     std::function<void()> onReceive;                 // (fil de missatges) hi ha blocs per llegir (next)
     std::function<void()> onUp, onDown;              // (fil de missatges) s'ha connectat, s'ha tallat
+    // (el fil de la xarxa, abans de la cua) true: ja està, no va a la cua. Es posa abans de connectar-se i no es toca més
+    // (el control: les imatges de les finestres dels plugins es descodifiquen aquí, fora del fil de missatges)
+    std::function<bool (Pipe&, const juce::MemoryBlock&)> onRaw;
     std::atomic<bool> up { false };
     std::atomic<int> queued { 0 };                   // blocs per enviar (per saber si la xarxa no arriba)
 
@@ -140,6 +144,7 @@ private:
     }
     void messageReceived (const juce::MemoryBlock& b) override
     {
+        if (onRaw && onRaw (*this, b)) return;
         { const std::lock_guard<std::mutex> l (inMutex); in.push_back (b); inCv.notify_all(); }
         flags |= Got; triggerAsyncUpdate();
     }
