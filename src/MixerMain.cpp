@@ -3948,7 +3948,8 @@ private:
         juce::Component* row = r.type.get();                // (la fila es troba per la seva combo: l'índex canvia en moure-la)
         r.up->onClick = [this, row] { move (row, -1); };
         r.down->onClick = [this, row] { move (row, +1); };
-        r.del->onClick = [this, row] { juce::MessageManager::callAsync ([sp = SafePointer<StripListDialog> (this), row] { if (sp != nullptr) sp->remove (row); }); };
+        // (el SafePointer, fet aquí: MSVC, dins una lambda que captura this, en una altra lambda pren this per la de fora)
+        r.del->onClick = [sp = SafePointer<StripListDialog> (this), row] { juce::MessageManager::callAsync ([sp, row] { if (sp != nullptr) sp->remove (row); }); };
         for (juce::Component* c : { (juce::Component*) r.type.get(), (juce::Component*) r.count.get(), (juce::Component*) r.names.get(),
                                     (juce::Component*) r.up.get(), (juce::Component*) r.down.get(), (juce::Component*) r.del.get() })
             addAndMakeVisible (c);
@@ -4031,19 +4032,30 @@ private:
 // ============================================================================================================
 // ============================================================================================================
 // La pantalla de càrrega: en engegar (mentre s'obre la targeta i els plugins del xou) i en obrir un xou. Una finestra
-// sense vores, al davant i modal (mentrestant no es pot tocar res).
+// sense vores, al davant i modal (mentrestant no es pot tocar res). Si no troba el motor, al cap d'una estona hi surten
+// els que es poden triar (setChoices): aquest Mac, els de la xarxa i una adreça.
 // ============================================================================================================
 class LoadingScreen : public juce::Component, private juce::Timer
 {
 public:
+    struct Choice { juce::String label, host; int port; bool now; };     // (now: el que s'està provant)
+
     LoadingScreen()
     {
+        setLookAndFeel (&laf);
         icon = juce::ImageCache::getFromMemory (BinaryData::icona_png, BinaryData::icona_pngSize);
         setOpaque (false);
-        setSize (600, 240);
+        setSize (kW, kH);
         setAlwaysOnTop (true);
+        hostEd.setTextToShowWhenEmpty (U ("una adreça (IP o nom)"), dimText);
+        portEd.setTextToShowWhenEmpty (U ("port"), dimText);
+        portEd.setInputRestrictions (5, "0123456789");
+        for (auto* e : { &hostEd, &portEd }) { e->setFont (font (13.0f)); e->onReturnKey = [this] { typed(); }; addChildComponent (*e); }
+        goBtn.setButtonText (U ("CONNECTA"));
+        goBtn.onClick = [this] { typed(); };
+        addChildComponent (goBtn);
     }
-    ~LoadingScreen() override { if (isCurrentlyModal()) exitModalState (0); }
+    ~LoadingScreen() override { if (isCurrentlyModal()) exitModalState (0); setLookAndFeel (nullptr); }
     // centrada a sobre de la finestra (o de la pantalla, si no se'n veu cap)
     void show (const juce::Component* over)
     {
@@ -4062,6 +4074,61 @@ public:
         t = title; st = status; dt = detail; pr = progress;
         repaint();
     }
+    // Sense motor: un botó per a cada un que es pot triar i, a sota, una adreça a mà (host i port: els d'ara, per
+    // corregir-los). pick: l'adreça i el port triats. (Es pot cridar sovint: només es refà si la llista canvia, i el
+    // que s'escriu no es toca.)
+    void setChoices (const std::vector<Choice>& list, const juce::String& host, int port, std::function<void (const juce::String&, int)> pick)
+    {
+        onPick = std::move (pick);
+        juce::String sig;
+        for (const auto& c : list) sig << c.label << "|" << c.host << ":" << c.port << (c.now ? "*" : "") << "\n";
+        if (choosing && sig == choiceSig) return;
+        choiceSig = sig;
+        if (! choosing)
+        {
+            hostEd.setText (host, false);
+            portEd.setText (juce::String (port), false);
+        }
+        choosing = true;
+        buttons.clear();
+        for (const auto& c : list)
+        {
+            if ((int) buttons.size() >= kMaxChoices) break;
+            auto b = std::make_unique<juce::TextButton> (c.label + (c.now ? U ("   ·   ho estic provant") : juce::String()));
+            b->setColour (juce::TextButton::buttonColourId, c.now ? panel : wingAccent.withAlpha (0.28f));
+            b->setColour (juce::TextButton::textColourOffId, c.now ? dimText : text);
+            b->setTooltip (c.host + ":" + juce::String (c.port));
+            b->onClick = [this, h = c.host, pt = c.port] { picked (h, pt); };
+            addAndMakeVisible (*b);
+            buttons.push_back (std::move (b));
+        }
+        for (auto* c : std::initializer_list<juce::Component*> { &hostEd, &portEd, &goBtn }) c->setVisible (true);
+        resize (kChooseTop + (int) buttons.size() * kRowH + kRowH + 14 + 22);
+    }
+    void clearChoices()
+    {
+        if (! choosing) return;
+        choosing = false;
+        choiceSig.clear();
+        buttons.clear();
+        for (auto* c : std::initializer_list<juce::Component*> { &hostEd, &portEd, &goBtn }) c->setVisible (false);
+        resize (kH);
+    }
+    bool isChoosing() const { return choosing; }
+
+    void resized() override
+    {
+        if (! choosing) return;
+        auto r = juce::Rectangle<int> (kX, kChooseTop, getWidth() - kX - 32, getHeight() - kChooseTop);
+        for (auto& b : buttons) { b->setBounds (r.removeFromTop (kRowH).withTrimmedBottom (4)); }
+        r.removeFromTop (14);
+        auto row = r.removeFromTop (kRowH).withTrimmedBottom (4);
+        goBtn.setBounds (row.removeFromRight (96));
+        row.removeFromRight (6);
+        portEd.setBounds (row.removeFromRight (64));
+        row.removeFromRight (6);
+        hostEd.setBounds (row);
+    }
 
     void paint (juce::Graphics& g) override
     {
@@ -4070,7 +4137,7 @@ public:
         g.setColour (panelEdge); g.drawRoundedRectangle (r, 14.0f, 1.0f);
         g.drawImage (icon, juce::Rectangle<float> (24.0f, 28.0f, 184.0f, 184.0f), juce::RectanglePlacement::centred);
 
-        const int x = 226, w = getWidth() - x - 32;
+        const int x = kX, w = getWidth() - x - 32;
         g.setColour (wingAccent); g.setFont (font (24.0f, true));
         g.drawText ("CONSOLE LAB MIXER", x, 38, w, 30, juce::Justification::centredLeft);
         g.setColour (dimText); g.setFont (font (11.0f));
@@ -4078,27 +4145,60 @@ public:
         g.setColour (text); g.setFont (font (16.0f, true));
         g.drawFittedText (t, x, 98, w, 22, juce::Justification::centredLeft, 1);
         g.setColour (dimText); g.setFont (font (12.0f));
-        g.drawText (st, x, 132, w, 18, juce::Justification::centredLeft);
+        g.drawFittedText (st, x, choosing ? 124 : 132, w, 18, juce::Justification::centredLeft, 1);
 
-        const juce::Rectangle<float> bar ((float) x, 158.0f, (float) w, 6.0f);
-        g.setColour (graphBg); g.fillRoundedRectangle (bar, 3.0f);
+        const auto bar = barArea();
+        g.setColour (graphBg); g.fillRoundedRectangle (bar, bar.getHeight() * 0.5f);
         g.setColour (wingAccent);
         if (pr >= 0.0) g.fillRoundedRectangle (bar.withWidth (std::max (6.0f, bar.getWidth() * (float) std::min (1.0, pr))), 3.0f);
         else
         {
             const float seg = bar.getWidth() * 0.25f, pos = (float) (0.5 - 0.5 * std::cos (phase)) * (bar.getWidth() - seg);
-            g.fillRoundedRectangle (bar.withX (bar.getX() + pos).withWidth (seg), 3.0f);
+            g.fillRoundedRectangle (bar.withX (bar.getX() + pos).withWidth (seg), bar.getHeight() * 0.5f);
         }
         g.setColour (dimText); g.setFont (font (11.0f));
-        g.drawFittedText (dt, x, 172, w, 18, juce::Justification::centredLeft, 1);
+        g.drawFittedText (dt, x, choosing ? 156 : 172, w, 18, juce::Justification::centredLeft, 1);
     }
 
 private:
-    void timerCallback() override { if (pr < 0.0) { phase += 0.12; repaint(); } }
+    static constexpr int kW = 600, kH = 240, kX = 226, kChooseTop = 182, kRowH = 30, kMaxChoices = 8;
+    juce::Rectangle<float> barArea() const
+    {
+        return choosing ? juce::Rectangle<float> ((float) kX, 148.0f, (float) (getWidth() - kX - 32), 4.0f)
+                        : juce::Rectangle<float> ((float) kX, 158.0f, (float) (getWidth() - kX - 32), 6.0f);
+    }
+    void timerCallback() override { if (pr < 0.0) { phase += 0.12; repaint (barArea().toNearestInt().expanded (1)); } }
+    // (la mida nova, amb el mateix centre)
+    void resize (int h)
+    {
+        if (h == getHeight()) { resized(); repaint(); return; }
+        const auto c = getBounds().getCentre();
+        setSize (kW, h);
+        if (isOnDesktop()) setCentrePosition (c);
+        repaint();
+    }
+    void typed()
+    {
+        const auto h = hostEd.getText().trim();
+        const int pt = portEd.getText().getIntValue();
+        if (h.isNotEmpty()) picked (h, pt > 0 ? pt : clink::kPort);
+    }
+    // (després: triar-ne un refà els botons, i el clic ve d'un d'ells)
+    void picked (const juce::String& h, int pt)
+    {
+        juce::MessageManager::callAsync ([sp = SafePointer<LoadingScreen> (this), h, pt] { if (sp != nullptr && sp->onPick) sp->onPick (h, pt); });
+    }
 
+    m32ui::LookAndFeel laf;
     juce::Image icon;
     juce::String t, st, dt;
     double pr = -1.0, phase = 0.0;
+    bool choosing = false;
+    juce::String choiceSig;
+    std::vector<std::unique_ptr<juce::TextButton>> buttons;
+    juce::TextEditor hostEd, portEd;
+    juce::TextButton goBtn;
+    std::function<void (const juce::String&, int)> onPick;
 };
 
 // Un motor dins d'aquesta app, per a les captures i les proves: el motor (sense targeta), el seu servidor (en un port
@@ -4162,6 +4262,7 @@ public:
     void startSession()
     {
         ses = std::make_unique<Session>();
+        waitTimer.f = [this] { updateWaiting(); };
         ses->openScenes = [this] { openScenes(); };
         ses->onLoad = [this] { updateLoading(); };
         ses->onConnection = [this] { connectionChanged(); };
@@ -4185,16 +4286,54 @@ public:
         if (ses == nullptr) return;
         menuItemsChanged();
         if (window != nullptr) window->setName (U ("Console Lab Mixer") + (ses->connected() ? U ("  ·  motor: ") + ses->motorName() : juce::String()));
-        if (ses->connected()) { updateLoading (true); return; }
+        if (ses->connected())
+        {
+            waitTimer.stopTimer();
+            if (loading != nullptr) loading->clearChoices();
+            updateLoading (true);
+            return;
+        }
         ++loadingGen;
         if (loading == nullptr) { loading = std::make_unique<LoadingScreen>(); loadingSince = juce::Time::getMillisecondCounterHiRes(); }
-        loading->set (starting ? U ("Console Lab Mixer") : U ("Sense motor"),
-                      ses->isLocalMotor() ? U ("Esperant el motor d'aquest Mac...") : U ("Connectant amb el motor de ") + ses->host() + "...",
-                      ses->lastError + U ("   ·   Motor → Connecta't a un altre motor"), -1.0);
+        updateWaiting();
         if (! loading->isShowing()) loading->show (window != nullptr && window->isVisible() ? window.get() : nullptr);
+        if (! waitTimer.isTimerRunning()) waitTimer.startTimer (500);
+    }
+    // Sense motor: la pantalla d'espera. Al cap d'una estona (kWaitMs; el d'aquest Mac, que pot estar engegant-se, més),
+    // hi surten els motors que es poden triar. Mentrestant, el d'ara es continua provant: si arriba, s'hi connecta.
+    static constexpr double kWaitMs = 10000.0, kWaitLocalMs = 20000.0;
+    void updateWaiting()
+    {
+        if (ses == nullptr || ses->connected() || loading == nullptr) { waitTimer.stopTimer(); return; }
+        Session& s = *ses;
+        const bool local = s.isLocalMotor();
+        if (s.tryingMs() < (local ? kWaitLocalMs : kWaitMs))
+        {
+            loading->clearChoices();
+            loading->set (starting ? U ("Console Lab Mixer") : U ("Sense motor"),
+                          local ? U ("Esperant el motor d'aquest Mac...") : U ("Connectant amb el motor de ") + s.host() + "...",
+                          s.lastError.isNotEmpty() ? s.lastError : juce::String(), -1.0);
+            return;
+        }
+        std::vector<LoadingScreen::Choice> list;
+        list.push_back ({ U ("Aquest Mac"), "127.0.0.1", clink::kPort, local });
+        for (const auto& f : s.found())
+            list.push_back ({ f.name + U ("   —   ") + f.host, f.host, f.port, ! local && f.host == s.host() && f.port == s.port() });
+        loading->set (local ? U ("No trobo el motor d'aquest Mac") : U ("No trobo el motor de ") + s.host(),
+                      s.lastError.isNotEmpty() ? s.lastError : U ("El motor no respon"),
+                      U ("Ho continuo provant. O tria'n un altre:"), -1.0);
+        loading->setChoices (list, local ? juce::String() : s.host(), s.port(), [this] (const juce::String& h, int pt)
+        {
+            if (ses == nullptr) return;
+            const bool here = h == "127.0.0.1" || h == "localhost";
+            ses->autoLaunch = here;                                         // (aquest Mac: si no hi és, l'engega)
+            ses->connectTo (h, pt);
+            updateWaiting();
+        });
     }
     void shutdown() override
     {
+        waitTimer.stopTimer();
         loading = nullptr;
        #if JUCE_MAC
         juce::MenuBarModel::setMacMainMenu (nullptr);
@@ -4492,7 +4631,7 @@ public:
             case 60: s.autoLaunch = true; s.connectTo ("127.0.0.1"); break;
             case 59:
             {
-                auto* w = new juce::AlertWindow (U ("Connecta't a un motor"), U ("L'adreça del Mac del motor (IP o nom), i el port si no és el ") + juce::String (clink::kPort) + ".",
+                auto* w = new juce::AlertWindow (U ("Connecta't a un motor"), U ("L'adreça de l'ordinador del motor: el nom (Nom.local) o la IP, com diu la finestra del motor; i el port si no és el ") + juce::String (clink::kPort) + ".",
                                                  juce::MessageBoxIconType::NoIcon);
                 w->addTextEditor ("host", s.isLocalMotor() ? juce::String() : s.host(), U ("Adreça:"));
                 w->addTextEditor ("port", juce::String (s.port()), U ("Port:"));
@@ -4521,6 +4660,8 @@ private:
     double loadingSince = 0.0;
     int loadingGen = 0;
     bool starting = false;                                                   // (en engegar: la finestra encara no es veu)
+    struct Every : juce::Timer { std::function<void()> f; void timerCallback() override { if (f) f(); } };
+    Every waitTimer;                                                         // (sense motor: updateWaiting)
     void updateLoading (bool justConnected = false)
     {
         if (ses == nullptr || ! ses->connected()) return;
@@ -4919,6 +5060,19 @@ private:
             juce::PNGImageFormat().writeImageToStream (ls.createComponentSnapshot (ls.getLocalBounds(), true, 2.0f), out);
         }
         {
+            LoadingScreen ls;                                             // sense motor: al cap d'una estona, triar-ne un altre
+            ls.set (U ("No trobo el motor de 192.168.1.40"), U ("No hi ha cap motor a 192.168.1.40:") + juce::String (clink::kPort),
+                    U ("Ho continuo provant. O tria'n un altre:"), -1.0);
+            ls.setChoices ({ { U ("Aquest Mac"), "127.0.0.1", clink::kPort, false },
+                             { U ("Motor FOH   —   192.168.1.40"), "192.168.1.40", clink::kPort, true },
+                             { U ("Motor Monitors   —   192.168.1.41"), "192.168.1.41", clink::kPort, false } },
+                           "192.168.1.40", clink::kPort, {});
+            juce::File f = dir.getChildFile ("mixer_sense_motor.png");
+            f.deleteFile();
+            juce::FileOutputStream out (f);
+            juce::PNGImageFormat().writeImageToStream (ls.createComponentSnapshot (ls.getLocalBounds(), true, 2.0f), out);
+        }
+        {
             PluginScanView sv (*lm.motor.rack, {});                       // (sense cercar: només l'aspecte)
             sv.setSize (820, 560);
             juce::File f = dir.getChildFile ("mixer_cerca_plugins.png");
@@ -5024,6 +5178,16 @@ private:
         for (int k = 0; k < 100 && lm.server.controls().size() > 1; ++k) juce::Thread::sleep (10);
         lm.sync();
         check (lm.server.controls().size() == 1 && a.controlsConnected == 1, U ("B se'n va: en queda un"));
+        {
+            // pel nom de l'ordinador a la xarxa (mDNS: "Nom.local"), com "Connecta't a un altre motor -> Una adreça..."
+            const juce::String name = clink::networkName();
+            auto n = std::make_unique<Session> (true);
+            check (name.isNotEmpty() && n->connectNow (name, lm.server.port(), [&] { lm.server.pump(); }) && n->isLocalMotor(),
+                   U ("un control es connecta pel nom de l'ordinador (") + name + U (") i sap que el motor és aquí"));
+            n = nullptr;
+            for (int k = 0; k < 100 && lm.server.controls().size() > 1; ++k) juce::Thread::sleep (10);
+            lm.sync();
+        }
 
         // ---- amb el bucle de missatges: C es connecta sol (connectTo), canvia un fader, el motor cau i torna
         linkC = std::make_unique<Session> (true);

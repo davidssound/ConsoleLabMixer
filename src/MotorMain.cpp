@@ -101,9 +101,7 @@ public:
         g.setFont (font (20.0f, true)); g.setColour (text);
         g.drawText (U ("Console Lab Mixer Motor"), r.removeFromTop (30), juce::Justification::centredLeft);
         r.removeFromTop (6);
-        juce::StringArray ips;
-        for (const auto& a : juce::IPAddress::getAllAddresses()) if (! a.isIPv6 && a.toString() != "127.0.0.1") ips.add (a.toString());
-        line (U ("ADREÇA"), server.listening() ? (ips.isEmpty() ? U ("aquest Mac") : ips.joinIntoString (", ")) + U ("   ·   port ") + juce::String (server.port())
+        line (U ("ADREÇA"), server.listening() ? (ips.isEmpty() ? U ("només aquest ordinador") : ips) + U ("   ·   port ") + juce::String (server.port())
                                                : U ("no pot escoltar al port ") + juce::String (clink::kPort) + U (" (ja hi ha un motor obert?)"),
               server.listening() ? text : meterClip);
         line ("XOU", ses.sceneName() + (ses.hasUnsaved() ? U ("  (canvis sense desar)") : juce::String()));
@@ -141,12 +139,26 @@ public:
     }
 
 private:
-    void timerCallback() override { repaint(); }
+    void timerCallback() override
+    {
+        if (--ipsTicks <= 0) { ipsTicks = 8; ips = addresses(); }       // (cada 2 s: un cable que es connecta, el nom que canvia)
+        repaint();
+    }
     Session& ses;
     motor::Server& server;
     m32ui::LookAndFeel laf;
     CpuMeter cpu;
     juce::TextButton cardsBtn, scanBtn, listBtn, controlBtn;
+    // On el troben els controls: el nom a la xarxa (mDNS: "Nom.local") i les IP
+    static juce::String addresses()
+    {
+        juce::StringArray a = clink::ownAddresses();
+        if (a.isEmpty()) return {};                                         // (sense xarxa: només aquest ordinador)
+        if (const auto n = clink::networkName(); n.isNotEmpty()) a.insert (0, n);
+        return a.joinIntoString (U ("   ·   "));
+    }
+    juce::String ips = addresses();
+    int ipsTicks = 8;
 };
 
 } // namespace

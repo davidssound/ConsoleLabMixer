@@ -336,7 +336,7 @@ private:
     // Un control d'aquest mateix Mac (les finestres que demana, al davant)
     static bool isLocal (const Peer& p)
     {
-        return p.ip == "127.0.0.1" || p.ip == "::1" || p.ip == "localhost" || p.ip == juce::IPAddress::getLocalAddress().toString();
+        return clink::isOwnAddress (p.ip);
     }
 
     // ---- La finestra compartida d'un plugin (PluginView.h) ---------------------------------------------------------

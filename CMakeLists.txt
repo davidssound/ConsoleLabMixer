@@ -52,13 +52,14 @@ function (clmixer_app target product bundle)
     if (WIN32)
         target_compile_definitions (${target} PRIVATE JUCE_ASIO=1)    # (JUCE 8 porta l'SDK d'ASIO)
         target_sources (${target} PRIVATE src/WinRealtime.cpp)       # (els fils de les tires: MMCSS)
-        target_link_libraries (${target} PRIVATE avrt)
+        target_sources (${target} PRIVATE src/WinAdreces.cpp)        # (les adreces i el nom a la xarxa: Link.h)
+        target_link_libraries (${target} PRIVATE avrt iphlpapi advapi32)
     endif()
     if (APPLE)
         # (portar una app al davant, les imatges de les finestres pròpies, el ratolí i el teclat: src/Natiu.h)
         target_sources (${target} PRIVATE src/Natiu.mm)
         set_source_files_properties (src/Natiu.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-O2")
-        target_link_libraries (${target} PRIVATE "-weak_framework ScreenCaptureKit")
+        target_link_libraries (${target} PRIVATE "-weak_framework ScreenCaptureKit" "-framework SystemConfiguration")
     endif()
     target_link_libraries (${target}
         PRIVATE
@@ -167,6 +168,7 @@ elseif (WIN32)
     target_compile_definitions (ConsoleLabXarxa PRIVATE _CRT_SECURE_NO_WARNINGS _USE_MATH_DEFINES)
     target_link_libraries (ConsoleLabXarxa PRIVATE ${CLMIXER_WIN_LIBS})
     set_target_properties (ConsoleLabXarxa PROPERTIES
+        PREFIX ""                                       # (MinGW hi posaria "lib": ConsoleLabXarxa.dll, com amb Visual Studio)
         RUNTIME_OUTPUT_DIRECTORY "${CLMIXER_OUT}"
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 

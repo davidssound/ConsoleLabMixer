@@ -30,7 +30,8 @@ El manual és README.md; el nucli, core/mixer/README.md. Aquí, només com treba
   correcció de deriva (`XarxaPont.h`), l'eina `clmxarxa`, el gestor (`gestor/`, la matriu; `--shot`) i el servei de les
   targetes (`servei/`). S'instal·la amb `tools/instal_xarxa.sh` (sudo: ho fa el David). A Windows és un ASIO: la xarxa
   a la memòria compartida (`XarxaComu.h`, provada a `xarxa_tests`) i `win/` (l'ASIO, el sistema, el client); el servei,
-  `servei/ServeiWin.cpp`; s'instal·la amb `tools\instal_xarxa.ps1`. Encara no s'ha compilat mai a Windows.
+  `servei/ServeiWin.cpp`; s'instal·la amb `tools\instal_xarxa.ps1`. Les apps encara no s'han compilat mai a Windows; la part sense JUCE
+  (l'ASIO, `clmxarxa`, les proves) es compila des del Mac amb MinGW (`tools/mingw-w64.cmake`; JUCE 8 no accepta MinGW).
 - `plugins/ltcgen/`: el plugin generador d'LTC (el so, `LtcWriter`, és a `core/mixer/Timecode.h`). Prova: `auval -v aufx Ltcg Dvsd`.
 - `tests/mixer_tests.cpp`; `tools/proq3/` (mesures de la Pro-Q 3).
 

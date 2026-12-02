@@ -16,7 +16,16 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <string>
+#include <vector>
 #include "mixer/Sync.h"
+
+#if JUCE_WINDOWS
+std::vector<std::string> winAdreces (bool all);         // (WinAdreces.cpp)
+std::string winNomXarxa();
+#elif JUCE_MAC
+std::string macNomXarxa();                              // (Natiu.mm)
+#endif
 
 namespace clink {
 
@@ -50,6 +59,44 @@ inline bool unpack (const juce::MemoryBlock& b, wing::JValue& v)
     return mixer::sync::read (std::string (static_cast<const char*> (b.getData()) + 1, b.getSize() - 1), v);
 }
 inline std::string typeOf (const wing::JValue& v) { const wing::JValue* t = v.child ("t"); return t != nullptr ? t->str() : std::string(); }
+
+// ---- Les adreces d'aquest ordinador -------------------------------------------------------------------------------
+// Les IPv4 per on el troben els controls (sense 127.0.0.1). all: totes les connectades (per saber si una adreça és
+// d'aquí); si no, les que es mostren (a Windows, si n'hi ha de targetes de xarxa de debò, només aquestes). JUCE, a
+// Windows, hi barreja les de multidifusió (224.0.0.1, 239.255.255.250...) i les que no estan connectades: WinAdreces.cpp.
+inline juce::StringArray ownAddresses (bool all = false)
+{
+    juce::StringArray ips;
+   #if JUCE_WINDOWS
+    for (const auto& s : winAdreces (all)) ips.addIfNotAlreadyThere (juce::String (s));
+   #else
+    juce::ignoreUnused (all);
+    for (const auto& a : juce::IPAddress::getAllAddresses())
+        if (! a.isIPv6 && ! a.isNull() && a.address[0] != 127 && a.address[0] < 224) ips.addIfNotAlreadyThere (a.toString());
+   #endif
+    return ips;
+}
+// El nom d'aquest ordinador a la xarxa local (mDNS): "Nom.local" (buit: no en té). El Mac l'anuncia sempre (Bonjour: el
+// "nom local" de Compartir); Windows 10 i 11, el servei Client DNS (el nom de l'equip), si la xarxa no és pública o el
+// tallafoc deixa passar "mDNS (UDP-In)". Els controls s'hi poden connectar pel nom ("Una adreça...").
+inline juce::String networkName()
+{
+   #if JUCE_WINDOWS
+    const juce::String n = juce::String::fromUTF8 (winNomXarxa().c_str());
+   #elif JUCE_MAC
+    const juce::String n = juce::String::fromUTF8 (macNomXarxa().c_str());
+   #else
+    const juce::String n = juce::SystemStats::getComputerName();
+   #endif
+    return n.isEmpty() ? juce::String() : n + ".local";
+}
+// Una adreça (IP o nom) d'aquest mateix ordinador
+inline bool isOwnAddress (const juce::String& ip)
+{
+    if (ip == "127.0.0.1" || ip == "::1" || ip.equalsIgnoreCase ("localhost")) return true;
+    if (ip.endsWithIgnoreCase (".local")) return ip.equalsIgnoreCase (networkName());
+    return ownAddresses (true).contains (ip);
+}
 
 // ---- Una connexió --------------------------------------------------------------------------------------------------
 class Pipe : public juce::InterprocessConnection, private juce::AsyncUpdater

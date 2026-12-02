@@ -12,14 +12,17 @@ xarxa (vegeu "Motor i controls").
 
 - **Console Lab Mixer Motor** fa el so: el xou, la targeta (o les targetes), els plugins i els efectes, el MIDI i el
   timecode, la gravació, les escenes i el desfer. Desa el xou sol (cada ~10 s si hi ha canvis) i, en tornar a engegar,
-  hi torna. La seva finestra diu l'adreça (IP i port), el xou, la targeta, la latència, la CPU, els plugins que carrega
+  hi torna. La seva finestra diu l'adreça: el nom de l'ordinador a la xarxa (mDNS: `Nom.local`), les IP de les connexions
+  de xarxa connectades (a Windows, si n'hi ha de targetes de xarxa de debò, no les de les màquines virtuals) i el port; el xou, la targeta, la latència, la CPU, els plugins que carrega
   i els **controls connectats**, i té els botons de les seves finestres: **Targetes de so...**, **Cerca plugins...**,
   **Llista de plugins...** i **Obre el control**. Tancar la finestra només l'amaga (el so continua); per tancar el motor,
   ⌘Q o Motor → Tanca el motor... des d'un control.
 - **Console Lab Mixer** és la interfície de sempre (CANALS, CANAL, E/S, escenes, menús). Quan s'obre es connecta al
   motor de l'última vegada (la primera, el d'aquest Mac) i, si és aquest Mac i no n'hi ha cap d'engegat, l'engega sol
   (sense la seva finestra i sense que passi al davant del control). Mentre no hi és, la pantalla d'espera ho diu; si la
-  connexió es talla, s'hi torna a connectar sol i continua on era. Si el motor és amagat, un clic a la seva icona del
+  connexió es talla, s'hi torna a connectar sol i continua on era. Si al cap d'una estona no el troba (10 s; el d'aquest
+  Mac, que pot estar engegant-se, 20 s), la mateixa pantalla deixa **triar-ne un altre**: aquest Mac, els que es veuen a
+  la xarxa o una adreça (IP i port). Mentrestant continua provant el d'ara: si arriba, s'hi connecta sol. Si el motor és amagat, un clic a la seva icona del
   Dock (o obrir-lo des del Finder) fa veure la seva finestra.
 - **Diversos controls alhora:** tots veuen i toquen el mateix xou. El que fa un (un fader, un canal nou, cridar una
   escena) apareix als altres de seguida; si dos toquen el mateix control alhora, guanya l'últim que arriba al motor, i
@@ -32,7 +35,10 @@ xarxa (vegeu "Motor i controls").
   de macOS 14 una app no es pot posar al davant sola; el control li cedeix el lloc i el motor s'activa).
 - **A la xarxa:** el motor escolta al port TCP 52710 i s'anuncia per UDP (52711), de manera que els controls de la
   mateixa xarxa el troben sols (Motor → Connecta't a un altre motor). Per una xarxa on no arribi l'anunci: "Una
-  adreça..." (la IP que diu la finestra del motor). El Mac pot demanar permís per acceptar connexions al motor.
+  adreça..." (el nom `Nom.local` o la IP que diu la finestra del motor). El nom l'anuncia el sistema per mDNS: el Mac
+  sempre (Bonjour: Configuració del Sistema → General → Compartir → Nom local); Windows 10 i 11, el servei Client DNS
+  (el nom de l'equip), però no si la xarxa és **pública** (el tallafoc no deixa passar "mDNS (UDP-In)"): posa-la
+  privada. Si s'ha apagat l'mDNS a Windows (EnableMDNS = 0), la finestra només diu les IP. El Mac pot demanar permís per acceptar connexions al motor.
 - **Els fitxers són de l'ordinador del control:** Obre, Desa, les plantilles i els recents fan servir el disc d'aquell
   Mac; el xou viatja al motor. Si el xou d'ara es va desar en un altre ordinador, Desa demana on (no trepitja res).
 - **Les finestres dels plugins** (VST3 / AU) **s'obren al Mac del motor** (és on sonen): clic al nom d'un insert, des de
@@ -524,7 +530,7 @@ clmxarxa freq 96000
 
 ### A Windows: l'ASIO CLM
 
-(Preparat però **encara no compilat ni provat a Windows**.) La xarxa és la mateixa (la configuració, les rutes, la
+(Preparat i compilat des del Mac amb MinGW, però **encara no provat a Windows**.) La xarxa és la mateixa (la configuració, les rutes, la
 matriu del gestor, el servei de les targetes, `clmxarxa`), però **CLM és un controlador ASIO** (`xarxa/win/`):
 
 - Només el veuen els programes ASIO (el mesclador, REAPER, Cubase...). Un dispositiu que vegin tots els programes
@@ -580,7 +586,7 @@ Xarxa.app`), el servei de les targetes (`Console Lab Xarxa Servei.app`) i l'eina
 s'instal·len a part (vegeu "Xarxa d'àudio"). El gestor fa captures amb una xarxa d'exemple:
 `"Console Lab Xarxa" --shot fitxer.png [amplada alçada]`.
 
-**Windows** (per provar; no s'hi ha compilat mai encara): Visual Studio 2022 o 2026 amb "Desenvolupament per a
+**Windows** (per provar; les apps no s'hi han compilat mai encara): Visual Studio 2022 o 2026 amb "Desenvolupament per a
 l'escriptori amb C++" (porta CMake; per al 2026 cal CMake 4.2 o més) i Git. Des del "Developer PowerShell for VS". Compileu en **Release**: a MSVC el Debug no optimitza el nostre codi i no arriba a temps.
 
 ```
@@ -588,6 +594,15 @@ cmake -B build -A x64                     # (agafa el Visual Studio més nou)
 cmake --build build --config Release --target ConsoleLabMixer
 cmake --build build --config Release --target ConsoleLabXarxa clmxarxa ConsoleLabXarxaGestor ConsoleLabXarxaServei
 cmake --build build --config Release --target xarxa_tests    # i des de tests\: ..\build\Release\xarxa_tests.exe
+```
+
+**Des del Mac, amb MinGW-w64** (`brew install mingw-w64`): només el que no fa servir JUCE (JUCE 8 no accepta MinGW),
+per veure que compila: l'ASIO CLM (`ConsoleLabXarxa.dll`), `clmxarxa.exe`, `xarxa_tests.exe` i `mixer_tests.exe`. Surten
+sense dependències de MinGW (es poden copiar tal qual a un Windows):
+
+```
+cmake -B build/win -G "Unix Makefiles" -DCMAKE_TOOLCHAIN_FILE=tools/mingw-w64.cmake -DJUCE_DIR=build/_deps/juce-src -DCMAKE_BUILD_TYPE=Release
+cmake --build build/win -j 8 --target ConsoleLabXarxa clmxarxa xarxa_tests mixer_tests
 ```
 
 Les apps: `build\ConsoleLabMixer_artefacts\Release\Console Lab Mixer.exe` i `Console Lab Mixer Motor.exe` (el control
@@ -642,7 +657,8 @@ El plugin LTC no es copia sol a la carpeta de VST3.
   mateix Mac).
 - `"Console Lab Mixer" --link-test`: un motor i dos controls (aquí mateix, per TCP): un fader, un bus i un envio d'un
   arriben al motor i a l'altre; el mateix pan des dels dos alhora (tots acaben igual); una ordre (escena nova) i
-  cridar-la; els canvis sense desar; els mesuradors; quants controls hi ha i quan un se'n va. Després, amb el bucle de
+  cridar-la; els canvis sense desar; els mesuradors; quants controls hi ha i quan un se'n va; un control que es connecta pel nom de l'ordinador (`Nom.local`) i sap
+  que el motor és aquí. Després, amb el bucle de
   missatges de l'app: un control que es connecta sol, un fader seu que arriba als altres sense fer res més, i el motor
   que cau i torna (el control s'hi torna a connectar sol).
 - `"Console Lab Mixer" --view-test [carpeta]`: la finestra d'un plugin compartida per la xarxa (un motor i un control
@@ -663,7 +679,7 @@ El plugin LTC no es copia sol a la carpeta de VST3.
   (i el canal), MSC GO, l'LTC (salta, torna enrere, a mà mana, SEGUEIX apagat), l'MTC, SAFE (també d'un sol paràmetre), GO / ANTERIOR,
   desfer i desar. Sense targeta ni dispositius MIDI, amb una configuració a part.
 - `"Console Lab Mixer" --shot carpeta`: captures de les pàgines (CANAL també sense gràfics) i dels diàlegs de targetes, de gravació i d'escenes, i
-  la finestra d'un plugin amb la barra, la pantalla de càrrega, i el de GANGS (amb un motor a dins, sense targeta: no desa res).
+  la finestra d'un plugin amb la barra, la pantalla de càrrega (i la de sense motor, per triar-ne un altre), i el de GANGS (amb un motor a dins, sense targeta: no desa res).
 - `"Console Lab Mixer Motor" --record-test`: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, pel mateix camí
   que el botó GRAVA, i llegeix els WAV (canals, mostres, format, nivell).
 - `"Console Lab Mixer" --template-test`: les plantilles, en una carpeta temporal: desar-ne una no toca el xou (ni el
@@ -724,7 +740,8 @@ src/MotorSession.h   la sessió del motor: xou, motor, fils, targeta, plugins, M
 src/MotorServer.h    el motor escolta els controls: el protocol, l'estat ("t") i els mesuradors
 src/MotorPanels.h    les finestres de la targeta del motor (diverses targetes; el controlador a Windows)
 src/TallsLog.h       el registre de talls del motor (talls.log): els últims blocs i el que ha passat abans
-src/Link.h           la connexió (TCP, el port i l'anunci a la xarxa; els mesuradors i les imatges dels plugins en binari)
+src/Link.h           la connexió (TCP, el port i l'anunci a la xarxa; els mesuradors i les imatges dels plugins en binari;
+                     les adreces i el nom d'aquest ordinador)
 src/ScenesWindow.h   la finestra de les escenes (menú Escenes) i l'indicador ESCENA / TC de la barra
 src/PluginRack.h     els plugins VST3 / AU dels inserts (obrir, estat, latència, MIX, finestres amb ON / OFF i MIX)
 src/PluginView.h     la finestra d'un plugin compartida per la xarxa: el motor (capturar, comparar a trossos, JPEG)
@@ -734,6 +751,7 @@ src/Natiu.h, .mm     el que demana el sistema (Mac): portar una app al davant, e
 src/PluginScan.h     la cerca de plugins (al fil principal, dient per on va)
 src/PluginBrowser.h  "+ PLUGIN": la finestra per triar-ne un (cerca, fabricants, plugins, recents)
 src/MultiCard.*      diverses targetes a la vegada: l'agregat de CoreAudio (Mac)
+src/WinAdreces.cpp   Windows: les adreces IPv4 de debò (sense les de multidifusió ni les desconnectades) i el nom (mDNS)
 plugins/ltcgen/      el plugin CLM Generador LTC (VST3, AU, app autònoma)
 xarxa/               la xarxa d'àudio: el driver del Mac (XarxaDriver.cpp, Info.plist; CLM i CLM Targetes), l'anell
                      (XarxaRing.h), el pont amb correcció de deriva i el filtre de l'hora (XarxaPont.h), la configuració
@@ -754,7 +772,8 @@ ui/                  aspecte de la WING (WingLook.h), gràfics d'EQ i de dinàmi
 tests/mixer_tests.cpp  (i proq3_refs.h, proq3_dyn_refs.h: la Pro-Q 3 mesurada, generats per tools/proq3/)
 tests/xarxa_tests.cpp  la xarxa d'àudio: el driver del Mac; el pont, el filtre, el text i la xarxa de Windows
 tools/               actualitza_nucli.sh i nucli.txt; instal_xarxa.sh (el driver i el servei de la xarxa; a Windows,
-                     instal_xarxa.ps1); proq3/ (les referències de la Pro-Q 3 per a les proves de l'EQ:
+                     instal_xarxa.ps1); mingw-w64.cmake (compilar per a Windows des del Mac la part sense JUCE);
+                     proq3/ (les referències de la Pro-Q 3 per a les proves de l'EQ:
                      mesura.py i referencies.py, l'estàtica; dinamica.py, les bandes dinàmiques)
 resources/           la icona de l'app (icona.png; la dibuixa icona.py: python3 resources/icona.py)
 ```

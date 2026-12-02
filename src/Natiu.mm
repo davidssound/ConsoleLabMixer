@@ -1,6 +1,7 @@
 // Natiu.mm - Natiu.h al Mac (Cocoa i CoreGraphics). Compilat amb ARC (CMakeLists.txt).
 #import <Cocoa/Cocoa.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <SystemConfiguration/SystemConfiguration.h>
 #include <dlfcn.h>
 #include <unistd.h>
 #include "Natiu.h"
@@ -27,6 +28,18 @@ NSRunningApplication* appOf (int pid)
     if (self.fn) self.fn();
 }
 @end
+
+// El nom d'aquest Mac a la xarxa local, sense ".local" (el de Bonjour: Configuració del Sistema -> General -> Compartir ->
+// Nom local). Link.h: clink::networkName
+std::string macNomXarxa()
+{
+    CFStringRef n = SCDynamicStoreCopyLocalHostName (nullptr);
+    if (n == nullptr) return {};
+    char buf[256] = {};
+    const bool ok = CFStringGetCString (n, buf, sizeof (buf), kCFStringEncodingUTF8);
+    CFRelease (n);
+    return ok ? std::string (buf) : std::string();
+}
 
 namespace natiu
 {

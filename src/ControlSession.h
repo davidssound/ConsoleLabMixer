@@ -198,8 +198,12 @@ public:
         motorPort = port;
         if (! shot) { settings->setValue ("motorHost", motorHost); settings->setValue ("motorPort", motorPort); }
         dropPipe();
+        launchTries = 0;                                                  // (aquest Mac: si no hi és, es torna a engegar)
+        tryingSince = juce::Time::getMillisecondCounterHiRes();
         tryConnect();
     }
+    // Quanta estona fa que s'intenta connectar amb el motor d'ara, sense èxit (des de connectTo o des que s'ha tallat)
+    double tryingMs() const { return ready ? 0.0 : juce::Time::getMillisecondCounterHiRes() - tryingSince; }
     // (les captures i les proves: un motor dins de la mateixa app) Es connecta ara mateix i espera el xou; pump fa
     // córrer el motor mentre s'espera (són al mateix fil)
     std::function<void()> pumpLocal;
@@ -232,7 +236,7 @@ public:
     // La llista de plugins del motor, ara
     void fetchPlugins() { wantList = false; rack->setList (call ("plugins", {}, 20000)); }
     void connectToLast() { connectTo (settings->getValue ("motorHost", "127.0.0.1"), settings->getIntValue ("motorPort", clink::kPort)); }
-    bool isLocalMotor() const { return motorHost == "127.0.0.1" || motorHost == "localhost" || motorHost == juce::IPAddress::getLocalAddress().toString(); }
+    bool isLocalMotor() const { return clink::isOwnAddress (motorHost); }
     // Les finestres dels plugins: aquí, compartides per la xarxa (el motor és en un altre ordinador)
     bool mirrorPlugins() const { return forceMirror || ! isLocalMotor(); }
     bool forceMirror = false;                        // (les proves: també amb el motor d'aquí)
@@ -540,7 +544,7 @@ private:
     std::unique_ptr<juce::NetworkServiceDiscovery::AvailableServiceList> discovery;
     juce::String motorHost { "127.0.0.1" }, motorTitle;
     int motorPort = clink::kPort, callSeq = 0, physIns = 2, physOuts = 2, retryIn = 0, launchTries = 0, plugListSeen = -1, midiSeqSeen = -1;
-    double rate = 48000.0;
+    double rate = 48000.0, tryingSince = 0.0;
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>> (true);
 
     static JValue pair (int a, int b) { JValue v = mixer::sync::array(); v.items.push_back (mixer::sync::number (a)); v.items.push_back (mixer::sync::number (b)); return v; }
@@ -578,6 +582,7 @@ private:
         mirrors->closeAll();
         // (pot ser que siguem dins d'una crida del mateix Pipe: s'esborra després)
         if (pipe != nullptr) juce::MessageManager::callAsync ([p = std::shared_ptr<clink::Pipe> (pipe.release())] {});
+        if (was) tryingSince = juce::Time::getMillisecondCounterHiRes();
         if (was && onConnection) onConnection();
     }
     void tryConnect()
