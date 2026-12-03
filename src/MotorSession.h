@@ -21,6 +21,8 @@
 #endif
 #if JUCE_WINDOWS
 void winMakeRealtime (double periodMs);                  // (WinRealtime.cpp)
+void winAppStart();                                      // (WinRealtime.cpp: en engegar, que Windows no freni l'app)
+void winPreferFastCores();                               // (WinRealtime.cpp: el fil que crida, als nuclis ràpids)
 #endif
 
 namespace motor
@@ -663,7 +665,7 @@ public:
         physIns = nIn; physOuts = nOut;
         newRate = dev->getCurrentSampleRate() > 0 ? dev->getCurrentSampleRate() : 48000.0;
         ltc.prepare (newRate.load());
-        blockLoad.fresh = true;                       // (l'hora dels blocs torna a començar)
+        blockLoad.restart();                          // (l'hora dels blocs torna a començar)
         needPrepare = true;                           // (el pla nou es fa al fil de missatges)
         // els fils de les tires: el període d'aquesta targeta, el seu workgroup, i quanta estona giren (un 35 % del
         // període, fins a 300 us: si giren més, se'ls acaba el temps de temps real i el sistema els fa esperar)
@@ -680,8 +682,13 @@ public:
     void audioDeviceIOCallbackWithContext (const float* const* input, int numInputChannels, float* const* output, int numOutputChannels,
                                            int numSamples, const juce::AudioIODeviceCallbackContext& context) override
     {
+       #if JUCE_WINDOWS
+        // el fil de la targeta (és del controlador), als nuclis ràpids com els de les tires: un cop per fil (WinRealtime.cpp)
+        static thread_local bool fastCores = false;
+        if (! fastCores) { fastCores = true; winPreferFastCores(); }
+       #endif
         const juce::int64 t0 = juce::Time::getHighResolutionTicks();
-        const int lost = blockLoad.timeline (context.hostTimeNs, numSamples, newRate.load (std::memory_order_relaxed));   // (els talls que se senten)
+        int lost = blockLoad.timeline (context.hostTimeNs, numSamples, newRate.load (std::memory_order_relaxed));   // (els talls que se senten)
         juce::ScopedNoDenormals noDenormals;
         std::fill (inPtr.begin(), inPtr.end(), nullptr);
         std::fill (outPtr.begin(), outPtr.end(), nullptr);
@@ -703,6 +710,8 @@ public:
         if (periodUs - (double) (t1 - t0) * usPerTick > pool->spin()) pool->rest();
         if (numSamples > 0)
             blockLoad.report ((float) (juce::Time::highResolutionTicksToSeconds (t1 - t0) * newRate.load() / numSamples));
+        // sense l'hora de la targeta (Windows): un bloc que ha trigat més del que dura és un tall
+        if (const int over = blockLoad.overrun ((double) (t1 - t0) * usPerTick > periodUs, numSamples); over > 0) lost = over;
         // el registre de talls (TallsLog.h): com ha anat aquest bloc
         static const double nsPerTick = 1.0e9 / (double) juce::Time::getHighResolutionTicksPerSecond();
         TallsLog::Block b;

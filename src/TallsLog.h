@@ -138,7 +138,9 @@ private:
         }
         auto endOf = [] (const Block& b) { return b.slackUs == kNoSlack ? kNoSlack : b.slackUs - b.durUs; };
         // el normal: la mitjana dels blocs que no venen d'un tall (per comparar-hi el d'abans del tall)
-        double nSlack = 0, nDur = 0; int nn = 0, withLoss = 0;
+        double nSlack = 0, nDur = 0; int nn = 0, nd = 0, withLoss = 0;
+        // (sense l'hora de la targeta, Windows: el tall és el mateix bloc, que ha trigat més del que dura)
+        auto lateOne = [periodUs] (const Block& b) { return b.slackUs == kNoSlack && b.lost != 0 && b.durUs > periodUs; };
         for (int i = 0; i < r.n; ++i)
         {
             const Block& b = r.blocks[(size_t) i];
@@ -147,10 +149,15 @@ private:
                   << "   " << ms (b.durUs).paddedLeft (' ', 6) << "   " << (endOf (b) == kNoSlack ? juce::String ("  -  ") : ms (endOf (b))).paddedLeft (' ', 5)
                   << "   " << ms (b.waitUs).paddedLeft (' ', 6) << "   "
                   << (b.slowId >= 0 ? name (b.slowId) + " " + ms (b.slowUs) : juce::String ("-"))
-                  << (b.lost != 0 ? juce::String::fromUTF8 ("   <- abans d'aquest bloc s'han perdut ") + juce::String (b.lost) + " mostres" : juce::String())
+                  << (lateOne (b) ? juce::String::fromUTF8 ("   <- tard: un tall de ") + juce::String (b.lost) + " mostres"
+                      : b.lost != 0 ? juce::String::fromUTF8 ("   <- abans d'aquest bloc s'han perdut ") + juce::String (b.lost) + " mostres" : juce::String())
                   << "\n";
             if (b.lost != 0) ++withLoss;
-            else if (i < r.n - 1 && b.slackUs != kNoSlack) { nSlack += b.slackUs; nDur += b.durUs; ++nn; }
+            else if (i < r.n - 1)
+            {
+                nDur += b.durUs; ++nd;
+                if (b.slackUs != kNoSlack) { nSlack += b.slackUs; ++nn; }
+            }
         }
         // què en diem. El tall és d'abans de l'últim bloc: ve del bloc d'abans, si ha acabat massa just (CoreAudio vol
         // les mostres una mica abans de l'hora: amb un marge en acabar de menys d'un ~30 % del bloc, hi arriba tard).
@@ -158,7 +165,15 @@ private:
         s << (full ? juce::String::fromUTF8 ("    => ") : juce::String::fromUTF8 ("  => "));
         const Block* prev = r.n >= 2 ? &r.blocks[(size_t) (r.n - 2)] : nullptr;
         const int tight = std::max (150, periodUs * 3 / 10);
-        if (prev == nullptr || prev->slackUs == kNoSlack)
+        if (lateOne (last))
+        {
+            // (sense l'hora de la targeta: aquest bloc ha trigat més del que dura, i per què)
+            s << juce::String::fromUTF8 ("aquest bloc ha trigat ") << ms (last.durUs) << juce::String::fromUTF8 (" ms (el buffer en dona ")
+              << ms (periodUs) << (nd > 0 ? juce::String::fromUTF8 (", el normal ") + ms ((int) (nDur / nd)) : juce::String()) << ")";
+            if (last.waitUs > periodUs / 3) s << juce::String::fromUTF8 (": ha esperat un altre fil ") << ms (last.waitUs);
+            else if (last.slowId >= 0 && last.slowUs > periodUs / 3) s << juce::String::fromUTF8 (": la tira més lenta, ") << name (last.slowId) << " " << ms (last.slowUs);
+        }
+        else if (prev == nullptr || prev->slackUs == kNoSlack)
             s << juce::String::fromUTF8 ("no se sap (la targeta no diu l'hora dels blocs)");
         else if (endOf (*prev) < tight)
         {
@@ -166,8 +181,8 @@ private:
             juce::StringArray why;
             if (nn > 0 && prev->slackUs < nSlack / nn - 100)
                 why.add (juce::String::fromUTF8 ("ha començat tard (marge ") + ms (prev->slackUs) + juce::String::fromUTF8 (", el normal ") + ms ((int) (nSlack / nn)) + ")");
-            if (nn > 0 && prev->durUs > nDur / nn + 100)
-                why.add (juce::String::fromUTF8 ("ha trigat més del normal (") + ms (prev->durUs) + juce::String::fromUTF8 (", el normal ") + ms ((int) (nDur / nn)) + ")");
+            if (nd > 0 && prev->durUs > nDur / nd + 100)
+                why.add (juce::String::fromUTF8 ("ha trigat més del normal (") + ms (prev->durUs) + juce::String::fromUTF8 (", el normal ") + ms ((int) (nDur / nd)) + ")");
             if (prev->waitUs > periodUs / 3) why.add (juce::String::fromUTF8 ("ha esperat un altre fil ") + ms (prev->waitUs));
             else if (prev->slowId >= 0 && prev->slowUs > periodUs / 3) why.add (juce::String::fromUTF8 ("la tira més lenta, ") + name (prev->slowId) + " " + ms (prev->slowUs));
             if (nn == 0) why.add (juce::String::fromUTF8 ("ha trigat ") + ms (prev->durUs) + juce::String::fromUTF8 (" i ha començat amb ") + ms (prev->slackUs) + " de marge");

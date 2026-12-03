@@ -2329,6 +2329,15 @@ int main()
         CHECK (b.audible == 2, "en tornar a començar no és un tall");
         b.clearTalls();
         CHECK (b.audible == 0 && b.small == 0 && b.maxLost == 0, "clic: a zero");
+        // un bloc que ha trigat més del que dura: amb l'hora de la targeta ja ho diu timeline; sense (l'ASIO de JUCE), és un tall
+        CHECK (b.timed && b.overrun (true, 64) == 0 && b.audible == 0, "amb l'hora de la targeta, un bloc tard no es compta a part");
+        AudioBlockLoad w;                                                 // (Windows: cap bloc no porta l'hora)
+        for (int k = 0; k < 100; ++k) { w.timeline (nullptr, 128, fs); w.overrun (false, 128); }
+        w.timeline (nullptr, 128, fs);
+        CHECK (! w.timed && w.audible == 0 && w.overrun (true, 128) == 128 && w.audible == 1 && w.lastLost == 128,
+               "sense l'hora de la targeta: un bloc tard és un tall d'un bloc");
+        w.restart();
+        CHECK (! w.timed, "en tornar a començar, l'hora es torna a mirar");
     }
 
     std::printf ("--- Un motor, diversos controls (Sync.h) ---\n");

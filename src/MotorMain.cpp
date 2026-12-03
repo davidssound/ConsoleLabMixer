@@ -35,6 +35,7 @@ CpuSource statusCpu (motor::Server& sv)
     c.lastLost = [num] { return (int) num ("lastLost"); };
     c.maxLost = [num] { return (int) num ("maxLost"); };
     c.small = [num] { return (int) num ("small"); };
+    c.timed = [&sv] { const auto* c2 = sv.status().child ("cpu"); return c2 != nullptr && mixer::Model::flag (c2, "timed"); };
     c.xruns = [num] { return (int) num ("xruns"); };
     c.combined = [&sv] { const auto* c2 = sv.status().child ("cpu"); return c2 != nullptr && mixer::Model::flag (c2, "combined"); };
     c.clear = [] {};
@@ -178,6 +179,9 @@ public:
 
     void initialise (const juce::String& cmd) override
     {
+       #if JUCE_WINDOWS
+        winAppStart();                                      // (amagat darrere del control, Windows el frenaria)
+       #endif
         const auto args = juce::StringArray::fromTokens (cmd, true);
         // --plugin-selftest: obre plugins AU del sistema com a inserts i comprova el so, la latència i l'estat
         if (args.contains ("--plugin-selftest")) { setApplicationReturnValue (pluginSelftest() ? 0 : 1); quit(); return; }

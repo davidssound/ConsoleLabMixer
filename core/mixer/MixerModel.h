@@ -39,8 +39,10 @@
 //
 // El monitor no és del xou: cada control té el seu (els seus SOLO i els seus valors) i el motor fa un monitor per a cada
 // control. Aquest model en guarda un (el del control que el fa servir): els solos (soloed()) i els valors (monitor():
-//   { "src": 0, "lvl": 0, "dim": false, "dimDb": -20, "mono": false, "excl": false, "chTap": "pre", "busTap": "post" }
-// "src": la font sense solo (0: el primer main; -1: cap), PFL / AFL dels solos). No es desen al xou ni compten com a canvi.
+//   { "src": 0, "lvl": 0, "dim": false, "dimDb": -20, "mono": false, "excl": false, "chTap": "pre", "busTap": "post",
+//     "sofCue": false }
+// "src": la font sense solo (0: el primer main; -1: cap), PFL / AFL dels solos; "sofCue" (SOF > CUE): amb el SOF encès,
+// el control fa SOLO al bus o la matriu del SOF (el motor no el fa servir). No es desen al xou ni compten com a canvi.
 // Les escenes d'abans amb "mon" i sortides amb "strip": -2 (el monitor a la targeta del motor) en perden aquesta part.
 //
 // Totes les tires són iguals; la mena (canal, bus, matriu, main) només canvia els valors de quan es creen i com es
@@ -310,6 +312,13 @@ public:
                 if (text (&x, "kind") == "main") { addSend (id, (int) num (&x, "id", 0), 0.0f, TapPost); break; }
         if (k == Kind::Main && findOut (0) == nullptr && findOut (1) == nullptr) { setOut (0, id, TapPost, 0); setOut (1, id, TapPost, 1); }
         changed();
+        return id;
+    }
+    // Un bus amb aquest mode ("pre", "post" o "sub": com hi arriben els envios; vegeu busMode)
+    int addBus (const std::string& mode, bool stereo = true)
+    {
+        const int id = addStrip (Kind::Bus, stereo);
+        setText (id, "mode", mode == "pre" || mode == "sub" ? mode : std::string ("post"));
         return id;
     }
     bool removeStrip (int id)
@@ -1329,6 +1338,7 @@ private:
         if (JValue* v = def ("excl"))   v->setBool (false);
         if (JValue* v = def ("chTap"))  v->setString ("pre");
         if (JValue* v = def ("busTap")) v->setString ("post");
+        if (JValue* v = def ("sofCue")) v->setBool (false);
     }
 
     void changed() { ++ver; }

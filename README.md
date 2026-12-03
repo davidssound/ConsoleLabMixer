@@ -78,22 +78,26 @@ xarxa (vegeu "Motor i controls").
   finestra. El botó GATE / COMP l'encén i l'apaga (amb fos); la latència es compensa, i l'estat es desa al xou
   (i es copia i s'enganxa amb la secció o la tira, com un plugin nou). El **Wave Designer** (modelador de transitoris: ATTACK, SUSTAIN) sona com el Waves
   Smack Attack, amb què s'ha calibrat; el **Transient Designer (circuit)** és l'SPL Transient Designer fet a partir de
-  l'esquema, amb els mateixos controls (vegeu `fxkit/dyn/README.md`). Es creen amb el menú Canal: d'un en un (Afegeix un canal mono...)
+  l'esquema, amb els mateixos controls (vegeu `fxkit/dyn/README.md`). Es creen amb el menú Canal: d'un en un (Afegeix un canal mono...;
+  els busos, directament **bus PRE**, **bus POST** o **subgrup**)
   o molts alhora amb **Crea una llista de canals...**: files de què i quants (8 canals mono, 2 estèreo, 4 mono més, 4
-  busos...), en l'ordre que es crearan (▲ ▼), amb els noms que tindran. Cada una va al final del seu grup (el model va per
+  busos PRE, 2 subgrups...), en l'ordre que es crearan (▲ ▼), amb els noms que tindran. Cada una va al final del seu grup (el model va per
   grups: un bus entremig no queda entre canals); dins del grup, en l'ordre de la llista. Recorda l'última llista.
 - **Envios lliures:** qualsevol canal pot enviar a qualsevol altre (un canal a un bus, un bus a un altre bus, un main a
   una matriu...), amb nivell, pan i presa (entrada, pre-fader o post-fader). No deixa fer bucles: la llista "+ Envia a..." només
   mostra on es pot enviar.
 - **Busos: PRE, POST o SUBGRUP.** A la pàgina d'un bus, ENTRADA → **ENVIOS AL BUS** tria com hi arriben **tots** els
   envios: abans del fader, després, o com a **subgrup** (després del fader i del pan del canal, a 0 dB: sense nivell,
-  només ON). A les cel·les dels envios cap a un bus hi surt el mode del bus. Els xous d'abans: el mode surt dels
+  només ON). Es tria ja en crear-lo (menú Canal: Afegeix un bus PRE, un bus POST o un subgrup; a la llista de canals,
+  Busos PRE, Busos POST o Subgrups) i es pot canviar quan vulguis. A les cel·les dels envios cap a un bus hi surt el mode del bus. Els xous d'abans: el mode surt dels
   envios que ja hi arribaven.
 - **SOF (Sends On Fader):** a la pàgina CANALS, el botó **SOF** (al costat d'ORDENA) i el desplegable del bus, subgrup
   o matriu. Amb SOF encès, els faders de la pàgina són els nivells dels envios cap allà (en el seu color), i sota cada
   fader hi ha un botó amb el nom del bus: encén o apaga l'envio, o el crea si encara no n'hi ha (a -oo). En un
   **subgrup**, els faders queden bloquejats (són els dels canals) i només es fa servir el botó. El fader del bus o la
   matriu continua sent el seu. Canviar el desplegable amb el SOF encès hi salta; tornar a prémer SOF, faders normals.
+  Amb **SOF › CUE** (E/S → EL TEU MONITOR) encès, el SOF fa SOLO al bus o la matriu: sents el que hi envies. En acabar
+  el SOF (o canviar de bus), el SOLO es treu; si ja l'hi tenies abans, es queda.
 - **Els envios nous neixen a -oo** (des de "+ Envia a..." o des del SOF): els puges tu. (L'envio al main que es crea
   amb cada canal nou va a 0 dB.)
 - **DELAY** a totes les tires (canals, busos, matrius, mains): a la pàgina CANAL, la caixa DELAY (entre INSERTS i el
@@ -219,7 +223,8 @@ xarxa (vegeu "Motor i controls").
   seu monitor (els cascos de l'operador): escolta la suma dels **seus** solos o, si no en té cap, la seva font (el primer
   main). Un SOLO només el sent qui l'ha premut: els altres controls no el veuen ni el senten, i el main no es mou. Els
   canals fan el solo en **PFL** (pre-fader) i els busos, mains i matrius en **AFL** (post-fader); es pot canviar a E/S →
-  EL TEU MONITOR, on també hi ha **EXCLUSIU** (un solo apaga els altres), **MONO**, **DIM** i el nivell. Tot això és de
+  EL TEU MONITOR, on també hi ha **EXCLUSIU** (un solo apaga els altres), **SOF › CUE** (el SOF fa SOLO al seu bus: vegeu
+  SOF), **MONO**, **DIM** i el nivell. Tot això és de
   cada control: no es desa al xou ni el criden les escenes (els valors es guarden a la configuració de cada ordinador;
   una tira concreta com a font sense solo, només per a aquell xou).
   - **On se sent: a l'ordinador del control.** El motor fa un monitor per a cada control i li envia el so per la xarxa
@@ -419,9 +424,12 @@ xarxa (vegeu "Motor i controls").
   que duren les mostres, n'hi ha que no han sonat. Compten els de 3 mostres o més (quan la targeta arriba tard, és un
   buffer sencer o més); els salts d'una o dues mostres (la targeta que ajusta el rellotge, sobretot en un agregat) no
   se senten i no compten. Deixant-hi el ratolí a sobre: l'últim tall i el més llarg (en mostres), els salts petits i
-  els avisos del controlador (xruns). Clic: a zero (`ui/AudioBlockLoad.h`).
+  els avisos del controlador (xruns). Clic: a zero (`ui/AudioBlockLoad.h`). A Windows, cap targeta no diu l'hora dels
+  blocs (l'ASIO de JUCE no la passa): els talls són els blocs que han trigat més del que duren (BUFFER per sobre del
+  100 %; amb l'ASIO, un tall), i un tall que no sigui culpa del motor no es veu.
   - **Registre de talls** (`talls.log`, al costat de la configuració: `~/Library/Application Support/Console Lab
-    Mixer/`): el motor hi apunta cada tall que se sent (i, un per segon, els blocs que triguen més del que duren). De
+    Mixer/`; a Windows, `%APPDATA%\Console Lab Mixer\`): el motor hi apunta cada tall que se sent (i, un per segon, els
+    blocs que triguen més del que duren; a Windows, aquests ja són talls, i diu quant ha trigat el bloc i per què). De
     cada un: els últims blocs (el marge que quedava en començar, el que ha trigat, el marge en acabar, l'estona que ha
     esperat els altres fils, la tira més lenta), què en diu (el bloc d'abans ha acabat massa just, i per què: ha
     començat tard, ha trigat més del normal, un fil, una tira; o el motor ha anat bé i el salt és de la targeta o del
@@ -616,7 +624,7 @@ Xarxa.app`), el servei de les targetes (`Console Lab Xarxa Servei.app`) i l'eina
 s'instal·len a part (vegeu "Xarxa d'àudio"). El gestor fa captures amb una xarxa d'exemple:
 `"Console Lab Xarxa" --shot fitxer.png [amplada alçada]`.
 
-**Windows** (per provar; les apps no s'hi han compilat mai encara): Visual Studio 2022 o 2026 amb "Desenvolupament per a
+**Windows** (per provar; des del Mac, amb clang-cl, ja compila tot, però encara no s'ha compilat amb Visual Studio ni provat): Visual Studio 2022 o 2026 amb "Desenvolupament per a
 l'escriptori amb C++" (porta CMake; per al 2026 cal CMake 4.2 o més) i Git. Des del "Developer PowerShell for VS". Compileu en **Release**: a MSVC el Debug no optimitza el nostre codi i no arriba a temps.
 
 ```
@@ -635,6 +643,18 @@ cmake -B build/win -G "Unix Makefiles" -DCMAKE_TOOLCHAIN_FILE=tools/mingw-w64.cm
 cmake --build build/win -j 8 --target ConsoleLabXarxa clmxarxa xarxa_tests mixer_tests
 ```
 
+**Des del Mac, amb clang-cl** (el compilador de LLVM que fa com el de Visual Studio): **tot**, també les apps amb JUCE, per
+veure que compila abans de provar-ho en un PC (els `.exe` no s'hi poden executar; clang-cl no és MSVC del tot: el que hi
+compila gairebé sempre compila amb Visual Studio). Les capçaleres i les biblioteques de Windows les baixa `xwin` (cal
+acceptar la llicència de Microsoft; només les de Release):
+
+```
+brew install llvm lld xwin
+xwin --accept-license splat --output ~/.xwin
+cmake -B build/winclang -G "Unix Makefiles" -DCMAKE_TOOLCHAIN_FILE=tools/clang-cl-win.cmake -DJUCE_DIR=build/_deps/juce-src -DCMAKE_BUILD_TYPE=Release
+cmake --build build/winclang -j 10
+```
+
 Les apps: `build\ConsoleLabMixer_artefacts\Release\Console Lab Mixer.exe` i `Console Lab Mixer Motor.exe` (el control
 engega el motor del costat). Targetes: ASIO (recomanat), WASAPI o DirectSound. La primera vegada el motor obre l'ASIO de
 la targeta (CLM, l'ASIO de la xarxa, només si no n'hi ha cap altre). A la mateixa carpeta, la xarxa d'àudio:
@@ -643,8 +663,14 @@ Servei.exe`; s'instal·len amb `tools\instal_xarxa.ps1` (vegeu "A Windows: l'ASI
 A Windows, Motor -> Targetes de so és més senzill: el controlador (ASIO, WASAPI o DirectSound), la targeta (o
 l'entrada i la sortida, si el controlador les separa), TAULER DE LA TARGETA (el de l'ASIO: sovint el buffer només es tria
 allà), la freqüència, el buffer i la latència d'anada i tornada. La primera vegada, si hi ha algun controlador ASIO,
-l'obre. Els fils de les tires van en temps real amb MMCSS ("Pro Audio", com els de l'ASIO).
-A Windows no hi ha: diverses targetes a la vegada (és un agregat de CoreAudio), plugins AU ni la mesura INTERF. del CPU.
+l'obre. Els fils de les tires van en temps real amb MMCSS ("Pro Audio", com els de l'ASIO). Les dues apps demanen a
+Windows que no les freni: el motor sol quedar darrere del control i, com que l'ASIO no passa pel so de Windows, el
+sistema no sap que sona i el posaria en mode d'eficiència (nuclis lents, freqüència baixa). Als processadors híbrids
+(Intel de 12a generació i després, Core Ultra: nuclis P, E i LP-E), els fils de les tires i el de la targeta prefereixen
+els nuclis ràpids: cada nivell de feina espera el fil més lent (`src/WinRealtime.cpp`). INTERF. del CPU: en cicles del
+processador (`QueryThreadCycleTime`); el temps que dona Windows va a tics de ~15,6 ms i el fil de la interfície, que es
+desperta amb un temporitzador just després del tic, no hi sortia mai.
+A Windows no hi ha: diverses targetes a la vegada (és un agregat de CoreAudio) ni plugins AU.
 El plugin LTC no es copia sol a la carpeta de VST3.
 
 ## Proves
@@ -810,6 +836,7 @@ tests/mixer_tests.cpp  (i proq3_refs.h, proq3_dyn_refs.h: la Pro-Q 3 mesurada, g
 tests/xarxa_tests.cpp  la xarxa d'àudio: el driver del Mac; el pont, el filtre, el text i la xarxa de Windows
 tools/               actualitza_nucli.sh i nucli.txt; instal_xarxa.sh (el driver i el servei de la xarxa; a Windows,
                      instal_xarxa.ps1); mingw-w64.cmake (compilar per a Windows des del Mac la part sense JUCE);
+                     clang-cl-win.cmake (compilar-ho tot per a Windows des del Mac, amb clang-cl i xwin);
                      proq3/ (les referències de la Pro-Q 3 per a les proves de l'EQ:
                      mesura.py i referencies.py, l'estàtica; dinamica.py, les bandes dinàmiques)
 resources/           la icona de l'app (icona.png; la dibuixa icona.py: python3 resources/icona.py)

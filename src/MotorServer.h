@@ -597,6 +597,7 @@ private:
             set (cpu, "lastLost", number (ses.blockLoad.lastLost.load()));
             set (cpu, "maxLost", number (ses.blockLoad.maxLost.load()));
             set (cpu, "small", number (ses.blockLoad.small.load()));
+            set (cpu, "timed", boolean (ses.blockLoad.timed.load()));
             set (cpu, "xruns", number (ses.dm.getXRunCount()));
             set (cpu, "combined", boolean (combined));
             set (t, "cpu", std::move (cpu));

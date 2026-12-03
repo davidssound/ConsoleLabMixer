@@ -1120,6 +1120,7 @@ public:
         groupsBtn.setVisible (bank == All && ordering && ses.model.hasAllOrder());
         // un SOF d'una tira que ja no hi és: s'apaga
         if (sof >= 0 && ses.model.strip (sof) == nullptr) sof = -1;
+        followCue();
         fillSofBox();
         updateHint();
         for (auto& c : strips) c->refresh();
@@ -1131,9 +1132,23 @@ public:
     {
         sof = target;
         if (target >= 0) sofChoice = target;
+        followCue();
         fillSofBox();
         updateHint();
         for (auto& c : strips) c->refresh();
+    }
+    // SOF > CUE (E/S -> EL TEU MONITOR): amb el SOF encès, el SOLO del bus o la matriu del SOF; en acabar el SOF, canviar
+    // de bus o apagar l'opció, es treu. Només el que ha encès el SOF: si ja hi tenies el SOLO, es queda.
+    void followCue()
+    {
+        const int want = sof >= 0 && ses.model.getFlag (mixer::kMonitorId, "sofCue") ? sof : -1;
+        if (want == cueFor) return;
+        cueFor = want;
+        bool touched = false;
+        if (cued >= 0 && ses.model.solo (cued)) { ses.model.setSolo (cued, false); touched = true; }
+        cued = -1;
+        if (want >= 0 && ! ses.model.solo (want)) { ses.model.setSolo (want, true); cued = want; touched = true; }
+        if (touched) ses.changed();                         // (els botons SOLO i el monitor: a la propera sincronització)
     }
     // El desplegable del SOF: els busos (els subgrups, marcats) i les matrius (id del desplegable = id de la tira). El
     // botó SOF, encès si n'hi ha un d'actiu, del color del bus.
@@ -1594,6 +1609,7 @@ private:
     int scrollX[NumBanks] {};                                // l'scroll de cada banc
     bool restoring = false;
     int sof = -1, sofChoice = -1;                            // el SOF actiu (-1: cap) i el bus triat al desplegable
+    int cueFor = -1, cued = -1;                              // SOF > CUE: per a quin SOF s'ha fet, i el SOLO que hi ha encès (-1: cap)
     juce::TextButton sofBtn { "SOF" };
     juce::ComboBox sofBox;
     std::string sofSig;
@@ -3165,7 +3181,11 @@ private:
             add (std::make_unique<MToggle> (ses, mon, "dim", "DIM", wingAccent));
             add (std::make_unique<MKnob> (ses, mon, "dimDb", "DIM", wingAccent, -40, 0, -20, "dB", false));
             add (std::make_unique<MKnob> (ses, mon, "lvl", "NIVELL", soloCol, -60, 10, 0, "dB", false));
+            add (std::make_unique<MToggle> (ses, mon, "sofCue", U ("SOF › CUE"), soloCol));
             if (auto* b = dynamic_cast<juce::TextButton*> (monComps[3].get())) b->setTooltip (U ("Encendre un solo apaga els altres"));
+            if (auto* b = dynamic_cast<juce::TextButton*> (monComps[8].get()))
+                b->setTooltip (U ("SOF › CUE: amb el SOF encès (pàgina CANALS), el SOLO del bus o la matriu del SOF: sents el que hi "
+                                  "envies. En acabar el SOF (o canviar de bus), es treu."));
             if (monDev.getParentComponent() == nullptr)
             {
                 monDev.setTooltip (U ("On surt el teu monitor: una targeta d'aquest ordinador (el so arriba del motor per la xarxa) o dues "
@@ -3218,7 +3238,7 @@ private:
         }
         outContent.setSize (wo, y);
         // MONITOR: els tres desplegables a dalt; els botons i els potenciòmetres a baix
-        if (monComps.size() >= 8)
+        if (monComps.size() >= 9)
         {
             auto a = boxMon.reduced (10).withTrimmedTop (22);
             auto row = a.removeFromTop (42);
@@ -3226,7 +3246,7 @@ private:
             for (int k = 0; k < 3; ++k) monComps[(size_t) k]->setBounds (row.removeFromLeft (w).reduced (4, 0));
             a.removeFromTop (6);
             auto row2 = a.removeFromTop (64);
-            for (int k = 3; k < 6; ++k) { monComps[(size_t) k]->setBounds (row2.removeFromLeft (92).withSizeKeepingCentre (84, 24)); row2.removeFromLeft (4); }
+            for (int k : { 3, 8, 4, 5 }) { monComps[(size_t) k]->setBounds (row2.removeFromLeft (92).withSizeKeepingCentre (84, 24)); row2.removeFromLeft (4); }   // EXCLUSIU, SOF › CUE, MONO, DIM
             for (int k = 6; k < 8; ++k) { monComps[(size_t) k]->setBounds (row2.removeFromLeft (80)); row2.removeFromLeft (4); }
             a.removeFromTop (8);
             monCaption = a.removeFromTop (14).withTrimmedLeft (4);
@@ -3697,6 +3717,7 @@ inline CpuSource cpuSource (Session& s)
     c.lastLost = [&s] { return s.cpu.lastLost; };
     c.maxLost = [&s] { return s.cpu.maxLost; };
     c.small = [&s] { return s.cpu.small; };
+    c.timed = [&s] { return s.cpu.timed; };
     c.xruns = [&s] { return s.cpu.xruns; };
     c.combined = [&s] { return s.cpu.combined; };
     c.clear = [&s] { s.clearTalls(); };
@@ -4075,12 +4096,16 @@ public:
     }
 
 private:
-    struct Type { const char* name; Kind kind; bool stereo; };
-    static constexpr int kTypes = 5;
+    // (el número de cada mena és el que es recorda a "stripList": les noves, al final; a la llista, en l'ordre de kShown)
+    struct Type { const char* name; Kind kind; bool stereo; const char* mode; };
+    static constexpr int kTypes = 7;
+    static constexpr int kShown[kTypes] = { 0, 1, 5, 2, 6, 3, 4 };
     static const Type& kType (int t)
     {
-        static const Type ts[kTypes] = { { "Canals mono", Kind::Channel, false }, { "Canals estèreo", Kind::Channel, true },
-                                         { "Busos", Kind::Bus, true }, { "Matrius", Kind::Matrix, true }, { "Mains", Kind::Main, true } };
+        static const Type ts[kTypes] = { { "Canals mono", Kind::Channel, false, "" }, { "Canals estèreo", Kind::Channel, true, "" },
+                                         { "Busos POST", Kind::Bus, true, "post" }, { "Matrius", Kind::Matrix, true, "" },
+                                         { "Mains", Kind::Main, true, "" }, { "Busos PRE", Kind::Bus, true, "pre" },
+                                         { "Subgrups", Kind::Bus, true, "sub" } };
         return ts[juce::jlimit (0, kTypes - 1, t)];
     }
     struct Row
@@ -4096,7 +4121,7 @@ private:
     {
         Row r;
         r.type = std::make_unique<juce::ComboBox>();
-        for (int k = 0; k < kTypes; ++k) r.type->addItem (U (kType (k).name), k + 1);
+        for (int k : kShown) r.type->addItem (U (kType (k).name), k + 1);
         r.type->setSelectedId (t + 1, juce::dontSendNotification);
         r.count = std::make_unique<juce::ComboBox>();
         for (int k = 1; k <= kMaxCount; ++k) r.count->addItem (juce::String (k), k);
@@ -4176,7 +4201,9 @@ private:
         {
             const int t = r.type->getSelectedId() - 1, n = r.count->getSelectedId();
             saved.add (juce::String (t) + ":" + juce::String (n));
-            for (int i = 0; i < n; ++i) ses.selected = ses.model.addStrip (kType (t).kind, kType (t).stereo);
+            const Type& ty = kType (t);
+            for (int i = 0; i < n; ++i)
+                ses.selected = ty.kind == Kind::Bus ? ses.model.addBus (ty.mode, ty.stereo) : ses.model.addStrip (ty.kind, ty.stereo);
         }
         ses.settings->setValue ("stripList", saved.joinIntoString (","));
         ses.changed();
@@ -4398,6 +4425,9 @@ public:
 
     void initialise (const juce::String& cmd) override
     {
+       #if JUCE_WINDOWS
+        winAppStart();                                      // (el monitor sona per ASIO: Windows no sap que sona)
+       #endif
         // --shot carpeta: captures de la finestra (per revisar el disseny) i surt
         const auto args = juce::StringArray::fromTokens (cmd, true);
         const int k = args.indexOf ("--shot");
@@ -4656,7 +4686,9 @@ public:
         {
             m.addItem (10, "Afegeix un canal mono");
             m.addItem (11, U ("Afegeix un canal estèreo"));
-            m.addItem (12, "Afegeix un bus");
+            m.addItem (12, U ("Afegeix un bus PRE"));
+            m.addItem (19, U ("Afegeix un bus POST"));
+            m.addItem (25, U ("Afegeix un subgrup"));
             m.addItem (13, "Afegeix una matriu");
             m.addItem (14, "Afegeix un main");
             m.addItem (18, U ("Crea una llista de canals..."));
@@ -4764,7 +4796,9 @@ public:
             case 5: openRecordDialog (s); break;
             case 10: s.selected = s.model.addStrip (Kind::Channel, false); revealNew(); s.changed(); break;
             case 11: s.selected = s.model.addStrip (Kind::Channel, true); revealNew(); s.changed(); break;
-            case 12: s.selected = s.model.addStrip (Kind::Bus, true); revealNew(); s.changed(); break;
+            case 12: s.selected = s.model.addBus ("pre"); revealNew(); s.changed(); break;
+            case 19: s.selected = s.model.addBus ("post"); revealNew(); s.changed(); break;
+            case 25: s.selected = s.model.addBus ("sub"); revealNew(); s.changed(); break;
             case 13: s.selected = s.model.addStrip (Kind::Matrix, true); revealNew(); s.changed(); break;
             case 14: s.selected = s.model.addStrip (Kind::Main, true); revealNew(); s.changed(); break;
             case 15: s.model.removeStrip (s.selected); s.selected = -1; s.changed(); break;
@@ -5035,6 +5069,7 @@ private:
         v.setOrdering (true); snap ("mixer_canals_tots_lliure"); v.setOrdering (false);
         m.clearAllOrder(); lm.publish();
         v.setOrdering (true); snap ("mixer_canals_ordena"); v.setOrdering (false);
+        m.setFlag (mixer::kMonitorId, "sofCue", true);                     // SOF › CUE: el SOLO del bus del SOF
         v.setSof (bus); snap ("mixer_canals_sof");
         {
             const int sub = m.addStrip (Kind::Bus, true);
@@ -5045,6 +5080,7 @@ private:
             m.removeStrip (sub); lm.publish();
         }
         v.setSof (-1);
+        m.setFlag (mixer::kMonitorId, "sofCue", false);
         v.setBank (2); snap ("mixer_canals_busos");
         v.setBank (0);
         v.setPage (1); snap ("mixer_canal");

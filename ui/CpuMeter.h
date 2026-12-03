@@ -17,8 +17,9 @@
 //           treu CPU...): és aquí on pujar el buffer ajuda.
 //   INTERF. el temps de CPU que fa servir el fil de la interfície (dibuixar, mesuradors...), mesurat amb el
 //           rellotge de CPU del mateix fil. Si va al 100 %, la interfície no dona l'abast i pot treure CPU a l'àudio.
-// Els talls: els que se senten (AudioBlockLoad::timeline), o els avisos del controlador si l'entrada i la sortida són
-// targetes diferents. Clic = posa a zero.
+// Els talls: els que se senten (AudioBlockLoad::timeline) o, si la targeta no diu l'hora dels blocs (l'ASIO de JUCE),
+// els blocs que no han arribat a temps (AudioBlockLoad::overrun); o els avisos del controlador si l'entrada i la
+// sortida són targetes diferents. Clic = posa a zero.
 // D'on surten ÀUDIO, BUFFER i els talls: CpuSource. Amb la targeta aquí (AudioDeviceManager i AudioBlockLoad), o les
 // que arriben d'un altre lloc (el Console Lab Mixer: el motor és una altra app). INTERF. sempre és la d'aquí.
 // ------------------------------------------------------------------------------------------------------------
@@ -26,10 +27,13 @@
  #include <mach/mach.h>
 #elif JUCE_LINUX || JUCE_BSD
  #include <time.h>
+#elif JUCE_WINDOWS
+bool winThreadCpu (double& cpu, double& clock);          // (src/WinRealtime.cpp: <windows.h>, a part)
 #endif
 
-// Segons de CPU que ha fet servir el fil que crida (-1 si no es pot saber)
-inline double currentThreadCpuSeconds()
+// La CPU que ha fet servir el fil que crida i un rellotge, en la mateixa unitat (el que compta és la proporció): al Mac
+// i a Linux, segons; a Windows, cicles del rellotge del processador (vegeu WinRealtime.cpp). false si no es pot saber.
+inline bool currentThreadCpu (double& cpu, double& clock)
 {
 #if JUCE_MAC || JUCE_IOS
     const mach_port_t t = mach_thread_self();
@@ -37,15 +41,22 @@ inline double currentThreadCpuSeconds()
     mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
     const kern_return_t kr = thread_info (t, THREAD_BASIC_INFO, (thread_info_t) &info, &count);
     mach_port_deallocate (mach_task_self(), t);
-    if (kr != KERN_SUCCESS) return -1.0;
-    return (double) info.user_time.seconds + (double) info.user_time.microseconds * 1.0e-6
-         + (double) info.system_time.seconds + (double) info.system_time.microseconds * 1.0e-6;
+    if (kr != KERN_SUCCESS) return false;
+    cpu = (double) info.user_time.seconds + (double) info.user_time.microseconds * 1.0e-6
+        + (double) info.system_time.seconds + (double) info.system_time.microseconds * 1.0e-6;
+    clock = juce::Time::getMillisecondCounterHiRes() * 0.001;
+    return true;
 #elif JUCE_LINUX || JUCE_BSD
     timespec ts {};
-    if (clock_gettime (CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return -1.0;
-    return (double) ts.tv_sec + (double) ts.tv_nsec * 1.0e-9;
+    if (clock_gettime (CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return false;
+    cpu = (double) ts.tv_sec + (double) ts.tv_nsec * 1.0e-9;
+    clock = juce::Time::getMillisecondCounterHiRes() * 0.001;
+    return true;
+#elif JUCE_WINDOWS
+    return winThreadCpu (cpu, clock);
 #else
-    return -1.0;
+    juce::ignoreUnused (cpu, clock);
+    return false;
 #endif
 }
 
@@ -54,6 +65,7 @@ struct CpuSource
     std::function<float()> audio;                    // ÀUDIO (0..1)
     std::function<float()> worst;                    // el bloc més lent des de l'última vegada (0..1; el posa a zero)
     std::function<int()> talls, lastLost, maxLost, small;   // els que se senten (AudioBlockLoad)
+    std::function<bool()> timed;                     // la targeta diu l'hora dels blocs (si no, els talls són els blocs tard)
     std::function<int()> xruns;                      // els avisos del controlador (-1: no se sap)
     std::function<bool()> combined;                  // entrada i sortida, targetes diferents
     std::function<void()> clear;                     // clic: els talls a zero
@@ -76,6 +88,7 @@ public:
         c.lastLost = [&blocks] { return blocks.lastLost.load(); };
         c.maxLost = [&blocks] { return blocks.maxLost.load(); };
         c.small = [&blocks] { return blocks.small.load(); };
+        c.timed = [&blocks] { return blocks.timed.load(); };
         c.xruns = [&dm] { return dm.getXRunCount(); };
         c.combined = [&dm]
         {
@@ -104,8 +117,13 @@ public:
                 "SORTIDES i APLICAR (en fa un agregat, amb una de rellotge i l'altra corregint la deriva).");
         else
         {
-            t << juce::String::fromUTF8 ("\nTALLS: els que se senten (")
-              << juce::String (AudioBlockLoad::kAudible) << juce::String::fromUTF8 (" mostres o més que no han sonat).");
+            if (src.timed == nullptr || src.timed())
+                t << juce::String::fromUTF8 ("\nTALLS: els que se senten (")
+                  << juce::String (AudioBlockLoad::kAudible) << juce::String::fromUTF8 (" mostres o més que no han sonat).");
+            else
+                t << juce::String::fromUTF8 ("\nTALLS: els blocs que no han arribat a temps (BUFFER per sobre del 100 %: amb "
+                                             "l'ASIO, un tall). La targeta no diu l'hora dels blocs (amb JUCE, a Windows cap "
+                                             "ho fa): un tall que no sigui culpa del motor no es veu.");
             if (const int lost = src.lastLost(); lost > 0)
                 t << juce::String::fromUTF8 (" L'últim: ") << lost << juce::String::fromUTF8 (" mostres; el més llarg: ")
                   << src.maxLost() << ".";
@@ -201,10 +219,13 @@ private:
         buffer.smooth = juce::jmax (w, buffer.smooth * 0.75f);
         buffer.peak = juce::jmax (w, buffer.peak - 0.01f);
         // Interfície: CPU del fil de missatges (aquest temporitzador hi corre) entre dues crides
-        const double cpu = currentThreadCpuSeconds(), wall = juce::Time::getMillisecondCounterHiRes() * 0.001;
-        if (cpu < 0.0) ui.known = false;
-        else if (lastCpu >= 0.0 && wall > lastWall) feed (ui, (float) ((cpu - lastCpu) / (wall - lastWall)));
-        lastCpu = cpu; lastWall = wall;
+        double cpu = 0.0, clock = 0.0;
+        if (! currentThreadCpu (cpu, clock)) ui.known = false;
+        else
+        {
+            if (lastCpu >= 0.0 && clock > lastClock) feed (ui, (float) ((cpu - lastCpu) / (clock - lastClock)));
+            lastCpu = cpu; lastClock = clock;
+        }
         const int x = xruns();
         if (x > lastX) flash = 12;                                        // un tall nou: la vora en vermell uns segons
         lastX = x;
@@ -214,7 +235,7 @@ private:
 
     CpuSource src;
     Load audio, ui, buffer;
-    double lastCpu = -1.0, lastWall = 0.0;
+    double lastCpu = -1.0, lastClock = 0.0;
     int base = -1, lastX = 0, flash = 0;
     bool isCombined = false;
 };

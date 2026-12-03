@@ -89,6 +89,12 @@ if (CLMIXER_BUILD_PLUGINS)
     if (APPLE)
         set (CLMIXER_COPY_PLUGIN TRUE)
     endif()
+    # (el moduleinfo.json del VST3 el fa un programa que carrega el plugin: compilant per a Windows des del Mac,
+    #  tools/clang-cl-win.cmake, no es pot executar)
+    set (CLMIXER_VST3_MANIFEST TRUE)
+    if (CMAKE_CROSSCOMPILING)
+        set (CLMIXER_VST3_MANIFEST FALSE)
+    endif()
     juce_add_plugin (CLMLtcGen
         PRODUCT_NAME              "CLM Generador LTC"
         COMPANY_NAME              "DavidsSound"
@@ -104,7 +110,8 @@ if (CLMIXER_BUILD_PLUGINS)
         AU_MAIN_TYPE              kAudioUnitType_Effect
         MICROPHONE_PERMISSION_ENABLED TRUE
         MICROPHONE_PERMISSION_TEXT "El Generador LTC obre la targeta de so (no fa servir el que hi entra)."
-        COPY_PLUGIN_AFTER_BUILD   ${CLMIXER_COPY_PLUGIN})
+        COPY_PLUGIN_AFTER_BUILD   ${CLMIXER_COPY_PLUGIN}
+        VST3_AUTO_MANIFEST        ${CLMIXER_VST3_MANIFEST})
     target_sources (CLMLtcGen PRIVATE plugins/ltcgen/LtcGen.cpp)
     target_include_directories (CLMLtcGen PRIVATE core ui)
     target_compile_definitions (CLMLtcGen PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)

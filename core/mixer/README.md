@@ -132,7 +132,8 @@ en estèreo, un 3 % d'un nucli; 24 prestatgeries de 48 dB/oct, un 9 % (la mateix
 Un envio va d'una tira a una altra, amb nivell, pan, ON i presa: **in** (després del guany d'entrada), **pre**
 (abans del fader) o **post**. Als **busos** mana el mode del bus (`"mode"`: `pre`, `post` o `sub`, `Model::busMode`)
 sobre el `tap` de cada envio; `sub` (subgrup) va al motor com a post a 0 dB i sense pan (el `lvl` i el `pan` de l'envio
-es guarden, per si el bus torna a PRE o POST). Les escenes sense `"mode"`: `busModes()` el treu dels envios. Es pot enviar de qualsevol tira a qualsevol altra mentre no faci un bucle: el model no
+es guarden, per si el bus torna a PRE o POST). Un bus nou: `addStrip (Kind::Bus)` el fa POST; `addBus (mode)`, amb
+el mode que es vulgui (el menú Canal i la llista de canals). Les escenes sense `"mode"`: `busModes()` el treu dels envios. Es pot enviar de qualsevol tira a qualsevol altra mentre no faci un bucle: el model no
 ho deixa (`canSend`), i el motor descarta el que en faci un. Mono / estèreo: a una tira mono hi arriba (L+R)/2; d'una
 presa mono a una tira estèreo, pan de potència constant; d'estèreo a estèreo, balanç.
 
@@ -153,7 +154,7 @@ el `MonRing` (si en té: el control en vol el so). Amb `phys >= 0`, també direc
 (després de les sortides del xou: hi trepitja el que hi surti; si `phys` és l'última, sola, L + R a mitges).
 
 - **Al `Model`** (el d'un control): els solos (`soloed()`, `setSolo`, `clearSolo`; EXCLUSIU, `excl`: encendre'n un apaga
-  els altres) i els valors (`monitor()`, `setMonitor`; es llegeixen i s'escriuen com els d'una tira, amb l'id
+  els altres; SOF › CUE, `sofCue`: el fa el control, que encén el SOLO del bus del SOF; el motor no el mira) i els valors (`monitor()`, `setMonitor`; es llegeixen i s'escriuen com els d'una tira, amb l'id
   `kMonitorId`: `getNum (kMonitorId, "lvl")`). No es desen, no canvien `version()` (no cal desar, no fan cap pas de
   desfer) però sí `stateVersion()` (`soloVersion()`, `monitorVersion()`). `monitorCfg (solos, valors)` fa un `MonCfg`
   amb les tires d'ara: el motor el fa per a cada control amb el que aquell li ha dit. Les escenes no el criden (ja no hi
