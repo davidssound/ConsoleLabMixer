@@ -60,6 +60,10 @@ function (clmixer_app target product bundle)
         target_sources (${target} PRIVATE src/Natiu.mm)
         set_source_files_properties (src/Natiu.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-O2")
         target_link_libraries (${target} PRIVATE "-weak_framework ScreenCaptureKit" "-framework SystemConfiguration")
+        # (reconèixer què entra per cada canal: el classificador de sons d'Apple, macOS 12 o més; src/Escolta.h)
+        target_sources (${target} PRIVATE src/Escolta.mm)
+        set_source_files_properties (src/Escolta.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-O2")
+        target_link_libraries (${target} PRIVATE "-weak_framework SoundAnalysis" "-framework AVFoundation" "-framework CoreMedia")
     endif()
     target_link_libraries (${target}
         PRIVATE

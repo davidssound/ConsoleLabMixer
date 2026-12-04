@@ -10,6 +10,7 @@
 #include "mixer/Scenes.h"
 #include "mixer/Sync.h"
 #include "mixer/MonitorStream.h"
+#include "mixer/Recon.h"
 #include "../ui/AudioBlockLoad.h"      // els talls que se senten (el mesurador de CPU)
 #include "../fxkit/dyn/spltd/spl_transient_designer.cpp"   // l'original del David (per comparar SplTdCircuit)
 #include <chrono>
@@ -1098,6 +1099,152 @@ int main()
         CHECK (near (hzPre, 1000, 80) && near (pre, -6.0, 1.5), "PRE EQ: el sinus d'1 kHz a -6 dBFS es veu a %.0f Hz, %.1f dBFS", hzPre, pre);
         CHECK (near (hzPost, 1000, 80) && near (post, 6.0, 1.5), "POST EQ (+12 dB a 1 kHz): %.0f Hz, %.1f dBFS", hzPost, post);
         CHECK (near (hz2, 5000, 300) && near (other, -6.0, 1.5), "l'altra tira (5 kHz): %.0f Hz, %.1f dBFS", hz2, other);
+    }
+
+    std::printf ("--- Escoltar l'entrada dels canals (Engine::setListen) ---\n");
+    {
+        // Canal 1 mono (+6 dB de guany), un d'estèreo i el canal 2, que no s'escolta. Cada anell rep l'entrada de la tira
+        // després del guany (TapInput): la mono a L i R, l'estèreo cada costat al seu.
+        Model m; m.newScene (2);
+        const auto ids = mainFirst (m);
+        const int ch1 = ids[1], ch2 = ids[2];
+        const int st = m.addStrip (Kind::Channel, true);
+        m.setNum (ch1, "trim", 6);
+        const int stL = (int) m.getNum (st, "in/l", -1), stR = (int) m.getNum (st, "in/r", -1);
+        Engine e; e.prepare (48000);
+        e.setListen ({ ch1, st });
+        e.publish (m.state());
+        Card c (256, 4, 2);
+        for (int i = 0; i < c.N; ++i)
+        {
+            c.in[0][(size_t) i] = 0.25f; c.in[1][(size_t) i] = 0.5f;
+            if (stL >= 0 && stL < 4) c.in[(size_t) stL][(size_t) i] = 0.1f;
+            if (stR >= 0 && stR < 4) c.in[(size_t) stR][(size_t) i] = -0.2f;
+        }
+        c.run (e, 8);
+        auto r1 = e.listenRing (ch1), rs = e.listenRing (st);
+        std::vector<float> buf (2 * 4096);
+        uint64_t first = 0;
+        const int n1 = r1 != nullptr ? r1->read (buf.data(), 4096, first) : 0;
+        const float a = n1 > 0 ? buf[(size_t) (2 * n1 - 2)] : 0.0f, b = n1 > 0 ? buf[(size_t) (2 * n1 - 1)] : 0.0f;
+        const int ns = rs != nullptr ? rs->read (buf.data(), 4096, first) : 0;
+        const float sl = ns > 0 ? buf[(size_t) (2 * ns - 2)] : 0.0f, sr = ns > 0 ? buf[(size_t) (2 * ns - 1)] : 0.0f;
+        CHECK (n1 == 8 * 256 && near (a, 0.25 * 1.99526, 1e-4) && a == b, "canal mono: %d mostres, l'entrada amb el guany (%.4f) a L i R (%.4f)", n1, a, b);
+        CHECK (ns == 8 * 256 && near (sl, 0.1, 1e-5) && near (sr, -0.2, 1e-5), "canal estèreo: L %.3f, R %.3f", sl, sr);
+        CHECK (e.listenRing (ch2) == nullptr, "un canal que no s'escolta no té anell");
+        // treure'n una tira i després parar: els anells se'n van del registre i el vell ja no rep res
+        m.removeStrip (st);
+        e.publish (m.state()); c.run (e, 2);
+        const bool gone = e.listenRing (st) == nullptr && rs->available() == 0;
+        e.setListen ({});
+        e.publish (m.state()); c.run (e, 2);
+        r1->read (buf.data(), 4096, first);
+        c.run (e, 4);
+        CHECK (gone && e.listenRing (ch1) == nullptr && r1->available() == 0, "tira esborrada o parar d'escoltar: sense anell, i el vell ja no rep res");
+    }
+
+    std::printf ("--- Reconèixer què entra (Recon.h) ---\n");
+    {
+        using namespace mixer::recon;
+        // L'espectre: un sinus a 60 Hz, a 1 kHz i a 9 kHz, cadascun a la seva banda
+        auto tone = [] (double hz, float amp, double secs, Listener& l, double t0 = 0.0)
+        {
+            std::vector<float> x ((size_t) (secs * 48000));
+            for (size_t i = 0; i < x.size(); ++i) x[i] = amp * (float) std::sin (2.0 * 3.14159265358979 * hz * (t0 + (double) i / 48000.0));
+            l.audio (x.data(), (int) x.size(), 48000.0);
+        };
+        Listener lo, mid, hi;
+        tone (60, 0.1f, 3, lo); tone (1000, 0.1f, 3, mid); tone (9000, 0.1f, 3, hi);
+        CHECK (lo.bands()[Sub] > 0.8f && mid.bands()[Mid] > 0.8f && hi.bands()[Air] > 0.8f,       // (filtres de 2n ordre: se n'escapa una mica)
+               "bandes: 60 Hz %.2f a <100 Hz, 1 kHz %.2f a 400-2k, 9 kHz %.2f a >6k", lo.bands()[Sub], mid.bands()[Mid], hi.bands()[Air]);
+        CHECK (near (lo.heardSecs(), 3.0, 0.01) && near (lo.peakDb(), -23.0, 0.3), "ha sonat %.2f s, nivell %.1f dBFS (sinus de 0,1: -23)", lo.heardSecs(), lo.peakDb());
+        // Només compten els moments forts: 4 s de veu forta i després 4 s fluixos (la guitarra del costat, per la sang)
+        Listener v;
+        tone (1000, 0.5f, 4, v); tone (1000, 0.005f, 4, v, 4.0);
+        for (double t = 0; t + 1.5 <= 8.0; t += 0.75)
+            v.window (t, t + 1.5, t + 1.5 <= 4.0 ? std::vector<std::pair<std::string, float>> { { "speech", 0.9f } }
+                                                 : std::vector<std::pair<std::string, float>> { { "plucked_string_instrument", 0.9f }, { "guitar", 0.9f } });
+        const auto ve = v.evidence();
+        CHECK (decide (ve).key == "speech" && ve.c ("guitar") < 0.3f, "la veu forta mana (%s; guitarra %.2f, dels moments fluixos)", decide (ve).key.c_str(), ve.c ("guitar"));
+        // Les etiquetes: la concreta (la que diu l'instrument) abans que la de la família
+        auto ev = [] (std::map<std::string, float> c, Bands b, float secs = 10) { Evidence e; e.conf = std::move (c); e.bands = b; e.secs = secs; return e; };
+        const Bands flat { 0.05f, 0.4f, 0.4f, 0.1f, 0.05f };
+        CHECK (decide (ev ({ { "plucked_string_instrument", 0.82f }, { "guitar", 0.78f }, { "electric_guitar", 0.48f } }, flat)).key == "egtr"
+               && decide (ev ({ { "keyboard_musical", 0.4f }, { "piano", 0.33f } }, flat)).key == "piano"
+               && decide (ev ({ { "speech", 0.98f } }, flat)).key == "speech",
+               "guitarra elèctrica, piano i veu parlada (la concreta, no la família)");
+        CHECK (decide (ev ({ { "synthesizer", 0.6f } }, { 0.6f, 0.3f, 0.05f, 0.03f, 0.02f })).key == "synthbass"
+               && decide (ev ({ { "synthesizer", 0.6f } }, flat)).key == "synth",
+               "un sintetitzador amb l'energia per sota de 100 Hz és un baix");
+        CHECK (decide (ev ({ { "acoustic_guitar", 0.5f }, { "bass_guitar", 0.37f } }, { 0.16f, 0.61f, 0.21f, 0.02f, 0.0f })).key == "agtr"
+               && decide (ev ({ { "acoustic_guitar", 0.5f }, { "bass_guitar", 0.37f } }, { 0.6f, 0.35f, 0.05f, 0.0f, 0.0f })).key == "bass",
+               "una acústica (la caixa, 100-250 Hz) no és un baix; amb l'energia per sota de 100 Hz, sí");
+        CHECK (decide (ev ({ { "speech", 0.9f } }, flat, 0.5f)).key.empty() && decide (ev ({ { "speech", 0.2f } }, flat)).key.empty(),
+               "poc so o res prou segur: no se sap");
+        // La bateria, tots els canals alhora: el multipista d'un concert, a mig concert (3 minuts)
+        std::vector<Evidence> kit = {
+            ev ({ { "percussion", .45f }, { "drum", .45f }, { "bass_drum", .42f }, { "drum_kit", .33f }, { "snare_drum", .29f } }, { .88f, .12f, 0, 0, 0 }),
+            ev ({ { "percussion", .88f }, { "drum", .57f }, { "snare_drum", .56f }, { "drum_kit", .41f }, { "bass_drum", .38f } }, { .05f, .66f, .19f, .04f, .06f }),
+            ev ({ { "percussion", .47f }, { "drum", .40f }, { "cymbal", .36f }, { "drum_kit", .34f }, { "snare_drum", .32f }, { "hi_hat", .31f } }, { .04f, .14f, .10f, .08f, .64f }),
+            ev ({ { "percussion", .42f }, { "drum", .29f }, { "drum_kit", .23f }, { "snare_drum", .22f } }, { .11f, .69f, .12f, .04f, .04f }),
+            ev ({ { "percussion", .35f }, { "drum", .26f }, { "plucked_string_instrument", .25f } }, { .31f, .60f, .07f, .01f, .01f }),
+            ev ({ { "percussion", .39f }, { "drum", .32f }, { "plucked_string_instrument", .32f } }, { .15f, .61f, .12f, .03f, .09f }),
+            ev ({ { "percussion", .51f }, { "drum", .39f }, { "drum_kit", .32f }, { "snare_drum", .29f } }, { .13f, .55f, .15f, .03f, .14f }),
+            ev ({ { "bass_guitar", .91f }, { "plucked_string_instrument", .6f } }, { .65f, .34f, .01f, 0, 0 }),
+            ev ({ { "speech", .72f } }, { .02f, .40f, .52f, .05f, .01f }) };
+        const auto g = assign (kit);
+        std::string got;
+        for (const auto& x : g) got += x.key + " ";
+        CHECK (got == "kick snare hihat tom tom oh oh bass speech ", "bombo, caixa, charles, dos toms, dos aeris, baix i veu: %s", got.c_str());
+        CHECK (decide (kit[1]).key != "snare", "(la caixa sola, sense els altres, no se sap: %s)", decide (kit[1]).key.c_str());
+        const auto nm = numbered ({ "TOM", "TOM", "", "VEU", "TOM" });
+        CHECK (nm == std::vector<std::string> ({ "TOM 1", "TOM 2", "", "VEU", "TOM 3" }), "noms repetits, numerats: %s, %s, %s", nm[0].c_str(), nm[1].c_str(), nm[4].c_str());
+        bool table = true;
+        for (const auto& l : labelMap()) table &= std::string (l.key) == "drums" || source (l.key) != nullptr;
+        CHECK (table, "cada etiqueta porta a un instrument de la taula");
+
+        // L'EQ de partida. L'espectre fi: un sinus d'1 kHz surt a la banda d'1 kHz (i no n'hi ha fins que hi ha so)
+        Listener one;
+        const bool none = one.spectrum().empty();
+        tone (1000, 0.1f, 2, one);
+        const auto sp = one.spectrum();
+        int top = 0;
+        for (int i = 1; i < (int) sp.size(); ++i) if (sp[(size_t) i] > sp[(size_t) top]) top = i;
+        CHECK (none && (int) sp.size() == kSpecBands && std::abs (std::log2 (specFreq (top) / 1000.0)) < 1.0 / 12.0,
+               "espectre fi: un sinus d'1 kHz, a la banda de %.0f Hz", specFreq (top));
+        // Un espectre que baixa 3 dB per octava, i el mateix amb un bony de 5 dB a una freqüència
+        auto spectrum = [] (double bumpHz, float bumpDb)
+        {
+            std::vector<float> v;
+            for (int i = 0; i < kSpecBands; ++i)
+            {
+                const double o = std::log2 (specFreq (i) / 1000.0), d = bumpHz > 0 ? std::log2 (specFreq (i) / bumpHz) : 99.0;
+                v.push_back ((float) (-3.0 * o + bumpDb * std::exp (-0.5 * (d * d) / (0.15 * 0.15))));
+            }
+            return v;
+        };
+        auto has = [] (const std::vector<mixer::pq::Band>& eq, double f, double gMin, double gMax, double tolOct = 1.0 / 6.0)
+        {
+            for (const auto& b : eq) if (std::abs (std::log2 (b.f / f)) <= tolOct && b.g >= gMin && b.g <= gMax) return true;
+            return false;
+        };
+        const auto kickFlat = eqFor ("kick", spectrum (0, 0), 30), kickBox = eqFor ("kick", spectrum (420, 5), 30);
+        CHECK (kickFlat.size() == 2 && has (kickFlat, 60, 2, 2) && has (kickFlat, 4000, 3, 3),
+               "bombo sense res que sobresurti: només els realços de la recepta (+2 a 60 Hz, +3 a 4 kHz)");
+        CHECK (kickBox.size() == 3 && has (kickBox, 420, -6, -3), "bombo amb un bony a 420 Hz: el tall hi va (%s)",
+               [&] { std::string t; for (const auto& b : kickBox) t += std::to_string ((int) b.f) + " Hz " + std::to_string (b.g).substr (0, 4) + " dB  "; return t; }().c_str());
+        const auto kickClick = eqFor ("kick", spectrum (4000, 5), 30);
+        CHECK (! has (kickClick, 4000, 0.5, 6), "bombo que ja té el clic (un bony a 4 kHz): no s'hi realça");
+        const auto vox = eqFor ("vox", spectrum (3800, 5), 100);
+        CHECK (has (vox, 3800, -4, -2) && ! has (vox, 3500, 0.5, 6, 0.5), "veu dura a 3,8 kHz: hi talla i no hi posa la presència");
+        bool sorted = true, limits = true;
+        for (size_t k = 0; k < vox.size(); ++k)
+        {
+            sorted &= k == 0 || vox[k - 1].f <= vox[k].f;
+            limits &= std::abs (vox[k].g) <= 6.0 && vox[k].f >= 100.0;
+        }
+        CHECK (sorted && limits && eqFor ("vox", {}, 100).size() == 2 && eqFor ("?", spectrum (420, 5), 30).empty(),
+               "ordenada per freqüència, cap moviment de més de 6 dB; sense espectre, només la recepta; sense instrument, res");
     }
 
     std::printf ("--- Solo i monitor (un per control) ---\n");

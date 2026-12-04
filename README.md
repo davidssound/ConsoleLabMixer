@@ -299,6 +299,24 @@ xarxa (vegeu "Motor i controls").
   tota la tira; a CANAL, la franja del nom i la caixa del fader). **FORT** (al costat de COLOR, o al menú del color)
   fa que el mateix color es vegi més. Es desa amb el xou, i "NOM I COLOR" l'enganxa a una altra tira (també FORT).
 - A la pàgina CANAL, **◀ ▶** van al canal anterior o al següent, en l'ordre de TOTS.
+- **Reconeix les entrades** (Canal → Reconeix les entrades..., per a la prova de so): **● ESCOLTA** i el motor escolta
+  l'entrada de tots els canals mentre sonen (un per un o tota la banda). Un classificador de sons diu què hi entra (el
+  d'Apple, el que fa anar el Neural Engine: macOS 12 o més; a Windows encara no n'hi ha) i, per a cada canal, la
+  finestra proposa un **nom** curt (BOMBO, CAIXA, CHARLES, TOM, OH, BAIX, GTR ELÈC, GTR ACÚS, PIANO, VEU, SAXO...;
+  numerats si se'n repeteixen: TOM 1, TOM 2), el **color** de la família (bateria vermell, percussió rosa, baix marró,
+  guitarres taronja, teclats verd, veus cel, vents groc, cordes lila, públic gris), un **LO CUT** de partida (veu
+  100 Hz, guitarra 90, charles 250, bombo 30...) i una **EQ de partida** (la columna EQ, amb la corba; amb el ratolí a
+  sobre, les bandes): una recepta per instrument amb **talls on sobra**, segons el que sent (el motor mira l'espectre
+  del canal a sisens d'octava i talla on fa un bony: la caixa del bombo, el fang i la duresa de la veu, el bum d'una
+  acústica...; com més sobresurt, més fort, fins a -4/-6 dB), i **realços suaus** (+1,5/+3 dB: el clic del bombo, la
+  presència, l'aire), que no es fan si allà ja sobresurt o hi ha un tall a prop. El nom es pot editar; **APLICA** posa
+  als canals marcats el que es vulgui (NOM, COLOR, LO CUT, EQ: substitueix les bandes de l'EQ que hi hagi) i es pot
+  desfer. El que sent no passa mai pel so: s'escolta al costat, i la latència no
+  hi compta. La bateria, el classificador només sap que és bateria: quina peça és ho diu l'espectre, comparant els
+  canals entre ells (el bombo, el que té més greus; el charles, més aguts; la caixa, la que s'assembla més a una caixa;
+  aeris i toms, pels aguts). Amb tota la banda tocant, cada micro sent els altres: només compten els moments en què
+  el canal sona fort. Provat amb el multipista d'un concert (17 canals, a mig concert): en 3 minuts, n'encerta
+  13-15. Amb el ratolí sobre una fila, què n'ha dit el classificador. Tancar la finestra para d'escoltar.
 - **Desfer i refer:** Edita → Desfés (⌘Z) i Refés (⇧⌘Z). Desfà qualsevol canvi del xou (valors, tires, envios,
   inserts, ordre, colors...), fins a 200 passos, també cridar una escena. Moure un fader o girar un potenciòmetre
   seguit és un sol pas. No desfà els solos (no són del xou), la llista d'escenes ni els paràmetres de dins d'un plugin
@@ -756,7 +774,10 @@ El plugin LTC no es copia sol a la carpeta de VST3.
   ho aconsegueix o per què no. Amb `open` (`open -n "Console Lab Mixer.app" --stdout fitxer --args --connect-test
   10.0.1.30`) és l'app de debò, amb el seu permís de Xarxa local; des d'un terminal, el del terminal.
 - `"Console Lab Mixer" --shot carpeta`: captures de les pàgines (CANAL també sense gràfics) i dels diàlegs de targetes, de gravació i d'escenes, i
-  la finestra d'un plugin amb la barra, la pantalla de càrrega (i la de sense motor, per triar-ne un altre), i el de GANGS (amb un motor a dins, sense targeta: no desa res).
+  la finestra d'un plugin amb la barra, la pantalla de càrrega (i la de sense motor, per triar-ne un altre), el de GANGS i el de reconèixer les entrades (amb un motor a dins, sense targeta: no desa res).
+- `"Console Lab Mixer Motor" --recon-test`: reconèixer què entra, pel motor i el classificador d'Apple: veu (la fa
+  `say`), un charles i una guitarra acústica (Apple Loops, si hi són) i un canal en silenci; i la proposta (nom, color,
+  LO CUT, EQ de partida). Les regles (sense el classificador) són a `mixer_tests`.
 - `"Console Lab Mixer Motor" --record-test`: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, pel mateix camí
   que el botó GRAVA, i llegeix els WAV (canals, mostres, format, nivell).
 - `"Console Lab Mixer" --template-test`: les plantilles, en una carpeta temporal: desar-ne una no toca el xou (ni el
@@ -812,8 +833,9 @@ src/MixerMain.cpp    el control (la interfície): pàgines CANALS / CANAL / E/S,
 src/ControlSession.h la sessió del control: la còpia del xou (Sync.h), els mesuradors i l'estat del motor, les ordres,
                      els fitxers, la connexió (i engegar el motor)
 src/MotorMain.cpp    el motor (l'app Console Lab Mixer Motor): la seva finestra i les proves del motor (--plugin-selftest,
-                     --scene-test, --record-test, --multicard-test...)
-src/MotorSession.h   la sessió del motor: xou, motor, fils, targeta, plugins, MIDI i LTC, gravar, escenes, desfer
+                     --scene-test, --record-test, --recon-test, --multicard-test...)
+src/MotorSession.h   la sessió del motor: xou, motor, fils, targeta, plugins, MIDI i LTC, gravar, escenes, desfer,
+                     escoltar (reconèixer què entra)
 src/MotorServer.h    el motor escolta els controls: el protocol, l'estat ("t") i els mesuradors
 src/MotorPanels.h    les finestres de la targeta del motor (diverses targetes; el controlador a Windows)
 src/TallsLog.h       el registre de talls del motor (talls.log): els últims blocs i el que ha passat abans
@@ -828,6 +850,8 @@ src/Natiu.h, .mm     el que demana el sistema (Mac): portar una app al davant, e
 src/PluginScan.h     la cerca de plugins (al fil principal, dient per on va)
 src/PluginBrowser.h  "+ PLUGIN": la finestra per triar-ne un (cerca, fabricants, plugins, recents)
 src/MultiCard.*      diverses targetes a la vegada: l'agregat de CoreAudio (Mac)
+src/Escolta.h, .mm   reconèixer què entra per cada canal: el classificador de sons d'Apple (SoundAnalysis), en una cua
+                     a part (què se'n fa: core/mixer/Recon.h)
 src/WinAdreces.cpp   Windows: les adreces IPv4 de debò (sense les de multidifusió ni les desconnectades) i el nom (mDNS)
 plugins/ltcgen/      el plugin CLM Generador LTC (VST3, AU, app autònoma)
 xarxa/               la xarxa d'àudio: el driver del Mac (XarxaDriver.cpp, Info.plist; CLM i CLM Targetes), l'anell
@@ -842,7 +866,8 @@ core/mixer/          el nucli del mesclador (vegeu core/mixer/README.md): MixerM
                      motor i els controls), MixerEngine (motor),
                      TaskPool (fils), FxInsert (els efectes nostres als inserts), MixerState, ProEq (l'EQ: la Pro-Q 3),
                      Shown (els models dels menús), Scenes (les escenes), Timecode (LTC, MTC, MSC; el
-                     generador d'LTC)
+                     generador d'LTC), Recon (reconèixer què entra: l'instrument, el nom, el color, el LO CUT i
+                     l'EQ de partida)
 core/...             el nucli copiat de M32Emu (tools/nucli.txt)
 fxkit/               els efectes com a plugins (so, pantalla, finestra), compartit amb Console Lab (fxkit/README.md)
 ui/                  aspecte de la WING (WingLook.h), gràfics d'EQ i de dinàmica (Graphs.*), CPU (CpuMeter.h)

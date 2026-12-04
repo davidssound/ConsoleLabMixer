@@ -15,6 +15,7 @@
 #include "mixer/FxInsert.h"
 #include "mixer/Shown.h"
 #include "mixer/Scenes.h"
+#include "mixer/Recon.h"
 #include "../fxkit/ui/FxEditor.h"                // la finestra dels efectes (compartida amb M32Emu)
 #include "CpuMeter.h"
 #include "WingLook.h"
@@ -3641,6 +3642,338 @@ void openRecordDialog (Session& s)
     o.resizable = true;
     o.launchAsync();
 }
+
+// ---- Reconeix les entrades (Canal → Reconeix les entrades...) ----------------------------------------------------
+// El motor escolta l'entrada de tots els canals i un classificador de sons diu què hi entra (MotorSession.h, Escolta.h,
+// mixer/Recon.h). Per a cada canal, el que sent i la proposta: el nom (es pot editar), el color de la família, un LO
+// CUT i una EQ de partida (talls on sobra, realços suaus; substitueix la que hi ha). El que es marca s'aplica al xou
+// (es pot desfer). Tancar la finestra para d'escoltar.
+juce::String eqText (const std::vector<mixer::pq::Band>& eq)
+{
+    auto hz = [] (double f) { return f >= 1000.0 ? juce::String (f / 1000.0, f >= 10000.0 || std::abs (std::fmod (f, 1000.0)) < 1e-6 ? 0 : 1) + " kHz" : juce::String (juce::roundToInt (f)) + " Hz"; };
+    auto db = [] (double g) { return (g > 0 ? "+" : "") + juce::String (g, std::fmod (std::abs (g), 1.0) < 1e-6 ? 0 : 1) + " dB"; };
+    juce::StringArray v;
+    for (const auto& b : eq)
+        if (b.shape == mixer::pq::HighShelf) v.add (U ("prestatgeria ") + db (b.g) + U (" a ") + hz (b.f));
+        else if (b.shape == mixer::pq::HighCut) v.add (U ("tall d'aguts a ") + hz (b.f));
+        else v.add (db (b.g) + U (" a ") + hz (b.f) + " (Q " + juce::String (b.q, 1) + ")");
+    return v.joinIntoString (U ("  ·  "));
+}
+class ReconPanel : public juce::Component, private juce::Timer
+{
+public:
+    explicit ReconPanel (Session& s) : ses (s)
+    {
+        help.setText (U ("El motor escolta l'entrada de tots els canals. Feu sonar cada instrument (un per un o tota la banda) "
+                         "i marqueu què voleu aplicar. Amb la banda sencera, cada micro sent també els altres: compten els "
+                         "moments en què el canal sona més fort. L'EQ talla on sobra (segons el que sent) i fa realços suaus; "
+                         "substitueix la que hi ha."), juce::dontSendNotification);
+        help.setFont (font (11.0f));
+        help.setColour (juce::Label::textColourId, dimText);
+        help.setJustificationType (juce::Justification::topLeft);
+        addAndMakeVisible (help);
+        go.onClick = [this]
+        {
+            ses.setListening (! ses.listening());
+            refresh();
+        };
+        addAndMakeVisible (go);
+        status.setFont (font (11.0f));
+        status.setColour (juce::Label::textColourId, text);
+        addAndMakeVisible (status);
+        view.setViewedComponent (&list, false);
+        view.setScrollBarsShown (true, false);
+        addAndMakeVisible (view);
+        applyTitle.setText (U ("Aplica:"), juce::dontSendNotification);
+        applyTitle.setFont (font (11.0f, true));
+        applyTitle.setColour (juce::Label::textColourId, text);
+        addAndMakeVisible (applyTitle);
+        const char* keys[kOpts] = { "reconName", "reconColour", "reconLc", "reconEq" };
+        const char* labels[kOpts] = { "NOM", "COLOR", "LO CUT", "EQ" };
+        for (int k = 0; k < kOpts; ++k)
+        {
+            opt[k].setButtonText (U (labels[k]));
+            opt[k].setToggleState (ses.settings->getBoolValue (keys[k], true), juce::dontSendNotification);
+            opt[k].onClick = [this, k, keys] { ses.settings->setValue (keys[k], opt[k].getToggleState()); refresh(); };
+            addAndMakeVisible (opt[k]);
+        }
+        apply.setColour (juce::TextButton::buttonColourId, wingAccent.withAlpha (0.6f));
+        apply.onClick = [this] { applyMarked(); };
+        addAndMakeVisible (apply);
+        close.setButtonText (U ("TANCA"));
+        close.onClick = [this] { if (auto* dw = findParentComponentOfClass<juce::DialogWindow>()) dw->exitModalState (0); };
+        addAndMakeVisible (close);
+        note.setFont (font (11.0f));
+        note.setColour (juce::Label::textColourId, dimText);
+        addAndMakeVisible (note);
+        refresh();
+        startTimerHz (4);
+    }
+    ~ReconPanel() override { if (ses.listening()) ses.setListening (false); }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (m32ui::panel);
+        // les capçaleres de les columnes
+        g.setColour (dimText);
+        g.setFont (font (10.0f, true));
+        auto h = head;
+        h.removeFromLeft (Row::kCheck);
+        g.drawText (U ("CANAL"), h.removeFromLeft (Row::kChan), juce::Justification::centredLeft);
+        g.drawText (U ("QUÈ SENT"), h.removeFromLeft (Row::kHeard), juce::Justification::centredLeft);
+        g.drawText (U ("NOM"), h.removeFromLeft (Row::kName), juce::Justification::centredLeft);
+        g.drawText (U ("COLOR · LO CUT"), h.removeFromLeft (Row::kColour), juce::Justification::centredLeft);
+        g.drawText (U ("EQ DE PARTIDA"), h, juce::Justification::centredLeft);
+    }
+    void resized() override
+    {
+        auto a = getLocalBounds().reduced (12, 10);
+        help.setBounds (a.removeFromTop (44));
+        a.removeFromTop (4);
+        auto top = a.removeFromTop (30);
+        go.setBounds (top.removeFromLeft (150).reduced (0, 2));
+        top.removeFromLeft (10);
+        status.setBounds (top);
+        a.removeFromTop (8);
+        auto bottom = a.removeFromBottom (30);
+        close.setBounds (bottom.removeFromRight (100).reduced (0, 2));
+        bottom.removeFromRight (8);
+        apply.setBounds (bottom.removeFromRight (150).reduced (0, 2));
+        applyTitle.setBounds (bottom.removeFromLeft (52));
+        for (auto& o : opt) o.setBounds (bottom.removeFromLeft (o.getButtonText().length() > 3 ? 84 : 62));
+        a.removeFromBottom (4);
+        note.setBounds (a.removeFromBottom (18));
+        a.removeFromBottom (4);
+        head = a.removeFromTop (18);
+        view.setBounds (a);
+        layoutRows();
+    }
+
+private:
+    // Una fila: un canal
+    struct Row : public juce::Component, public juce::SettableTooltipClient
+    {
+        static constexpr int kH = 30, kCheck = 28, kChan = 130, kHeard = 230, kName = 150, kColour = 110;
+        int id = 0;
+        Session::Heard heard;
+        juce::ToggleButton check;
+        juce::TextEditor name;
+        bool checkTouched = false, nameTouched = false;
+        const mixer::recon::Source* src = nullptr;
+        juce::String chan, input;
+
+        Row()
+        {
+            check.onClick = [this] { checkTouched = true; };
+            addAndMakeVisible (check);
+            name.setFont (font (12.0f, true));
+            name.setColour (juce::TextEditor::backgroundColourId, m32ui::bg);
+            name.setColour (juce::TextEditor::textColourId, text);
+            name.setColour (juce::TextEditor::outlineColourId, m32ui::panelEdge);
+            name.setIndents (6, 5);
+            name.onTextChange = [this] { nameTouched = true; };
+            addAndMakeVisible (name);
+        }
+        void resized() override
+        {
+            auto r = getLocalBounds();
+            check.setBounds (r.removeFromLeft (kCheck));
+            r.removeFromLeft (kChan + kHeard);
+            name.setBounds (r.removeFromLeft (kName - 8).reduced (0, 3));
+        }
+        void paint (juce::Graphics& g) override
+        {
+            auto r = getLocalBounds();
+            g.setColour (m32ui::panelEdge.withAlpha (0.5f));
+            g.drawHorizontalLine (getHeight() - 1, 0.0f, (float) getWidth());
+            r.removeFromLeft (kCheck);
+            // el canal: el nom d'ara i l'entrada
+            auto c = r.removeFromLeft (kChan).reduced (0, 2);
+            g.setColour (text); g.setFont (font (12.0f, true));
+            g.drawText (chan, c.removeFromLeft (80), juce::Justification::centredLeft, true);
+            g.setColour (dimText); g.setFont (font (10.0f));
+            g.drawText (input, c, juce::Justification::centredLeft, true);
+            // el que sent: l'instrument i la confiança, i una barra amb el nivell més alt
+            auto hd = r.removeFromLeft (kHeard).reduced (0, 2);
+            if (src != nullptr)
+            {
+                g.setColour (text); g.setFont (font (12.0f));
+                g.drawText (U (src->label), hd.removeFromLeft (140), juce::Justification::centredLeft, true);
+                g.setColour (dimText); g.setFont (font (11.0f));
+                g.drawText (juce::String (heard.conf) + " %", hd.removeFromLeft (44), juce::Justification::centredLeft);
+            }
+            else
+            {
+                g.setColour (dimText); g.setFont (font (11.0f));
+                g.drawText (heard.secs <= 0 ? U ("— no sona") : heard.key.empty() && ! heard.top.empty() ? U ("no ho sé") : U ("escoltant..."),
+                            hd.removeFromLeft (184), juce::Justification::centredLeft);
+            }
+            auto bar = hd.reduced (2, 9).toFloat();
+            g.setColour (m32ui::bg); g.fillRect (bar);
+            const float lvl = juce::jlimit (0.0f, 1.0f, (float) (heard.db + 60) / 60.0f);
+            g.setColour (m32ui::meterOk.withAlpha (0.8f)); g.fillRect (bar.withWidth (bar.getWidth() * lvl));
+            // la proposta: el color i el LO CUT
+            r.removeFromLeft (kName);
+            if (src == nullptr) return;
+            auto cl = r.removeFromLeft (kColour);
+            const auto col = juce::Colour::fromString (juce::String ("ff") + mixer::recon::familyColour (src->fam));
+            g.setColour (col); g.fillRoundedRectangle (cl.removeFromLeft (22).reduced (2, 7).toFloat(), 3.0f);
+            cl.removeFromLeft (8);
+            g.setColour (text); g.setFont (font (11.0f));
+            g.drawText (U ("LC ") + juce::String (src->lc) + " Hz", cl, juce::Justification::centredLeft);
+            // l'EQ de partida: la corba (20 Hz - 20 kHz, ±6 dB: els moviments no hi passen)
+            auto ea = r.reduced (0, 3).withTrimmedRight (6).toFloat();
+            g.setColour (m32ui::graphBg); g.fillRoundedRectangle (ea, 3.0f);
+            g.setColour (m32ui::grid); g.drawHorizontalLine ((int) ea.getCentreY(), ea.getX(), ea.getRight());
+            if (heard.eq.empty()) { g.setColour (dimText); g.setFont (font (10.0f)); g.drawText (U ("plana"), ea, juce::Justification::centred); return; }
+            constexpr double fs = 48000.0;
+            std::vector<std::pair<std::array<mixer::pq::Sos, mixer::pq::kMaxSos>, int>> sos;
+            for (const auto& b : heard.eq) { std::array<mixer::pq::Sos, mixer::pq::kMaxSos> x; const int n = mixer::pq::design (b, fs, x.data()); sos.push_back ({ x, n }); }
+            juce::Path p;
+            const int steps = (int) ea.getWidth();
+            for (int i = 0; i <= steps; ++i)
+            {
+                const double f = 20.0 * std::pow (1000.0, (double) i / steps);
+                double db = 0.0;
+                for (const auto& [x, n] : sos) db += mixer::pq::magDb (x.data(), n, f, fs);
+                const float y = ea.getCentreY() - (float) juce::jlimit (-6.0, 6.0, db) / 6.0f * (ea.getHeight() * 0.5f - 1.0f);
+                const float xx = ea.getX() + (float) i;
+                if (i == 0) p.startNewSubPath (xx, y); else p.lineTo (xx, y);
+            }
+            g.setColour (m32ui::eq); g.strokePath (p, juce::PathStrokeType (1.5f));
+        }
+    };
+
+    void timerCallback() override { refresh(); }
+    // els canals (en l'ordre de la pàgina TOTS)
+    std::vector<int> channels() const
+    {
+        std::vector<int> v;
+        for (int id : ses.model.allOrder()) if (ses.model.kind (id) == Kind::Channel) v.push_back (id);
+        return v;
+    }
+    void layoutRows()
+    {
+        list.setSize (view.getWidth() - view.getScrollBarThickness(), (int) rows.size() * Row::kH);
+        for (size_t k = 0; k < rows.size(); ++k) rows[k]->setBounds (0, (int) k * Row::kH, list.getWidth(), Row::kH);
+    }
+    void refresh()
+    {
+        // els canals d'ara (si n'hi ha de nous o se n'han esborrat, les files es refan; les que hi eren es queden)
+        const auto ids = channels();
+        std::vector<int> had;
+        for (const auto& r : rows) had.push_back (r->id);
+        if (had != ids)
+        {
+            std::map<int, std::unique_ptr<Row>> old;
+            for (auto& r : rows) old[r->id] = std::move (r);
+            rows.clear();
+            for (int id : ids)
+            {
+                auto r = old.count (id) ? std::move (old[id]) : std::make_unique<Row>();
+                r->id = id;
+                list.addAndMakeVisible (*r);
+                rows.push_back (std::move (r));
+            }
+            layoutRows();
+        }
+        // el que ha sentit cada un i els noms proposats (numerats si se'n repeteixen)
+        std::vector<std::string> names;
+        for (auto& r : rows)
+        {
+            r->heard = ses.heard (r->id);
+            r->src = mixer::recon::source (r->heard.key);
+            names.push_back (r->src != nullptr ? r->src->name : "");
+            r->chan = S (ses.model.name (r->id));
+            const int l = (int) ses.model.getNum (r->id, "in/l", -1), rr = (int) ses.model.getNum (r->id, "in/r", -1);
+            r->input = l < 0 ? juce::String ("-") : "IN " + juce::String (l + 1) + (ses.model.stereo (r->id) && rr >= 0 ? "-" + juce::String (rr + 1) : juce::String());
+        }
+        names = mixer::recon::numbered (names);
+        int found = 0, marked = 0;
+        for (size_t k = 0; k < rows.size(); ++k)
+        {
+            Row& r = *rows[k];
+            const bool has = r.src != nullptr;
+            found += has ? 1 : 0;
+            if (! r.nameTouched) { r.name.setText (S (names[k]), false); r.nameTouched = false; }
+            r.name.setVisible (has);
+            r.check.setEnabled (has);
+            if (! r.checkTouched || ! has) r.check.setToggleState (has, juce::dontSendNotification);
+            marked += has && r.check.getToggleState() ? 1 : 0;
+            juce::String tip;
+            if (! r.heard.top.empty()) tip << U ("El classificador: ") << S (r.heard.top) << (r.heard.why == "espectre" ? U ("  ·  la peça de la bateria, per l'espectre") : juce::String());
+            if (has) tip << (tip.isEmpty() ? "" : "\n") << U ("EQ de partida: ") << (r.heard.eq.empty() ? U ("plana (no hi ha res a tocar)") : eqText (r.heard.eq));
+            r.setTooltip (tip);
+            r.repaint();
+        }
+        const bool on = ses.listening();
+        const int sec = ses.listenSecs();
+        go.setButtonText (on ? U ("■ PARA") : U ("● ESCOLTA"));
+        go.setColour (juce::TextButton::buttonColourId, on ? juce::Colour (0xffd23a32) : m32ui::panel.brighter (0.15f));
+        go.setEnabled (ses.connected() && (on || ses.canListen()));
+        juce::String t;
+        if (ses.connected() && ! ses.canListen()) t = U ("Aquest motor no pot reconèixer els sons (cal un Mac amb macOS 12 o més).");
+        else
+        {
+            if (on) t << U ("Escoltant ") << juce::String (sec / 60) << ":" << juce::String (sec % 60).paddedLeft ('0', 2) << U ("  ·  ");
+            else if (found == 0) t << U ("Aturat  ·  ");
+            t << found << U (" de ") << (int) rows.size() << ((int) rows.size() == 1 ? U (" canal reconegut") : U (" canals reconeguts"));
+        }
+        status.setText (t, juce::dontSendNotification);
+        bool any = false;
+        for (auto& o : opt) any |= o.getToggleState();
+        apply.setButtonText (U ("APLICA (") + juce::String (marked) + ")");
+        apply.setEnabled (marked > 0 && any);
+    }
+    void applyMarked()
+    {
+        const bool doName = opt[0].getToggleState(), doColour = opt[1].getToggleState(), doLc = opt[2].getToggleState(), doEq = opt[3].getToggleState();
+        int n = 0;
+        for (auto& r : rows)
+        {
+            if (r->src == nullptr || ! r->check.getToggleState()) continue;
+            if (doName && r->name.getText().trim().isNotEmpty()) ses.model.setText (r->id, "name", r->name.getText().trim().toStdString());
+            if (doColour) ses.model.setColour (r->id, mixer::recon::familyColour (r->src->fam));
+            if (doLc) { ses.model.setFlagAlone (r->id, "lc/on", true); ses.model.setNumAlone (r->id, "lc/f", r->src->lc); }
+            if (doEq && ! r->heard.eq.empty())                              // (substitueix les bandes que hi havia)
+            {
+                while (ses.model.eqBandCount (r->id) > 0) ses.model.removeEqBand (r->id, ses.model.eqBandCount (r->id) - 1);
+                for (const auto& b : r->heard.eq) ses.model.addEqBand (r->id, b.shape, b.f, b.g, b.q, b.slope);
+                ses.model.setFlagAlone (r->id, "eq/on", true);
+            }
+            r->checkTouched = true;
+            r->check.setToggleState (false, juce::dontSendNotification);      // (fet: no es torna a aplicar sense voler)
+            ++n;
+        }
+        ses.changed();
+        note.setText (U ("Aplicat a ") + juce::String (n) + (n == 1 ? U (" canal") : U (" canals")) + U (". Es pot desfer (Edita → Desfés)."),
+                      juce::dontSendNotification);
+        refresh();
+    }
+
+    Session& ses;
+    juce::Label help, status, applyTitle, note;
+    juce::TextButton go, apply, close;
+    static constexpr int kOpts = 4;                  // NOM, COLOR, LO CUT, EQ
+    juce::ToggleButton opt[kOpts];
+    juce::Viewport view;
+    juce::Component list;
+    juce::Rectangle<int> head;
+    std::vector<std::unique_ptr<Row>> rows;
+};
+void openReconDialog (Session& s)
+{
+    auto* p = new ReconPanel (s);
+    p->setSize (900, 600);
+    juce::DialogWindow::LaunchOptions o;
+    o.content.setOwned (p);
+    o.dialogTitle = U ("Reconeix les entrades");
+    o.dialogBackgroundColour = m32ui::panel;
+    o.escapeKeyTriggersCloseButton = true;
+    o.useNativeTitleBar = true;
+    o.resizable = true;
+    o.launchAsync();
+}
 // El botó de la barra de dalt: clic, grava o para; clic dret, el diàleg. Gravant: vermell, amb el temps.
 class RecButton : public juce::TextButton
 {
@@ -4693,6 +5026,7 @@ public:
             m.addItem (13, "Afegeix una matriu");
             m.addItem (14, "Afegeix un main");
             m.addItem (18, U ("Crea una llista de canals..."));
+            m.addItem (26, U ("Reconeix les entrades..."), ses->connected());
             m.addSeparator();
             m.addItem (15, "Esborra el canal obert", ses->model.strip (ses->selected) != nullptr);
             m.addSeparator();
@@ -4805,6 +5139,7 @@ public:
             case 15: s.model.removeStrip (s.selected); s.selected = -1; s.changed(); break;
             case 16: s.model.clearSolo(); s.changed(); break;
             case 17: gangsDialog (s, std::max (0, s.model.gangOf (s.selected))); break;
+            case 26: openReconDialog (s); break;
             case 18:
             {
                 auto* d = new StripListDialog (s, [this] { revealNew(); });
@@ -5188,6 +5523,43 @@ private:
             f.deleteFile();
             juce::FileOutputStream out (f);
             juce::PNGImageFormat().writeImageToStream (rp.createComponentSnapshot (rp.getLocalBounds(), true, 1.0f), out);
+        }
+        {
+            // Canal -> Reconeix les entrades... (el motor escoltant fa 42 s; el que hauria sentit cada canal)
+            const char* keys[] = { "kick", "snare", "", "speech", "vox", "tom", "tom", "agtr" };
+            const float confs[] = { 0.55f, 0.82f, 0.0f, 0.97f, 0.61f, 0.48f, 0.41f, 0.68f };
+            const float secs[] = { 30, 34, 0, 21, 25, 9, 7, 38 };
+            std::vector<int> chans;
+            for (int id : m.allOrder()) if (m.kind (id) == Kind::Channel) chans.push_back (id);
+            lm.motor.heard.clear();
+            for (size_t k = 0; k < chans.size() && k < 8; ++k)
+            {
+                Escolta::Result r;
+                r.id = chans[k]; r.guess.key = keys[k]; r.guess.conf = confs[k]; r.secs = secs[k]; r.peakDb = secs[k] > 0 ? -18.0f - 2.0f * (float) k : -120.0f;
+                r.guess.why = k == 0 || (k >= 5 && k <= 6) ? "espectre" : k == 1 ? "snare_drum" : "";
+                if (k == 1) r.top = { { "percussion", 0.86f }, { "drum", 0.83f }, { "snare_drum", 0.82f }, { "drum_kit", 0.69f }, { "bass_drum", 0.64f } };
+                // l'EQ de partida (la del multipista del concert: Recon.h, eqFor)
+                auto bell = [] (double f, double g, double q) { mixer::pq::Band b; b.f = f; b.g = g; b.q = q; return b; };
+                auto shelf = [] (double f, double g) { mixer::pq::Band b; b.shape = mixer::pq::HighShelf; b.f = f; b.g = g; return b; };
+                const std::vector<mixer::pq::Band> eqs[8] = {
+                    { bell (60, 2, 1.4), bell (540, -4, 2) }, { bell (530, -4, 3), bell (5000, 2, 1) }, {},
+                    { bell (230, -4, 1.5), bell (2600, -3, 4) }, { bell (310, -4, 1.5), bell (800, -3, 3), bell (3900, -3, 4), shelf (10000, 2) },
+                    { bell (4000, 2, 1.4) }, { bell (450, -3, 2), bell (4000, 2, 1.4) }, { bell (300, -5, 2), bell (1200, -3, 2), shelf (10000, 2) } };
+                r.eq = eqs[k];
+                lm.motor.heard.push_back (r);
+            }
+            lm.motor.listening = true;
+            lm.motor.listenStarted = juce::Time::getCurrentTime() - juce::RelativeTime::seconds (42);
+            lm.sync();
+            ReconPanel rp (s);
+            rp.setSize (900, 470);
+            juce::File f = dir.getChildFile ("mixer_reconeix.png");
+            f.deleteFile();
+            juce::FileOutputStream out (f);
+            juce::PNGImageFormat().writeImageToStream (rp.createComponentSnapshot (rp.getLocalBounds(), true, 1.0f), out);
+            lm.motor.listening = false;
+            lm.motor.heard.clear();
+            lm.sync();
         }
         {
             GangsDialog gd (s, 0);

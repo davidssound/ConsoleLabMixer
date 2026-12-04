@@ -27,7 +27,8 @@
 //
 // L'estat del motor ("t", status()): el que no és del xou i la interfície vol ensenyar: la targeta, la CPU, els talls,
 // la latència, l'escena d'ara, el timecode, el MIDI, la gravació, desfer, els fils, la càrrega dels plugins, el nom del xou,
-// i els monitors que surten per sortides del motor ("mouts": de quin control, i per quines).
+// el que sent cada canal ("escolta": Canal → Reconeix les entrades...) i els monitors que surten per sortides del motor
+// ("mouts": de quin control, i per quines).
 //
 // Cada control té el seu monitor (els seus solos i els seus valors): el motor en fa un per a cadascun (MixState::mons, la
 // clau és monKey) i, si el control el vol sentir, un fil (AudioSender) n'agafa el so del MonRing i l'hi envia: per UDP
@@ -450,6 +451,7 @@ private:
         else if (fn == "viewOpen") return viewOpen (p, a.str());
         else if (fn == "viewClose") { sharer.remove (&p, a.str()); closeShared (a.str()); }
         else if (fn == "clearTalls") ses.blockLoad.clearTalls();
+        else if (fn == "listen") { if (a.boolean()) ses.startListening(); else ses.stopListening(); }
         else if (fn == "panel") { if (onPanel) onPanel (S (a.str())); if (isLocal (p)) natiu::activateSelf(); }
         else if (fn == "quit") { if (onQuit) juce::MessageManager::callAsync ([q = onQuit] { q(); }); }
         else if (fn == "rta")
@@ -635,6 +637,38 @@ private:
         set (rec, "folder", str (ses.recFolder().getFullPathName()));
         set (rec, "bits", number (ses.recBits()));
         set (t, "rec", std::move (rec));
+        // reconèixer què entra (Canal → Reconeix les entrades...): per canal, l'instrument (Recon.h), la confiança (%),
+        // l'etiqueta que ho ha decidit, quant ha sonat (s), el nivell més alt (dBFS), les etiquetes més altes i l'EQ de
+        // partida
+        JValue esc = object();
+        set (esc, "ok", boolean (Escolta::available()));
+        set (esc, "on", boolean (ses.listening));
+        set (esc, "secs", number (ses.listening ? (double) (int) (juce::Time::getCurrentTime() - ses.listenStarted).inSeconds() : 0.0));
+        JValue chans = object();
+        for (const auto& r : ses.heard)
+        {
+            if (ses.model.strip (r.id) == nullptr) continue;
+            JValue o = object();
+            set (o, "k", text (r.guess.key));
+            set (o, "c", number (std::round (r.guess.conf * 100.0f)));
+            set (o, "why", text (r.guess.why));
+            set (o, "s", number (std::floor (r.secs)));
+            set (o, "db", number (std::round (r.peakDb)));
+            juce::String top;
+            for (const auto& [l, x] : r.top) top << (top.isEmpty() ? "" : ", ") << juce::String (l) << " " << juce::roundToInt (x * 100.0f);
+            set (o, "top", text (top.toStdString()));
+            JValue eq = array();                                     // l'EQ de partida: [ forma, f, g, q, pendent ] per banda
+            for (const auto& b : r.eq)
+            {
+                JValue x = array();
+                for (double v : { (double) b.shape, b.f, b.g, b.q, (double) b.slope }) x.items.push_back (number (v));
+                eq.items.push_back (std::move (x));
+            }
+            set (o, "eq", std::move (eq));
+            chans.members.emplace_back (std::to_string (r.id), std::move (o));
+        }
+        set (esc, "ch", std::move (chans));
+        set (t, "escolta", std::move (esc));
         // desfer, els fils i la càrrega
         JValue undo = array();
         undo.items.push_back (boolean (ses.canUndo())); undo.items.push_back (boolean (ses.canRedo()));

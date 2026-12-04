@@ -308,6 +308,20 @@ public:
             for (auto it = reg.rec.begin(); it != reg.rec.end();) it = keepRec.count (it->first) ? std::next (it) : reg.rec.erase (it);
         }
 
+        // Escoltar: l'anell de cada tira es queda mentre s'escolti
+        {
+            std::map<int, std::shared_ptr<MonRing>> keep;
+            for (int id : listenIds)
+                if (auto it = index.find (id); it != index.end() && placed[(size_t) it->second] && keep.count (id) == 0)
+                {
+                    auto& r = reg.listen[id];
+                    if (r == nullptr) r = std::make_shared<MonRing> (1 << 16);
+                    keep[id] = r;
+                    p->listen.push_back ({ it->second, r });
+                }
+            reg.listen.swap (keep);
+        }
+
         // El que ja no hi és surt del registre (el pla vell en guarda una còpia fins que es retira)
         for (auto it = reg.strips.begin(); it != reg.strips.end();)
             it = index.count (it->first) ? std::next (it) : reg.strips.erase (it);
@@ -441,6 +455,14 @@ public:
     // (fil de missatges) Si la font k de l'últim pla és mono
     bool recordMono (int k) const { return k >= 0 && k < (int) recMono.size() && recMono[(size_t) k]; }
 
+    // ---- Escoltar (reconèixer què entra per cada canal: l'app, src/Escolta.h) --------------------------------------
+    // (fil de missatges) Les tires que s'escolten: valen des del pla següent (cal publish). L'entrada de cadascuna
+    // (TapInput: després del guany i la fase) va al seu MonRing (L / R; una tira mono, el mateix a tots dos), que es
+    // guarda mentre la tira s'escolti. Si el lector no hi arriba, el que no hi cap es perd.
+    void setListen (std::vector<int> ids) { listenIds = std::move (ids); }
+    // (fil de missatges) L'anell d'una tira (nullptr: no s'escolta). Un sol lector, des de qualsevol fil
+    std::shared_ptr<MonRing> listenRing (int id) const { auto it = reg.listen.find (id); return it != reg.listen.end() ? it->second : nullptr; }
+
     // Fil d'àudio. in[k] / out[k]: canals de la targeta (nullptr = no n'hi ha)
     void process (const float* const* in, int numIn, float* const* out, int numOut, int n)
     {
@@ -469,6 +491,11 @@ public:
             {
                 c.level = &lv;
                 run->parallelFor ((int) lv.size(), &Engine::task, &c);
+            }
+            for (auto& l : p->listen)                  // escoltar: l'entrada de les tires, als seus anells
+            {
+                const StripDsp& d = *p->strips[(size_t) l.src].dsp;
+                l.ring->write (d.tap (TapInput, 0), d.tap (TapInput, 1), c.len);
             }
             for (auto& m : p->mons) runMonitor (*p, m, c.len);
             for (auto& o : p->outs)
@@ -857,6 +884,7 @@ private:
     };
     struct PlanOut { int phys = 0, src = 0, tap = TapPost, side = 0, delay = 0; std::shared_ptr<Delay> dl; };
     struct PlanRec { int k = 0, src = 0, tap = TapPost, delay = 0; bool mono = false; std::shared_ptr<Delay> dl; std::array<float, kChunk> L {}, R {}; };
+    struct PlanListen { int src = 0; std::shared_ptr<MonRing> ring; };
     // El monitor (només el fil d'àudio)
     struct MonDsp
     {
@@ -884,6 +912,7 @@ private:
         std::vector<PlanOut> outs;
         std::vector<PlanMon> mons;                     // un per control
         std::vector<std::unique_ptr<PlanRec>> rec;     // les fonts que es graven (k: la posició a setRecord)
+        std::vector<PlanListen> listen;                // les tires que s'escolten
     };
     // Guanys d'un envio segons si la font i el destí són mono o estèreo
     static void gains (PlanEdge& e, float db, float pan, bool srcMono, bool dstStereo)
@@ -1014,11 +1043,13 @@ private:
         std::map<int, RegOut> outs;
         std::map<int, RegMon> mon;                     // els monitors, per clau (un per control)
         std::map<std::pair<int, int>, RegOut> rec;     // (id, presa) -> el retard d'una font que es grava
-        void clear() { strips.clear(); edges.clear(); outs.clear(); mon.clear(); rec.clear(); }
+        std::map<int, std::shared_ptr<MonRing>> listen;  // id -> l'anell d'una tira que s'escolta
+        void clear() { strips.clear(); edges.clear(); outs.clear(); mon.clear(); rec.clear(); listen.clear(); }
     };
     Registry reg;
     std::vector<RecSrc> recSrc;                        // (fil de missatges) el que es grava
     std::vector<bool> recMono;                         // (fil de missatges) de l'últim pla: quines fonts són mono
+    std::vector<int> listenIds;                        // (fil de missatges) les tires que s'escolten
     std::atomic<RecordSink*> sink { nullptr };
     std::atomic<bool> sinkBusy { false };              // (el fil d'àudio hi escriu ara)
     int work = 0;                                      // (fil de missatges)

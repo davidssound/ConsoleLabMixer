@@ -12,6 +12,7 @@
 #include "TallsLog.h"
 #include "PluginRack.h"
 #include "MultiCard.h"
+#include "Escolta.h"
 #if JUCE_MAC
  #include <pthread.h>
  #include <sys/qos.h>
@@ -237,6 +238,53 @@ public:
         recording = false;
         changed();
     }
+
+    // ---- Reconèixer què entra per cada canal (Canal → Reconeix les entrades...; Escolta.h, mixer/Recon.h) ------------
+    // El motor escolta l'entrada de tots els canals (Engine::setListen: el fil d'àudio la deixa a un anell per tira) i el
+    // temporitzador la passa al classificador (Escolta: en una cua a part). Els controls en veuen el resultat a l'estat
+    // ("escolta"); el que s'hi aplica (nom, color, LO CUT) ho fa el control al xou, com qualsevol altre canvi.
+    bool listening = false;
+    juce::Time listenStarted;
+    std::vector<Escolta::Result> heard;              // l'últim resultat (es queda quan s'atura, fins que torna a començar)
+    void startListening()
+    {
+        if (listening || ! Escolta::available()) return;
+        escolta.reset();
+        heard.clear();
+        listening = true; listenStarted = juce::Time::getCurrentTime(); listenTick = 0;
+        publishNow();
+        changed();
+    }
+    void stopListening()
+    {
+        if (! listening) return;
+        listening = false;
+        pumpListen (true);                                                  // (el que quedava als anells; i el resultat)
+        publishNow();
+        changed();
+    }
+    std::vector<int> channelIds() const
+    {
+        std::vector<int> v;
+        for (int id : model.stripIds()) if (model.kind (id) == mixer::Kind::Channel) v.push_back (id);
+        return v;
+    }
+    // (el temporitzador, ~10 per segon; les proves) El so dels anells al classificador; cada ~0,5 s (o all), el resultat
+    void pumpListen (bool all)
+    {
+        constexpr int kMax = 8192;
+        listenBuf.resize (2 * kMax); listenMono.resize (kMax);
+        for (int id : channelIds())
+            if (auto ring = engine.listenRing (id))
+                for (int n; (n = ring->read (listenBuf.data(), kMax, listenFirst)) > 0;)
+                {
+                    for (int i = 0; i < n; ++i) listenMono[(size_t) i] = 0.5f * (listenBuf[(size_t) (2 * i)] + listenBuf[(size_t) (2 * i + 1)]);
+                    escolta.feed (id, listenMono.data(), n, rate);
+                }
+        if (all || listenTick % 15 == 0) heard = escolta.results();
+    }
+    // (les proves) Espera que el classificador acabi el que té i en pren el resultat
+    void finishListening() { escolta.finish(); heard = escolta.results(); }
 
 
     // ---- Escenes (Scenes.h): cridar-les, GO, el MIDI i el timecode ---------------------------------------------
@@ -751,6 +799,7 @@ public:
             return rack->resolve (id, k, v);                                                 // plugin
         });
         if (monitors) st.mons = monitors();
+        engine.setListen (listening ? channelIds() : std::vector<int>());
         engine.publish (st);
         rack->endResolve(); fxRack.endResolve();
         published = model.stateVersion() + monitorsVer;
@@ -893,6 +942,7 @@ private:
         }
         watchHistory();
         pollCues();
+        if (listening && ++listenTick % 3 == 0) pumpListen (false);       // (~10 per segon; l'anell en guarda més d'un segon)
         if (++threadTick % 15 == 0) updateThreads();                    // (cada ~0,5 s: la feina pot canviar sense pla nou)
         engine.collect();
         if (! shot) tallsLog.drain (tallsFile(), rate, [this] (int id) { return model.strip (id) != nullptr ? S (model.name (id)) : "tira " + juce::String (id); });
@@ -905,6 +955,10 @@ private:
     juce::AudioWorkgroup workgroup;
     double periodMs = 0.0;
     std::unique_ptr<mixer::TaskPool> pool;
+    Escolta escolta;
+    int listenTick = 0;
+    std::vector<float> listenBuf, listenMono;
+    uint64_t listenFirst = 0;
     uint64_t published = 0, savedVer = 0, seenVer = 0, monitorsVer = 0;
     // desfer / refer
     std::vector<std::string> undoStack, redoStack;

@@ -514,6 +514,7 @@ public:
     }
     // Només a aquesta tira (encara que sigui d'un gang)
     void setFlagAlone (int id, const std::string& path, bool b) { if (JValue* j = make (obj (id), path)) { j->setBool (b); touch (id); } }
+    void setNumAlone (int id, const std::string& path, double v) { if (JValue* j = make (obj (id), path)) { j->setNumber (v); touch (id); } }
 
     // ---- GANGS: tires que es mouen juntes ------------------------------------------------------------------
     // "gangs": [ { "name": "GANG 1", "color": "RRGGBB", "on": true, "strips": [ 3, 4 ], "mods": [ "fader", "mute" ] } ]

@@ -16,6 +16,7 @@ Sense JUCE: es prova amb `mixer_tests` (des de `tests/`). Fa servir el nucli cop
 | `Shown.h` | Quins models surten als menús de l'app (GATE, DINÀMICA, + EFECTE) i el nom sense "WING " |
 | `Scenes.h` | Les escenes del xou: escenes (cançons) amb parts (sub-escenes), cadascuna una foto amb el seu abast i, si vol, una hora de timecode; cridar-les (`Model::recall`), GO / anterior, Program Change, MSC, `cueAt` |
 | `Timecode.h` | El timecode: hores i fotogrames (24, 25, 29,97 DF, 30), el lector d'LTC (fil d'àudio), l'MTC, el GO del MSC i un generador d'LTC (proves) |
+| `Recon.h` | Reconèixer què entra per cada canal (la prova de so): de les etiquetes d'un classificador de sons i de l'espectre, l'instrument i la proposta (nom curt, color, LO CUT, EQ de partida) |
 
 ## Les tires
 
@@ -234,6 +235,56 @@ un cop per bloc i aquella tira hi posa el seu so (en mono, (L + R) / 2) abans de
 (abans del COMP). La interfície en demana l'espectre amb `rtaSpectrum (db, bandes)`, que torna false si des de l'última
 vegada no ha arribat res. Prova: "RTA de l'EQ" (un sinus d'1 kHz a -6 dBFS, PRE i POST d'una banda de +12 dB, l'altra
 tira, apagat).
+
+## Escoltar i reconèixer què entra (Recon.h)
+
+**Al motor:** `Engine::setListen (ids)` (fil de missatges; val des del pla següent) i l'entrada de cada una d'aquestes
+tires (`TapInput`: després del guany i la fase) va, a cada tros, al seu `MonRing` (L / R; una tira mono, el mateix a
+tots dos). Ho fa el fil d'àudio després de tots els nivells, en sèrie (només copia). L'anell és al registre
+(`reg.listen`, 64 K mostres) mentre la tira s'escolti: `listenRing (id)` el dona al lector (un sol lector, des de
+qualsevol fil); una tira que surt de la llista o s'esborra el perd, i el vell ja no rep res. L'app (`src/MotorSession.h`)
+el passa al classificador (`src/Escolta.mm`: el d'Apple, SoundAnalysis, 303 sons, a finestres d'1,5 s amb la meitat de
+solapament, en una cua a part).
+
+**`recon::Listener`** (un per canal): el so a blocs de 0,25 s (el nivell RMS i l'energia a cinc bandes: per sota de
+100 Hz, 100-400, 400-2k, 2k-6k, per sobre de 6k; filtres de 2n ordre en cascada) i les finestres del classificador (de
+quan a quan, les etiquetes). Només compten els moments forts: els blocs i les finestres fins a `kRangeDb` (12 dB) per
+sota del màxim del canal, i per sobre de `kFloorDb` (-60 dBFS). Amb tota la banda tocant, cada micro sent els altres
+instruments, però el seu és el que hi sona més fort. Guarda els últims 5 minuts. `evidence()`: la confiança mitjana de
+cada etiqueta, l'espectre, quant ha sonat i el nivell més alt.
+
+**`recon::decide`** (un canal): les etiquetes que ens diuen alguna cosa (`labelMap`) porten a un instrument
+(`sources`: clau, nom, nom curt de la tira, família, LO CUT). Mana la concreta ("electric_guitar", tier 2) sobre la de
+la família ("plucked_string_instrument", tier 1), a partir de 0,30. Correccions per l'espectre: un sintetitzador o una
+guitarra amb l'energia per sota de 100 Hz (un 40 % o més) és un baix (la caixa d'una acústica, 100-250 Hz, no); una
+pandereta o un shaker amb greus són els cables de la caixa. La bateria ("drum", "drum_kit", "bass_drum",
+"snare_drum"...) la decideix l'espectre: charles (aguts i pocs greus), bombo (per sota de 100 Hz), caixa (si el
+classificador la troba prou "caixa" i més que "bombo"), aeris (aguts) o tom.
+
+**`recon::assign`** (tots els canals): sol, cada micro de la bateria s'assembla massa als altres. Si n'hi ha 3 o més,
+es tornen a decidir comparats entre ells: el bombo, el que té més energia per sota de 100 Hz (i els que en tenen
+gairebé tanta: dins i fora); el charles, el que en té més per sobre de 6 kHz (amb pocs greus); la caixa, la que el
+classificador troba més "caixa" que "bombo"; la resta, aeris si tenen aguts (2 kHz amunt, un 10 %) i toms si no.
+Mesurat amb el multipista d'un concert (bombo, caixa, charles, dos toms, dos aeris, baix, guitarra acústica, mandolina,
+teclat, dos pianos, flauta i tres veus), a quatre trossos de 3 minuts a mig concert: n'encerta 13-15 de 17; la
+bateria, gairebé sempre (sol fallar el charles quan gairebé no es toca: el micro sent més la caixa).
+
+**L'EQ de partida** (`eqFor`). El `Listener` també fa l'espectre fi: a cada bloc que sona, una FFT de 8192 punts
+(finestra de Hann) a sisens d'octava (58 bandes, de 25 Hz a 20 kHz; `specFreq`), sumada per nivells de dB en dB (així
+`spectrum()` torna la mitjana dels moments forts, com `bands()`, sense guardar cada bloc). `excess` diu quant
+sobresurt cada banda: la mitjana de mitja octava menys la de dues octaves, només per sobre de 1,4 vegades el LO CUT i
+per sota de 16 kHz (un bony surt positiu; la inclinació general de l'instrument, no). Cada instrument té una recepta
+(`recipe`): talls que es busquen ('c': on sobresurt més dins d'un rang, si és un cim de debò i fa 2 dB o més; 1,25
+vegades el bony, a mig dB, de 2 dB fins al màxim de la recepta; dos talls a menys d'un terç d'octava, el més fort),
+realços fixos ('b': no si allà ja sobresurt o hi ha un tall a menys de mitja octava), una prestatgeria d'aguts ('h':
+no si els aguts ja sobresurten) i un tall d'aguts ('x'). Les freqüències, arrodonides (420 Hz, 3,4 kHz). Sense
+espectre, només la recepta. Al multipista del concert, a dos trossos: el bombo -4 dB a 540 Hz, el baix -5 a 190-200,
+la guitarra acústica -4/-5 a 300-320, una veu -4 a 310-330 i -3 a 3,9 kHz (les mateixes freqüències als dos).
+
+`familyColour` (els colors de la paleta de les tires) i `numbered` (TOM, TOM → TOM 1, TOM 2). Proves: "Escoltar
+l'entrada dels canals" (mono amb guany, estèreo, sense anell, esborrar i parar) i "Reconèixer què entra" (les bandes,
+els moments forts, les regles, la bateria del concert, els noms; l'espectre fi, el tall on hi ha el bony, el realç que
+no es fa si ja sobresurt, els límits). Amb el classificador de debò: `"Console Lab Mixer Motor" --recon-test`.
 
 ## Fils
 

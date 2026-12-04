@@ -174,7 +174,7 @@ public:
     bool moreThanOneInstanceAllowed() override
     {
         const auto p = getCommandLineParameters();
-        return p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info") || p.contains ("--multicard-test") || p.contains ("--talls-test") || p.contains ("--record-test") || p.contains ("--scene-test") || p.contains ("--check-open") || p.contains ("--render") || p.contains ("--params");
+        return p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info") || p.contains ("--multicard-test") || p.contains ("--talls-test") || p.contains ("--record-test") || p.contains ("--recon-test") || p.contains ("--scene-test") || p.contains ("--check-open") || p.contains ("--render") || p.contains ("--params");
     }
     void anotherInstanceStarted (const juce::String&) override { showWindow(); }
 
@@ -202,6 +202,9 @@ public:
         if (const int tt = args.indexOf ("--talls-test"); tt >= 0) { setApplicationReturnValue (tallsTest (args, tt) ? 0 : 1); quit(); return; }
         // --record-test: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, sense targeta, i llegeix els WAV
         if (args.contains ("--record-test")) { setApplicationReturnValue (recordTest() ? 0 : 1); quit(); return; }
+        // --recon-test: reconèixer què entra (Canal → Reconeix les entrades...): veu (la fa "say"), un charles i una
+        // guitarra acústica (Apple Loops, si hi són) i un canal en silenci, pel motor i el classificador d'Apple
+        if (args.contains ("--recon-test")) { setApplicationReturnValue (reconTest() ? 0 : 1); quit(); return; }
         // --scene-test: les escenes amb el MIDI (Program Change, MSC, MTC) i l'LTC, com si arribessin (sense targeta ni
         // dispositius MIDI, i amb una configuració a part)
         if (args.contains ("--scene-test")) { setApplicationReturnValue (sceneTest() ? 0 : 1); quit(); return; }
@@ -554,6 +557,97 @@ private:
                        + juce::String (r->sampleRate, 0) + " Hz, " + juce::String (r->bitsPerSample) + " bits, pic " + juce::String (pk, 3));
         }
         dir.deleteRecursively();
+        std::printf ("%s\n", fails == 0 ? "TOT CORRECTE" : "HI HA ERRORS");
+        return fails == 0;
+    }
+
+    bool reconTest()
+    {
+        int fails = 0;
+        auto check = [&] (bool ok, const juce::String& what) { std::printf ("%s  %s\n", ok ? "ok   " : "FALLA", what.toRawUTF8()); if (! ok) ++fails; };
+        if (! Escolta::available()) { std::printf ("(aquest Mac no té el classificador de sons: cal macOS 12 o més)\nTOT CORRECTE\n"); return true; }
+        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        // un fitxer, mono, a 48 kHz (interpolació lineal) i repetit fins a secs segons
+        auto load = [&] (const juce::File& f, double secs)
+        {
+            std::vector<float> v;
+            std::unique_ptr<juce::AudioFormatReader> r (f.existsAsFile() ? fm.createReaderFor (f) : nullptr);
+            if (r == nullptr || r->lengthInSamples <= 1) return v;
+            juce::AudioBuffer<float> b ((int) r->numChannels, (int) r->lengthInSamples);
+            r->read (&b, 0, (int) r->lengthInSamples, 0, true, true);
+            const int n = b.getNumSamples();
+            auto mono = [&] (int k) { float x = 0.0f; for (int c = 0; c < b.getNumChannels(); ++c) x += b.getSample (c, k % n); return x / (float) b.getNumChannels(); };
+            const double step = r->sampleRate / 48000.0;
+            for (size_t i = 0; i < (size_t) (secs * 48000); ++i)
+            {
+                const double pos = std::fmod ((double) i * step, (double) n);
+                const int k = (int) pos;
+                const float fr = (float) (pos - k);
+                v.push_back (mono (k) + fr * (mono (k + 1) - mono (k)));
+            }
+            return v;
+        };
+        const auto tmp = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clmixer_recon_test.wav");
+        juce::ChildProcess say;
+        if (say.start (juce::StringArray { "/usr/bin/say", "-o", tmp.getFullPathName(), "--data-format=LEF32@48000",
+                                           "Hello everybody, this is a microphone check. One, two, three, testing the vocal microphone for tonight's show." }))
+            say.waitForProcessToFinish (30000);
+        const juce::File loops ("/Library/Audio/Apple Loops/Apple");
+        const double secs = 12.0;
+        const std::vector<float> src[3] = { load (tmp, secs), load (loops.getChildFile ("20 Chromium Fray/Flow Hi Hat Topper 01.caf"), secs),
+                                            load (loops.getChildFile ("15 Reggaeton Pop/Latin Pop Acoustic Guitar 09.caf"), secs) };
+        tmp.deleteFile();
+        check (! src[0].empty(), U ("la veu (say)"));
+        if (src[1].empty() || src[2].empty()) std::printf ("(sense els Apple Loops: només la veu i el silenci)\n");
+        {
+            Session s (true);
+            s.model.newScene (4);
+            std::vector<int> ch;
+            for (int id : s.model.stripIds()) if (s.model.kind (id) == Kind::Channel) ch.push_back (id);
+            s.startListening();
+            check (s.listening && s.engine.listenRing (ch[0]) != nullptr && s.engine.listenRing (ch[3]) != nullptr, U ("escolta els 4 canals"));
+            std::vector<float> in[4], o0 (256), o1 (256);
+            for (auto& v : in) v.assign (256, 0.0f);
+            const float* ins[4] = { in[0].data(), in[1].data(), in[2].data(), in[3].data() };
+            float* outs[2] = { o0.data(), o1.data() };
+            for (size_t b = 0; b < (size_t) (secs * 48000) / 256; ++b)
+            {
+                for (int k = 0; k < 3; ++k)
+                    for (size_t i = 0; i < 256; ++i) in[k][i] = b * 256 + i < src[k].size() ? src[k][b * 256 + i] : 0.0f;
+                s.engine.process (ins, 4, outs, 2, 256);
+                if (b % 20 == 0) s.pumpListen (false);
+            }
+            s.stopListening();
+            check (! s.listening && s.engine.listenRing (ch[0]) == nullptr, U ("para (els anells se'n van)"));
+            s.finishListening();
+            auto what = [&] (int id) { for (const auto& r : s.heard) if (r.id == id) return r; return Escolta::Result(); };
+            auto show = [&] (int id) { const auto r = what (id); const auto* x = mixer::recon::source (r.guess.key);
+                                       return (x != nullptr ? U (x->label) : U ("(res)")) + " " + juce::String ((int) std::lround (r.guess.conf * 100)) + U (" %, ")
+                                              + juce::String (r.secs, 1) + " s"; };
+            check (what (ch[0]).guess.key == "speech" || what (ch[0]).guess.key == "vox", U ("canal 1, la veu: ") + show (ch[0]));
+            if (! src[1].empty()) check (what (ch[1]).guess.key == "hihat", U ("canal 2, el charles: ") + show (ch[1]));
+            if (! src[2].empty()) check (what (ch[2]).guess.key == "agtr" || what (ch[2]).guess.key == "gtr", U ("canal 3, la guitarra acústica: ") + show (ch[2]));
+            check (what (ch[3]).guess.key.empty() && what (ch[3]).secs <= 0.0f, U ("canal 4, en silenci: no sona"));
+            // el nom, el color i el LO CUT que se'n proposen (el que aplica la finestra del control)
+            const auto* v = mixer::recon::source (what (ch[0]).guess.key);
+            check (v != nullptr && std::string (v->name) == "VEU" && mixer::recon::familyColour (v->fam) == std::string ("4FB3E8") && v->lc == 100,
+                   U ("la proposta per a la veu: VEU, cel, LO CUT 100 Hz"));
+            // l'EQ de partida de cada canal reconegut: alguna banda, cap de més de 6 dB, per sobre del LO CUT
+            for (int k = 0; k < 3; ++k)
+            {
+                const auto r = what (ch[(size_t) k]);
+                const auto* x = mixer::recon::source (r.guess.key);
+                if (x == nullptr) continue;
+                bool ok = ! r.eq.empty();
+                juce::String t;
+                for (const auto& b : r.eq)
+                {
+                    ok &= std::abs (b.g) <= 6.0 && b.f > x->lc;
+                    t << "  " << juce::String (juce::roundToInt (b.f)) << " Hz " << (b.g > 0 ? "+" : "") << juce::String (b.g, 1);
+                }
+                check (ok, U ("EQ de partida, ") + U (x->label) + ":" + t);
+            }
+        }
         std::printf ("%s\n", fails == 0 ? "TOT CORRECTE" : "HI HA ERRORS");
         return fails == 0;
     }

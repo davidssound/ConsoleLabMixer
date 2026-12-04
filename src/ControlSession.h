@@ -376,6 +376,32 @@ public:
     int recBits() const { return (int) statusNum ("rec", "bits", 24); }
     void setRecFolder (const juce::File& f) { call ("recFolder", mixer::sync::text (f.getFullPathName().toStdString())); }
     void setRecBits (int b) { call ("recBits", mixer::sync::number (b)); }
+    // Reconèixer què entra (Canal → Reconeix les entrades...): el motor escolta tots els canals (MotorSession.h)
+    void setListening (bool on) { call ("listen", boolean (on)); }
+    bool listening() const { return statusFlag ("escolta", "on"); }
+    bool canListen() const { return statusFlag ("escolta", "ok"); }
+    int listenSecs() const { return (int) statusNum ("escolta", "secs", 0); }
+    // El que ha sentit a un canal (key buida: res encara)
+    struct Heard { std::string key, why, top; int conf = 0, secs = 0, db = -120; std::vector<mixer::pq::Band> eq; };
+    Heard heard (int id) const
+    {
+        Heard h;
+        const JValue* ch = statusNode ("escolta", "ch");
+        const JValue* o = ch != nullptr ? ch->child (std::to_string (id)) : nullptr;
+        if (o == nullptr) return h;
+        h.key = Model::text (o, "k"); h.why = Model::text (o, "why"); h.top = Model::text (o, "top");
+        h.conf = (int) Model::num (o, "c", 0); h.secs = (int) Model::num (o, "s", 0); h.db = (int) Model::num (o, "db", -120);
+        if (const JValue* eq = o->child ("eq"))
+            for (const auto& x : eq->items)
+                if (x.items.size() == 5)
+                {
+                    mixer::pq::Band b;
+                    b.shape = (int) x.items[0].number(); b.f = x.items[1].number(); b.g = x.items[2].number();
+                    b.q = x.items[3].number(); b.slope = (int) x.items[4].number();
+                    h.eq.push_back (b);
+                }
+        return h;
+    }
     // Timecode i MIDI
     bool tcRunning() const { return statusFlag ("tc", "run"); }
     bool tcFollow() const { return statusFlag ("tc", "follow"); }
