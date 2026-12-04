@@ -16,7 +16,7 @@ Sense JUCE: es prova amb `mixer_tests` (des de `tests/`). Fa servir el nucli cop
 | `Shown.h` | Quins models surten als menús de l'app (GATE, DINÀMICA, + EFECTE) i el nom sense "WING " |
 | `Scenes.h` | Les escenes del xou: escenes (cançons) amb parts (sub-escenes), cadascuna una foto amb el seu abast i, si vol, una hora de timecode; cridar-les (`Model::recall`), GO / anterior, Program Change, MSC, `cueAt` |
 | `Timecode.h` | El timecode: hores i fotogrames (24, 25, 29,97 DF, 30), el lector d'LTC (fil d'àudio), l'MTC, el GO del MSC i un generador d'LTC (proves) |
-| `Recon.h` | Reconèixer què entra per cada canal (la prova de so): de les etiquetes d'un classificador de sons i de l'espectre, l'instrument i la proposta (nom curt, color, LO CUT, EQ de partida) |
+| `Recon.h` | Reconèixer què entra per cada canal (la prova de so): de les etiquetes d'un classificador de sons i de l'espectre, l'instrument i la proposta (nom curt, color, LO CUT, EQ i COMP de partida) |
 
 ## Les tires
 
@@ -281,10 +281,40 @@ no si els aguts ja sobresurten) i un tall d'aguts ('x'). Les freqüències, arro
 espectre, només la recepta. Al multipista del concert, a dos trossos: el bombo -4 dB a 540 Hz, el baix -5 a 190-200,
 la guitarra acústica -4/-5 a 300-320, una veu -4 a 310-330 i -3 a 3,9 kHz (les mateixes freqüències als dos).
 
+**El TRIM i el COMP de partida** (`compFor`, `compApply`). Primer el TRIM: els pics dels moments forts al NIVELL
+(dBFS de pic). Després el compressor, i el seu GAIN, perquè els pics en surtin com hi entren. El `Listener` guarda, de
+cada bloc i cada mil·lisegon, l'envolupant que veu un detector RMS de 10 ms (com el del compressor de la WING) i el pic
+(`Block::env`, `pk`; mig dB en mig dB: `kEnvBins`). `peakLevel`: el pic dels moments forts, el 95è percentil del pic de
+cada bloc (el pic típic d'un moment fort; un cop solt no el decideix). Cada instrument té una recepta (`compRecipe`:
+ràtio, atac, alliberament, KNEE i la reducció que es vol de mitjana als moments forts; 0: no comprimeix).
+`Listener::simulate` fa anar el compressor de la WING (`DynProc` de `core/ChannelStrip.h`: el detector RMS escalat a
+pic de sinus, +3 dB; la corba amb el knee de KNEE·6 dB; l'atac, el HOLD de 20 ms i l'alliberament sobre la reducció en
+dB) sobre els últims 60 s, amb el so més fort o més fluix el que hi canvien el LO CUT i l'EQ proposats (`filterChange`,
+de l'espectre fi), i torna el volum (l'energia mitjana) i el pic dels moments forts abans i després. `compFor` busca el
+llindar (bisecció, 8 passos) que fa la reducció de la recepta, sense els límits del compressor, i el GAIN (-6..+24, a
+mig dB) = el pic a l'entrada del canal menys el que en surt (el que treuen el compressor, el LO CUT i l'EQ). Com que
+l'atac deixa passar els cops, els pics baixen menys que la mitjana: amb 5 dB de reducció, el GAIN sol ser de +2,5 a +5.
+`compApply` (al control, amb el NIVELL i el TRIM d'ara): el TRIM (-24..+24, a mig dB) que porta els pics al NIVELL, el
+llindar mogut igual (el compressor fa la mateixa feina) i el GAIN tal com és; `miss`, el que el TRIM no pot. Sense
+tocar el TRIM, el llindar amb el d'ara. L'estimació estàtica (sense atac ni alliberament, i sense els +3 dB del
+detector) s'equivocava uns 2 dB; amb la simulació, la prova hi arriba a 0,5 dB. El resultat es fa a la cua de
+l'anàlisi (`Escolta::update`, cada segon: uns 2 ms per canal amb 60 s), no al fil de missatges del motor.
+
+**El GATE de partida** (`gateFor`, per als AUTOAJUST): el GATE de la WING amb una recepta per instrument (`gateRecipe`:
+porta, "GATE", per al bombo, la caixa i els toms; expansor 1:2 o 1:3 per a la resta; RANGE, atac, hold, alliberament i
+a quina fracció de la distància va el llindar). Els cops: `peakLevel`. La sang (el que sent el micro quan el seu
+instrument calla): `quietPeak`, el pic de cada mil·lisegon dels moments que no són forts, el 95è percentil (amb menys
+de 5 s fluixos, no es mesura: 20 dB per sota dels cops). El llindar, a la fracció de la distància (porta 0,45; expansor
+0,25-0,35), com a mínim 3 dB per sobre de la sang i 6 per sota dels cops; amb menys de 9 dB de distància, 3 dB sobre la
+sang (`tight`). Sense saber què és (key ""), l'EQ, el COMP i el GATE fan servir receptes genèriques.
+
 `familyColour` (els colors de la paleta de les tires) i `numbered` (TOM, TOM → TOM 1, TOM 2). Proves: "Escoltar
 l'entrada dels canals" (mono amb guany, estèreo, sense anell, esborrar i parar) i "Reconèixer què entra" (les bandes,
 els moments forts, les regles, la bateria del concert, els noms; l'espectre fi, el tall on hi ha el bony, el realç que
-no es fa si ja sobresurt, els límits). Amb el classificador de debò: `"Console Lab Mixer Motor" --recon-test`.
+no es fa si ja sobresurt, els límits; el TRIM i el COMP: un to constant, el charles sense comprimir, sense tocar el TRIM, el TRIM
+que no hi arriba, i la simulació contra el compressor de debò del motor amb un so de cops forts i fluixos: veu, baix i
+bombo, els pics entren al NIVELL i en surten igual, ±0,5 dB; el GATE: cops i sang, sense moments fluixos, la veu
+com a expansor; les receptes genèriques). Amb el classificador de debò: `"Console Lab Mixer Motor" --recon-test`.
 
 ## Fils
 

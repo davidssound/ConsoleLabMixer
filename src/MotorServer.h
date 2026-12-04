@@ -452,6 +452,7 @@ private:
         else if (fn == "viewClose") { sharer.remove (&p, a.str()); closeShared (a.str()); }
         else if (fn == "clearTalls") ses.blockLoad.clearTalls();
         else if (fn == "listen") { if (a.boolean()) ses.startListening(); else ses.stopListening(); }
+        else if (fn == "auto") ses.autoAdjust (num (a, 0), num (a, 1, 0), (float) (a.items.size() > 2 ? a.items[2].number (-12) : -12.0));
         else if (fn == "panel") { if (onPanel) onPanel (S (a.str())); if (isLocal (p)) natiu::activateSelf(); }
         else if (fn == "quit") { if (onQuit) juce::MessageManager::callAsync ([q = onQuit] { q(); }); }
         else if (fn == "rta")
@@ -638,8 +639,8 @@ private:
         set (rec, "bits", number (ses.recBits()));
         set (t, "rec", std::move (rec));
         // reconèixer què entra (Canal → Reconeix les entrades...): per canal, l'instrument (Recon.h), la confiança (%),
-        // l'etiqueta que ho ha decidit, quant ha sonat (s), el nivell més alt (dBFS), les etiquetes més altes i l'EQ de
-        // partida
+        // l'etiqueta que ho ha decidit, quant ha sonat (s), el nivell més alt (dBFS), les etiquetes més altes, l'EQ, i el
+        // pic i el COMP de partida
         JValue esc = object();
         set (esc, "ok", boolean (Escolta::available()));
         set (esc, "on", boolean (ses.listening));
@@ -665,9 +666,29 @@ private:
                 eq.items.push_back (std::move (x));
             }
             set (o, "eq", std::move (eq));
+            if (r.comp.ok)                                           // el TRIM i el COMP de partida: [ llindar, ràtio, atac,
+            {                                                        //   alliberament, knee, reducció, pic, GAIN ]
+                JValue c = array();
+                for (float v : { r.comp.thr, r.comp.ratio, r.comp.att, r.comp.rel, r.comp.knee, r.comp.gr, r.comp.peak, r.comp.gain })
+                    c.items.push_back (number (std::round (v * 10.0f) / 10.0));
+                set (o, "comp", std::move (c));
+            }
             chans.members.emplace_back (std::to_string (r.id), std::move (o));
         }
         set (esc, "ch", std::move (chans));
+        // els botons AUTO: el que espera cada canal (els mòduls, i els segons de so que n'ha sentit) i el que ha fet l'últim
+        JValue au = object(), am = object();
+        for (const auto& [id, j] : ses.autos)
+        {
+            JValue o = object();
+            set (o, "m", number (j.mods));
+            set (o, "s", number (std::floor (std::min (j.fed, Session::kAutoSecs))));
+            au.members.emplace_back (std::to_string (id), std::move (o));
+        }
+        for (const auto& [id, t] : ses.autoMsg) if (ses.model.strip (id) != nullptr) am.members.emplace_back (std::to_string (id), str (t));
+        set (esc, "auto", std::move (au));
+        set (esc, "msg", std::move (am));
+        set (esc, "need", number (Session::kAutoSecs));
         set (t, "escolta", std::move (esc));
         // desfer, els fils i la càrrega
         JValue undo = array();

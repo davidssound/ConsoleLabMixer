@@ -1245,6 +1245,87 @@ int main()
         }
         CHECK (sorted && limits && eqFor ("vox", {}, 100).size() == 2 && eqFor ("?", spectrum (420, 5), 30).empty(),
                "ordenada per freqüència, cap moviment de més de 6 dB; sense espectre, només la recepta; sense instrument, res");
+
+        // El TRIM i el COMP de partida. Un to constant de pic -20 dBFS (RMS -23): el TRIM el porta al NIVELL (-12 dBFS de
+        // pic: +8 dB); la veu (3:1) en vol treure 5 dB, i el GAIN en torna a deixar els pics com entren
+        Listener steady;
+        tone (1000, 0.1f, 5, steady);
+        const auto pv = compFor ("vox", steady);
+        const auto av = compApply (pv, -12.0f, 0.0f);
+        CHECK (pv.ok && near (pv.peak, -20.0, 0.2) && near (pv.gr, 5.0, 0.3) && near (pv.gain, 5.0, 0.6) && av.trimAdd == 8.0f && near (av.thr, pv.thr + 8.0, 0.3) && av.miss == 0.0f,
+               "to constant de pic %.1f dBFS: TRIM %+.1f; llindar %.1f (amb el TRIM), 3:1, en treu %.1f dB i el GAIN %+.1f en torna els pics", pv.peak, av.trimAdd, av.thr, pv.gr, pv.gain);
+        const auto ph = compFor ("hihat", steady);
+        CHECK (ph.ok && near (ph.gr, 0.0, 0.05) && near (ph.gain, 0.0, 0.01), "el charles no es comprimeix (llindar %.1f) i el GAIN és 0", ph.thr);
+        const auto an = compApply (pv, -12.0f, 0.0f, false);
+        CHECK (an.trimAdd == 0.0f && an.trim == 0.0f && near (an.thr, pv.thr, 0.3) && an.gain == pv.gain, "sense tocar el TRIM: el llindar i el GAIN, amb el TRIM d'ara");
+        // Si el TRIM (-24..+24) no hi arriba, el que falta
+        CompPlan quiet; quiet.ok = true; quiet.thr = -54.0f; quiet.peak = -50.0f; quiet.gain = 3.0f;
+        const auto aq = compApply (quiet, -12.0f, 0.0f), aq2 = compApply (quiet, -12.0f, 20.0f);
+        CHECK (aq.trim == 24.0f && aq.miss == 14.0f && aq.thr == -30.0f && aq.gain == 3.0f && aq2.trim == 24.0f && aq2.miss == 34.0f,
+               "massa fluix (pics a -50): el TRIM a +24 (llindar -54 -> -30) i en falten 14 dB; amb el TRIM ja a +20, en falten 34");
+        // El GATE de partida: cops a -12 dBFS de pic (una mica cada segon) i, entremig, sang a -40: el llindar, entre tots dos
+        {
+            Listener gl;
+            for (int sec = 0; sec < 12; ++sec)
+            {
+                tone (200, 0.25f, 0.3, gl, sec);                                       // (el cop: pic -12)
+                tone (2000, 0.01f, 0.7, gl, sec + 0.3);                                // (la sang: pic -40)
+            }
+            const auto gk = gateFor ("kick", gl), gv = gateFor ("vox", gl), gx = gateFor ("", gl);
+            CHECK (gk.ok && gk.ratio == "GATE" && near (gk.hits, -12.0, 0.6) && near (gk.bleed, -40.0, 0.6) && gk.thr > gk.bleed + 3.0f && gk.thr < gk.hits - 6.0f && ! gk.tight,
+                   "GATE del bombo: porta, cops a %.1f, sang a %.1f, llindar %.1f", gk.hits, gk.bleed, gk.thr);
+            CHECK (gv.ratio == "1:2" && gv.thr < gk.thr && gx.ok && gx.range <= 10.0f, "la veu, un expansor (1:2) més avall (%.1f); sense saber què és, un expansor suau", gv.thr);
+            Listener tl;
+            for (int sec = 0; sec < 12; ++sec) { tone (200, 0.25f, 0.5, tl, sec); tone (200, 0.15f, 0.5, tl, sec + 0.5); }
+            const auto gt = gateFor ("kick", tl);
+            CHECK (gt.ok && gt.bleed <= -119.0f && near (gt.thr, gt.hits - 20.0 + 0.45 * 20.0, 0.6),
+                   "sense moments fluixos (la sang no es mesura: 20 dB per sota dels cops): llindar %.1f", gt.thr);
+            CHECK (! recipe ("").empty() && compFor ("", steady).ok, "sense saber què és: l'EQ i el COMP genèrics");
+        }
+        // La simulació contra el compressor de debò (el de la WING, al motor): un so amb cops forts i fluixos, el TRIM i el
+        // COMP aplicats a una tira: els pics de l'entrada (després del TRIM) al NIVELL, i els de la sortida del compressor
+        // (PRE fader), iguals
+        {
+            std::vector<float> x ((size_t) (8 * 48000));
+            uint32_t seed = 7;
+            float amp = 0.3f;
+            for (size_t i = 0; i < x.size(); ++i)
+            {
+                if (i % 4800 == 0) { seed = seed * 1664525u + 1013904223u; amp = (seed >> 24) < 150 ? 0.35f * (float) (0.5 + (seed >> 16 & 255) / 512.0) : 0.03f; }
+                x[i] = amp * (float) std::sin (2.0 * 3.14159265358979 * 220.0 * (double) i / 48000.0);
+            }
+            Listener in;
+            in.audio (x.data(), (int) x.size(), 48000.0);
+            for (const char* key : { "vox", "bass", "kick" })
+            {
+                const auto p = compFor (key, in);
+                const auto ap = compApply (p, -12.0f, 0.0f);
+                Model mc; mc.newScene (1);
+                const int ch = mainFirst (mc)[1];
+                mc.setNumAlone (ch, "trim", ap.trim);
+                mc.dynModelOne (ch, "dyn", "COMP");
+                mc.setNumAlone (ch, "dyn/thr", ap.thr); mc.setNumAlone (ch, "dyn/ratio", p.ratio); mc.setNumAlone (ch, "dyn/knee", p.knee);
+                mc.setNumAlone (ch, "dyn/att", p.att); mc.setNumAlone (ch, "dyn/rel", p.rel); mc.setNumAlone (ch, "dyn/gain", ap.gain);
+                mc.setTextAlone (ch, "dyn/det", "RMS"); mc.setFlagAlone (ch, "dyn/auto", false); mc.setFlagAlone (ch, "dyn/on", true);
+                mc.setOut (0, ch, TapPre, 0);
+                mc.setOut (1, ch, TapInput, 0);
+                Engine ec; ec.prepare (48000);
+                ec.publish (mc.state());
+                Card cc (256, 1, 2);
+                Listener out, inT;
+                for (size_t b = 0; b + 256 <= x.size(); b += 256)
+                {
+                    std::copy (x.begin() + (long) b, x.begin() + (long) b + 256, cc.in[0].begin());
+                    cc.run (ec);
+                    out.audio (cc.out[0].data(), 256, 48000.0);
+                    inT.audio (cc.out[1].data(), 256, 48000.0);
+                }
+                const double pin = inT.peakLevel(), pout = out.peakLevel();
+                CHECK (std::abs (pin - -12.0) <= 0.5 && std::abs (pout - pin) <= 0.5,
+                       "%s: pics a %.1f, TRIM %+.1f -> entren a %.2f; llindar %.1f, %.1f:1, en treu %.1f dB, GAIN %+.1f -> el compressor de debò en deixa sortir els pics a %.2f",
+                       key, p.peak, ap.trim, pin, ap.thr, p.ratio, p.gr, ap.gain, pout);
+            }
+        }
     }
 
     std::printf ("--- Solo i monitor (un per control) ---\n");

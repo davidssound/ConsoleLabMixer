@@ -1694,6 +1694,13 @@ public:
             addChildComponent (*copyBtn[k]);
             addChildComponent (*pasteBtn[k]);
         }
+        // AUTOAJUST a ENTRADA (el TRIM), GATE, EQ i DINÀMICA: el motor escolta el canal i ajusta el mòdul (Session::autoAdjust)
+        for (int k = 0; k < 4; ++k)
+        {
+            autoBtn[k].setButtonText ("AUTOAJUST");
+            autoBtn[k].onClick = [this, k] { if (cur() >= 0) { ses.autoAdjust (cur(), kAutoMod[k]); autoShown = -1; } };
+            addChildComponent (autoBtn[k]);
+        }
         title.setFont (font (16.0f, true));
         addAndMakeVisible (title);
         nameEd.setTextToShowWhenEmpty (U ("nom del canal"), dimText);
@@ -1902,7 +1909,7 @@ public:
         boxDly = r.removeFromRight (130);    r.removeFromRight (6);
         boxIns = r.removeFromRight (300);    r.removeFromRight (6);
         boxSend = r;
-        // les icones de copiar i enganxar, a dalt a la dreta de GATE, EQ i DINÀMICA
+        // les icones de copiar i enganxar, a dalt a la dreta de GATE, EQ i DINÀMICA; i AUTOAJUST (també a ENTRADA)
         const juce::Rectangle<int>* boxes[3] = { &boxGate, &boxEq, &boxDyn };
         for (int k = 0; k < 3; ++k)
         {
@@ -1910,7 +1917,10 @@ public:
             pasteBtn[k]->setBounds (h.removeFromRight (22));
             h.removeFromRight (2);
             copyBtn[k]->setBounds (h.removeFromRight (22));
+            h.removeFromRight (6);
+            autoBtn[k + 1].setBounds (h.removeFromRight (78));
         }
+        autoBtn[0].setBounds (boxIn.reduced (6, 3).removeFromTop (20).removeFromRight (78));
         layoutContent();
     }
 
@@ -1968,6 +1978,7 @@ public:
     void tick() override
     {
         if (cur() < 0) return;
+        tickAuto();
         if (auto m = ses.engine.meters (cur()))
         {
             hold = std::max (takePeak (m->postL), hold * 0.85f);
@@ -2425,6 +2436,8 @@ private:
         const int id = cur();
         for (auto* c : std::initializer_list<juce::Component*> { &title, &nameEd, &delBtn, &moveBtn[0], &moveBtn[1], &copyStripBtn, &pasteStripBtn, &colourBtn, &strongBtn, &safeBtn }) c->setVisible (id >= 0);
         for (int k = 0; k < 3; ++k) { copyBtn[k]->setVisible (id >= 0); pasteBtn[k]->setVisible (id >= 0); }
+        for (auto& b : autoBtn) b.setVisible (id >= 0 && ses.model.kind (id) == Kind::Channel);
+        autoShown = -1;
         if (id >= 0)
         {
             // ENTRADA
@@ -2960,6 +2973,42 @@ private:
     juce::ComboBox stripBox;
     juce::TextButton moveBtn[2];
     std::unique_ptr<IconButton> copyBtn[3], pasteBtn[3];
+    // AUTOAJUST: 0 ENTRADA (el TRIM), 1 GATE, 2 EQ, 3 DINÀMICA
+    static constexpr int kAutoMod[4] = { Session::AutoTrim, Session::AutoGate, Session::AutoEq, Session::AutoComp };
+    juce::TextButton autoBtn[4];
+    int autoShown = -1;                              // (el que ensenyen els botons: canal, mòduls, segons i missatge)
+    juce::String autoSeen;
+    void tickAuto()
+    {
+        const int id = cur();
+        if (! autoBtn[0].isVisible()) return;
+        const int mods = ses.autoMods (id), secs = ses.autoSecs (id), need = ses.autoNeed();
+        const juce::String msg = ses.autoMsg (id);
+        const bool can = ses.connected() && ses.canListen();
+        const int key = (id * 31 + mods) * 61 + secs + (can ? 7 : 0);
+        if (key == autoShown && msg == autoSeen) return;
+        autoShown = key; autoSeen = msg;
+        static const char* what[4] = {
+            "porta els pics dels moments forts al NIVELL (el de Canal → Reconeix les entrades; per defecte -12 dBFS de pic)",
+            "posa el GATE: el llindar entre la sang (quan el seu instrument calla) i els cops; porta per al bombo, la caixa i els "
+            "toms, expansor suau per a la resta",
+            "posa l'EQ de partida: talls on sobra (segons el que sent) i realços suaus, segons l'instrument (substitueix la que hi ha)",
+            "posa el compressor segons l'instrument, i el seu GAIN perquè en surtin els pics com hi entren (amb el LO CUT i l'EQ d'ara)" };
+        for (int k = 0; k < 4; ++k)
+        {
+            auto& b = autoBtn[k];
+            const bool on = (mods & kAutoMod[k]) != 0;
+            b.setButtonText (on ? U ("● ") + juce::String (secs) + "/" + juce::String (need) + " s" : juce::String ("AUTOAJUST"));
+            b.setColour (juce::TextButton::buttonColourId, on ? juce::Colour (0xffd23a32) : m32ui::panel.brighter (0.12f));
+            b.setEnabled (can || on);
+            juce::String tip = can ? U ("AUTOAJUST: el motor escolta aquest canal (feu-lo sonar com sonarà) i, quan n'ha sentit ") + juce::String (need)
+                                         + U (" s, ") + U (what[k]) + U (". Es pot desfer; tornar-lo a prémer abans, el cancel·la.")
+                                   : U ("Aquest motor no pot escoltar (cal un Mac amb macOS 12 o més).");
+            if (on) tip << U ("\nEscoltant: ") << secs << U (" s de so de ") << need << ".";
+            if (msg.isNotEmpty()) tip << U ("\nL'últim autoajust d'aquest canal: ") << msg;
+            b.setTooltip (tip);
+        }
+    }
     juce::Label title;
     juce::TextEditor nameEd;
     juce::TextButton stereoBtn, delBtn, copyStripBtn, pasteStripBtn, colourBtn, strongBtn, safeBtn, gangBtn;
@@ -3646,8 +3695,9 @@ void openRecordDialog (Session& s)
 // ---- Reconeix les entrades (Canal → Reconeix les entrades...) ----------------------------------------------------
 // El motor escolta l'entrada de tots els canals i un classificador de sons diu què hi entra (MotorSession.h, Escolta.h,
 // mixer/Recon.h). Per a cada canal, el que sent i la proposta: el nom (es pot editar), el color de la família, un LO
-// CUT i una EQ de partida (talls on sobra, realços suaus; substitueix la que hi ha). El que es marca s'aplica al xou
-// (es pot desfer). Tancar la finestra para d'escoltar.
+// CUT, una EQ de partida (talls on sobra, realços suaus; substitueix la que hi ha), el TRIM que porta els pics dels
+// moments forts al NIVELL i un COMP de partida amb el GAIN que en deixa sortir els pics com hi entren. El que es marca
+// s'aplica al xou (es pot desfer). Tancar la finestra para d'escoltar.
 juce::String eqText (const std::vector<mixer::pq::Band>& eq)
 {
     auto hz = [] (double f) { return f >= 1000.0 ? juce::String (f / 1000.0, f >= 10000.0 || std::abs (std::fmod (f, 1000.0)) < 1e-6 ? 0 : 1) + " kHz" : juce::String (juce::roundToInt (f)) + " Hz"; };
@@ -3667,7 +3717,19 @@ public:
         help.setText (U ("El motor escolta l'entrada de tots els canals. Feu sonar cada instrument (un per un o tota la banda) "
                          "i marqueu què voleu aplicar. Amb la banda sencera, cada micro sent també els altres: compten els "
                          "moments en què el canal sona més fort. L'EQ talla on sobra (segons el que sent) i fa realços suaus; "
-                         "substitueix la que hi ha."), juce::dontSendNotification);
+                         "el TRIM porta els pics al NIVELL; el COMP comprimeix segons l'instrument i el seu GAIN en deixa sortir "
+                         "els pics com hi entren."),
+                      juce::dontSendNotification);
+        targetTitle.setText (U ("NIVELL (pics quan sona fort):"), juce::dontSendNotification);
+        targetTitle.setFont (font (11.0f, true));
+        targetTitle.setColour (juce::Label::textColourId, text);
+        targetTitle.setJustificationType (juce::Justification::centredRight);
+        addAndMakeVisible (targetTitle);
+        for (int db = -24; db <= -6; db += 2) target.addItem (juce::String (db) + U (" dBFS de pic"), 100 + db);
+        target.setSelectedId (100 + juce::jlimit (-24, -6, ses.settings->getIntValue ("reconPeak", -12)), juce::dontSendNotification);
+        target.setTooltip (U ("On han d'arribar els pics de cada canal als moments forts: el TRIM els hi porta, i el GAIN del compressor els en deixa sortir igual"));
+        target.onChange = [this] { ses.settings->setValue ("reconPeak", target.getSelectedId() - 100); refresh(); };
+        addAndMakeVisible (target);
         help.setFont (font (11.0f));
         help.setColour (juce::Label::textColourId, dimText);
         help.setJustificationType (juce::Justification::topLeft);
@@ -3688,8 +3750,8 @@ public:
         applyTitle.setFont (font (11.0f, true));
         applyTitle.setColour (juce::Label::textColourId, text);
         addAndMakeVisible (applyTitle);
-        const char* keys[kOpts] = { "reconName", "reconColour", "reconLc", "reconEq" };
-        const char* labels[kOpts] = { "NOM", "COLOR", "LO CUT", "EQ" };
+        const char* keys[kOpts] = { "reconName", "reconColour", "reconLc", "reconEq", "reconTrim", "reconComp" };
+        const char* labels[kOpts] = { "NOM", "COLOR", "LO CUT", "EQ", "TRIM", "COMP" };
         for (int k = 0; k < kOpts; ++k)
         {
             opt[k].setButtonText (U (labels[k]));
@@ -3723,7 +3785,8 @@ public:
         g.drawText (U ("QUÈ SENT"), h.removeFromLeft (Row::kHeard), juce::Justification::centredLeft);
         g.drawText (U ("NOM"), h.removeFromLeft (Row::kName), juce::Justification::centredLeft);
         g.drawText (U ("COLOR · LO CUT"), h.removeFromLeft (Row::kColour), juce::Justification::centredLeft);
-        g.drawText (U ("EQ DE PARTIDA"), h, juce::Justification::centredLeft);
+        g.drawText (U ("EQ DE PARTIDA"), h.removeFromLeft (Row::kEq), juce::Justification::centredLeft);
+        g.drawText (U ("TRIM · COMP · GAIN"), h, juce::Justification::centredLeft);
     }
     void resized() override
     {
@@ -3733,6 +3796,8 @@ public:
         auto top = a.removeFromTop (30);
         go.setBounds (top.removeFromLeft (150).reduced (0, 2));
         top.removeFromLeft (10);
+        target.setBounds (top.removeFromRight (170).reduced (0, 3));
+        targetTitle.setBounds (top.removeFromRight (190));
         status.setBounds (top);
         a.removeFromTop (8);
         auto bottom = a.removeFromBottom (30);
@@ -3753,7 +3818,7 @@ private:
     // Una fila: un canal
     struct Row : public juce::Component, public juce::SettableTooltipClient
     {
-        static constexpr int kH = 30, kCheck = 28, kChan = 130, kHeard = 230, kName = 150, kColour = 110;
+        static constexpr int kH = 30, kCheck = 28, kChan = 130, kHeard = 210, kName = 150, kColour = 110, kEq = 160;
         int id = 0;
         Session::Heard heard;
         juce::ToggleButton check;
@@ -3761,6 +3826,7 @@ private:
         bool checkTouched = false, nameTouched = false;
         const mixer::recon::Source* src = nullptr;
         juce::String chan, input;
+        mixer::recon::CompApply comp;                  // el que posaria el COMP (amb el NIVELL i el TRIM d'ara)
 
         Row()
         {
@@ -3798,15 +3864,15 @@ private:
             if (src != nullptr)
             {
                 g.setColour (text); g.setFont (font (12.0f));
-                g.drawText (U (src->label), hd.removeFromLeft (140), juce::Justification::centredLeft, true);
+                g.drawText (U (src->label), hd.removeFromLeft (122), juce::Justification::centredLeft, true);
                 g.setColour (dimText); g.setFont (font (11.0f));
-                g.drawText (juce::String (heard.conf) + " %", hd.removeFromLeft (44), juce::Justification::centredLeft);
+                g.drawText (juce::String (heard.conf) + " %", hd.removeFromLeft (40), juce::Justification::centredLeft);
             }
             else
             {
                 g.setColour (dimText); g.setFont (font (11.0f));
                 g.drawText (heard.secs <= 0 ? U ("— no sona") : heard.key.empty() && ! heard.top.empty() ? U ("no ho sé") : U ("escoltant..."),
-                            hd.removeFromLeft (184), juce::Justification::centredLeft);
+                            hd.removeFromLeft (162), juce::Justification::centredLeft);
             }
             auto bar = hd.reduced (2, 9).toFloat();
             g.setColour (m32ui::bg); g.fillRect (bar);
@@ -3821,8 +3887,22 @@ private:
             cl.removeFromLeft (8);
             g.setColour (text); g.setFont (font (11.0f));
             g.drawText (U ("LC ") + juce::String (src->lc) + " Hz", cl, juce::Justification::centredLeft);
+            // el TRIM (el canvi) i el COMP: el llindar, la ràtio i el GAIN
+            auto ca = r.withTrimmedLeft (kEq).reduced (0, 2);
+            if (heard.comp.ok)
+            {
+                auto sg = [] (float v) { return (v > 0 ? "+" : "") + juce::String (v, std::fmod (std::abs (v), 1.0f) < 0.01f ? 0 : 1); };
+                juce::AttributedString t;
+                t.append (U ("TRIM ") + sg (comp.trimAdd) + U (" · "), font (11.0f, true), std::abs (comp.trimAdd) >= 0.5f ? m32ui::meterHot : dimText);
+                t.append (juce::String (comp.thr, 0) + U (" dB · ") + juce::String (heard.comp.ratio, 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + U (":1 · GAIN ") + sg (comp.gain),
+                          font (11.0f), text);
+                if (std::abs (comp.miss) >= 0.5f) t.append (U (" · ") + (comp.miss > 0 ? U ("falten ") : U ("sobren ")) + juce::String (std::abs (comp.miss), 0) + " dB", font (11.0f, true), m32ui::meterClip);
+                t.setJustification (juce::Justification::centredLeft);
+                t.setWordWrap (juce::AttributedString::none);
+                t.draw (g, ca.toFloat());
+            }
             // l'EQ de partida: la corba (20 Hz - 20 kHz, ±6 dB: els moviments no hi passen)
-            auto ea = r.reduced (0, 3).withTrimmedRight (6).toFloat();
+            auto ea = r.removeFromLeft (kEq).reduced (0, 3).withTrimmedRight (8).toFloat();
             g.setColour (m32ui::graphBg); g.fillRoundedRectangle (ea, 3.0f);
             g.setColour (m32ui::grid); g.drawHorizontalLine ((int) ea.getCentreY(), ea.getX(), ea.getRight());
             if (heard.eq.empty()) { g.setColour (dimText); g.setFont (font (10.0f)); g.drawText (U ("plana"), ea, juce::Justification::centred); return; }
@@ -3903,6 +3983,23 @@ private:
             juce::String tip;
             if (! r.heard.top.empty()) tip << U ("El classificador: ") << S (r.heard.top) << (r.heard.why == "espectre" ? U ("  ·  la peça de la bateria, per l'espectre") : juce::String());
             if (has) tip << (tip.isEmpty() ? "" : "\n") << U ("EQ de partida: ") << (r.heard.eq.empty() ? U ("plana (no hi ha res a tocar)") : eqText (r.heard.eq));
+            r.comp = {};
+            if (has && r.heard.comp.ok)
+            {
+                const auto& p = r.heard.comp;
+                r.comp = mixer::recon::compApply (p, (float) targetDb(), (float) ses.model.getNum (r.id, "trim", 0), opt[4].getToggleState());
+                tip << "\n" << U ("TRIM: els pics dels moments forts són a ") << juce::String (p.peak, 1) << U (" dBFS; ");
+                if (! opt[4].getToggleState()) tip << U ("el TRIM no es toca (desmarcat).");
+                else if (std::abs (r.comp.trimAdd) < 0.5f) tip << U ("ja són al NIVELL.");
+                else tip << U ("el TRIM passa a ") << juce::String (r.comp.trim, 1) << U (" dB (") << (r.comp.trimAdd > 0 ? "+" : "") << juce::String (r.comp.trimAdd, 1)
+                         << U (") i els deixa a ") << juce::String (targetDb()) << " dBFS.";
+                if (std::abs (r.comp.miss) >= 0.5f)
+                    tip << U (" El TRIM no hi arriba: ") << (r.comp.miss > 0 ? U ("falten ") : U ("sobren ")) << juce::String (std::abs (r.comp.miss), 1) << U (" dB (cal tocar el previ).");
+                tip << "\n" << U ("COMP: llindar ") << juce::String (r.comp.thr, 1) << U (" dBFS, ") << juce::String (p.ratio, 1) << U (":1, atac ")
+                    << juce::String (p.att, 0) << U (" ms, alliberament ") << juce::String (p.rel, 0) << U (" ms, knee ") << juce::String (p.knee, 0)
+                    << U (": en treu uns ") << juce::String (p.gr, 1) << U (" dB quan sona fort, i el GAIN ") << (r.comp.gain > 0 ? "+" : "")
+                    << juce::String (r.comp.gain, 1) << U (" dB en deixa sortir els pics com hi entren (també el que hi treuen el LO CUT i l'EQ).");
+            }
             r.setTooltip (tip);
             r.repaint();
         }
@@ -3927,7 +4024,8 @@ private:
     }
     void applyMarked()
     {
-        const bool doName = opt[0].getToggleState(), doColour = opt[1].getToggleState(), doLc = opt[2].getToggleState(), doEq = opt[3].getToggleState();
+        const bool doName = opt[0].getToggleState(), doColour = opt[1].getToggleState(), doLc = opt[2].getToggleState(), doEq = opt[3].getToggleState(),
+                   doTrim = opt[4].getToggleState(), doComp = opt[5].getToggleState();
         int n = 0;
         for (auto& r : rows)
         {
@@ -3940,6 +4038,24 @@ private:
                 while (ses.model.eqBandCount (r->id) > 0) ses.model.removeEqBand (r->id, ses.model.eqBandCount (r->id) - 1);
                 for (const auto& b : r->heard.eq) ses.model.addEqBand (r->id, b.shape, b.f, b.g, b.q, b.slope);
                 ses.model.setFlagAlone (r->id, "eq/on", true);
+            }
+            if (doTrim && r->heard.comp.ok && std::abs (r->comp.trimAdd) >= 0.5f) ses.model.setNumAlone (r->id, "trim", r->comp.trim);
+            if (doComp && r->heard.comp.ok)                                 // (el compressor de la WING, amb la recepta)
+            {
+                const auto& p = r->heard.comp;
+                auto& m = ses.model;
+                if (m.getText (r->id, "dyn/mdl") != "COMP") m.dynModelOne (r->id, "dyn", "COMP");
+                m.setNumAlone (r->id, "dyn/thr", r->comp.thr);
+                m.setNumAlone (r->id, "dyn/ratio", p.ratio);
+                m.setNumAlone (r->id, "dyn/knee", p.knee);
+                m.setNumAlone (r->id, "dyn/att", p.att);
+                m.setNumAlone (r->id, "dyn/rel", p.rel);
+                m.setNumAlone (r->id, "dyn/gain", r->comp.gain);
+                m.setNumAlone (r->id, "dyn/mix", 100);
+                m.setTextAlone (r->id, "dyn/det", "RMS");
+                m.setTextAlone (r->id, "dyn/env", "LOG");
+                m.setFlagAlone (r->id, "dyn/auto", false);
+                m.setFlagAlone (r->id, "dyn/on", true);
             }
             r->checkTouched = true;
             r->check.setToggleState (false, juce::dontSendNotification);      // (fet: no es torna a aplicar sense voler)
@@ -3954,8 +4070,11 @@ private:
     Session& ses;
     juce::Label help, status, applyTitle, note;
     juce::TextButton go, apply, close;
-    static constexpr int kOpts = 4;                  // NOM, COLOR, LO CUT, EQ
+    static constexpr int kOpts = 6;                  // NOM, COLOR, LO CUT, EQ, TRIM, COMP
     juce::ToggleButton opt[kOpts];
+    juce::Label targetTitle;
+    juce::ComboBox target;
+    int targetDb() const { return target.getSelectedId() - 100; }
     juce::Viewport view;
     juce::Component list;
     juce::Rectangle<int> head;
@@ -3964,7 +4083,7 @@ private:
 void openReconDialog (Session& s)
 {
     auto* p = new ReconPanel (s);
-    p->setSize (900, 600);
+    p->setSize (1080, 600);
     juce::DialogWindow::LaunchOptions o;
     o.content.setOwned (p);
     o.dialogTitle = U ("Reconeix les entrades");
@@ -5546,13 +5665,24 @@ private:
                     { bell (230, -4, 1.5), bell (2600, -3, 4) }, { bell (310, -4, 1.5), bell (800, -3, 3), bell (3900, -3, 4), shelf (10000, 2) },
                     { bell (4000, 2, 1.4) }, { bell (450, -3, 2), bell (4000, 2, 1.4) }, { bell (300, -5, 2), bell (1200, -3, 2), shelf (10000, 2) } };
                 r.eq = eqs[k];
+                // el TRIM i el COMP de partida (llindar, ràtio, atac, alliberament, knee, reducció, pic, GAIN); el canal 7,
+                // molt fluix: el TRIM no hi arriba
+                const float comps[8][8] = { { -29, 4, 20, 100, 1, 4, -14, 3 }, { -31, 4, 10, 120, 1, 4, -12, 4 }, {},
+                                            { -30, 3, 10, 200, 2, 6, -16, 5 }, { -27, 3, 10, 150, 2, 5, -9, 4.5f },
+                                            { -35, 4, 15, 150, 1, 3, -22, 2.5f }, { -54, 4, 15, 150, 1, 3, -41, 2.5f }, { -33, 3, 15, 200, 2, 4, -18, 3.5f } };
+                if (comps[k][1] > 0)
+                {
+                    auto& c = r.comp;
+                    c.ok = true; c.thr = comps[k][0]; c.ratio = comps[k][1]; c.att = comps[k][2]; c.rel = comps[k][3]; c.knee = comps[k][4];
+                    c.gr = comps[k][5]; c.peak = comps[k][6]; c.gain = comps[k][7];
+                }
                 lm.motor.heard.push_back (r);
             }
             lm.motor.listening = true;
             lm.motor.listenStarted = juce::Time::getCurrentTime() - juce::RelativeTime::seconds (42);
             lm.sync();
             ReconPanel rp (s);
-            rp.setSize (900, 470);
+            rp.setSize (1080, 470);
             juce::File f = dir.getChildFile ("mixer_reconeix.png");
             f.deleteFile();
             juce::FileOutputStream out (f);

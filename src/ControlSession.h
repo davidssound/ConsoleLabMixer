@@ -31,6 +31,7 @@
 #include "mixer/MixerEngine.h"                          // Engine::Meters
 #include "mixer/Scenes.h"
 #include "mixer/Timecode.h"
+#include "mixer/Recon.h"                                // el que sent cada canal (Canal → Reconeix les entrades...)
 
 namespace control
 {
@@ -382,7 +383,7 @@ public:
     bool canListen() const { return statusFlag ("escolta", "ok"); }
     int listenSecs() const { return (int) statusNum ("escolta", "secs", 0); }
     // El que ha sentit a un canal (key buida: res encara)
-    struct Heard { std::string key, why, top; int conf = 0, secs = 0, db = -120; std::vector<mixer::pq::Band> eq; };
+    struct Heard { std::string key, why, top; int conf = 0, secs = 0, db = -120; std::vector<mixer::pq::Band> eq; mixer::recon::CompPlan comp; };
     Heard heard (int id) const
     {
         Heard h;
@@ -400,8 +401,29 @@ public:
                     b.q = x.items[3].number(); b.slope = (int) x.items[4].number();
                     h.eq.push_back (b);
                 }
+        if (const JValue* c = o->child ("comp"); c != nullptr && c->items.size() == 8)
+        {
+            auto& p = h.comp;
+            float* v[8] = { &p.thr, &p.ratio, &p.att, &p.rel, &p.knee, &p.gr, &p.peak, &p.gain };
+            for (size_t k = 0; k < 8; ++k) *v[k] = (float) c->items[k].number();
+            p.ok = true;
+        }
         return h;
     }
+    // Els botons AUTO de la pàgina CANAL: el motor escolta el canal i ajusta el mòdul (1 TRIM, 2 GATE, 4 EQ, 8 COMP) quan
+    // n'ha sentit prou; tornar-lo a prémer el cancel·la. El NIVELL (pics, per al TRIM) és el de Reconeix les entrades.
+    enum AutoMod { AutoTrim = 1, AutoGate = 2, AutoEq = 4, AutoComp = 8 };
+    int autoPeak() const { return juce::jlimit (-24, -6, settings->getIntValue ("reconPeak", -12)); }
+    void autoAdjust (int id, int mod)
+    {
+        JValue a = mixer::sync::array();
+        for (double v : { (double) id, (double) mod, (double) autoPeak() }) a.items.push_back (mixer::sync::number (v));
+        call ("auto", std::move (a));
+    }
+    int autoMods (int id) const { const JValue* o = autoNode ("auto", id); return o != nullptr ? (int) Model::num (o, "m", 0) : 0; }
+    int autoSecs (int id) const { const JValue* o = autoNode ("auto", id); return o != nullptr ? (int) Model::num (o, "s", 0) : 0; }
+    int autoNeed() const { return (int) statusNum ("escolta", "need", 6); }
+    juce::String autoMsg (int id) const { const JValue* o = autoNode ("msg", id); return o != nullptr ? S (o->str()) : juce::String(); }
     // Timecode i MIDI
     bool tcRunning() const { return statusFlag ("tc", "run"); }
     bool tcFollow() const { return statusFlag ("tc", "follow"); }
@@ -676,6 +698,7 @@ private:
     static JValue pair (int a, int b) { JValue v = mixer::sync::array(); v.items.push_back (mixer::sync::number (a)); v.items.push_back (mixer::sync::number (b)); return v; }
     static JValue boolean (bool b) { JValue v; v.setBool (b); return v; }
     const JValue* statusNode (const char* a, const char* b) const { const JValue* x = status.now.child (a); return x != nullptr ? x->child (b) : nullptr; }
+    const JValue* autoNode (const char* what, int id) const { const JValue* x = statusNode ("escolta", what); return x != nullptr ? x->child (std::to_string (id)) : nullptr; }
     juce::String statusText (const char* a, const char* b) const { const JValue* v = statusNode (a, b); return v != nullptr ? S (v->str()) : juce::String(); }
     double statusNum (const char* a, const char* b, double def) const { const JValue* v = statusNode (a, b); return v != nullptr ? v->number (def) : def; }
     bool statusFlag (const char* a, const char* b) const { const JValue* v = statusNode (a, b); return v != nullptr && v->boolean(); }

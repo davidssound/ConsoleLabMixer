@@ -251,6 +251,9 @@ public:
         if (listening || ! Escolta::available()) return;
         escolta.reset();
         heard.clear();
+        listenSig.clear();
+        listenSkip.clear();
+        for (auto& [id, j] : autos) j.fed = 0.0;                         // (els AUTO també tornen a començar)
         listening = true; listenStarted = juce::Time::getCurrentTime(); listenTick = 0;
         publishNow();
         changed();
@@ -269,22 +272,185 @@ public:
         for (int id : model.stripIds()) if (model.kind (id) == mixer::Kind::Channel) v.push_back (id);
         return v;
     }
+    // Els canals que s'escolten: tots (la finestra Reconeix les entrades) o els dels AUTO
+    bool listenActive() const { return listening || ! autos.empty(); }
+    std::vector<int> listenList() const
+    {
+        if (listening) return channelIds();
+        std::vector<int> v;
+        for (const auto& [id, j] : autos) v.push_back (id);
+        return v;
+    }
+
+    // ---- Els botons AUTOAJUST de la pàgina CANAL (TRIM, GATE, EQ, COMP) -------------------------------------------
+    // Prémer-ne un: el motor escolta el canal de nou i, quan n'ha sentit kAutoSecs segons de so, ajusta aquell mòdul ell
+    // mateix (al xou: els controls ho veuen com qualsevol canvi; es pot desfer). Amb el TRIM, primer el TRIM (els pics al
+    // NIVELL); com que canvia el que entra, els altres tornen a escoltar. El GATE, l'EQ i el COMP, amb l'instrument que
+    // s'ha reconegut (si no, les receptes genèriques), i el COMP amb el LO CUT i l'EQ que el canal té (o la que s'hi
+    // acaba de posar). Tornar-lo a prémer abans, el cancel·la.
+    enum AutoMod { AutoTrim = 1, AutoGate = 2, AutoEq = 4, AutoComp = 8 };
+    static constexpr double kAutoSecs = 6.0;
+    struct AutoJob { int mods = 0; float target = -12.0f; double fed = 0.0; };    // fed: segons de so passats des que comença
+    std::map<int, AutoJob> autos;
+    std::map<int, juce::String> autoMsg;             // el que ha fet l'últim AUTO de cada canal (els botons ho diuen)
+    void autoAdjust (int id, int mod, float targetPeak)
+    {
+        if (model.kind (id) != mixer::Kind::Channel || model.strip (id) == nullptr || ! Escolta::available()) return;
+        auto it = autos.find (id);
+        if (it != autos.end() && (it->second.mods & mod) != 0)
+        {
+            it->second.mods &= ~mod;                                        // (cancel·lat)
+            if (it->second.mods == 0) autos.erase (it);
+        }
+        else
+        {
+            auto& j = autos[id];
+            if (j.mods == 0) { escolta.reset (id); j.fed = 0.0; autoMsg.erase (id); }    // (de nou: el que se sent des d'ara)
+            j.mods |= mod;
+            j.target = targetPeak;
+        }
+        publishNow();
+        changed();
+    }
     // (el temporitzador, ~10 per segon; les proves) El so dels anells al classificador; cada ~0,5 s (o all), el resultat
     void pumpListen (bool all)
     {
         constexpr int kMax = 8192;
         listenBuf.resize (2 * kMax); listenMono.resize (kMax);
-        for (int id : channelIds())
+        const auto ids = listenList();
+        for (int id : ids)
+        {
+            // si li han canviat l'entrada (el TRIM, la fase, les entrades), el que havia sentit ja no val: de nou
+            if (auto it = listenSig.find (id); it != listenSig.end() && it->second != inputSig (id)) restartListen (id);
+            listenSig[id] = inputSig (id);
+        }
+        for (int id : ids)
             if (auto ring = engine.listenRing (id))
                 for (int n; (n = ring->read (listenBuf.data(), kMax, listenFirst)) > 0;)
                 {
-                    for (int i = 0; i < n; ++i) listenMono[(size_t) i] = 0.5f * (listenBuf[(size_t) (2 * i)] + listenBuf[(size_t) (2 * i + 1)]);
-                    escolta.feed (id, listenMono.data(), n, rate);
+                    // (el so que encara era d'abans d'un canvi a l'entrada: es llença)
+                    int from = 0;
+                    if (auto sk = listenSkip.find (id); sk != listenSkip.end())
+                    {
+                        from = std::min (n, sk->second);
+                        if ((sk->second -= from) <= 0) listenSkip.erase (sk);
+                    }
+                    for (int i = from; i < n; ++i) listenMono[(size_t) (i - from)] = 0.5f * (listenBuf[(size_t) (2 * i)] + listenBuf[(size_t) (2 * i + 1)]);
+                    if (n - from <= 0) continue;
+                    escolta.feed (id, listenMono.data(), n - from, rate);
+                    if (auto a = autos.find (id); a != autos.end()) a->second.fed += (n - from) / rate;
                 }
-        if (all || listenTick % 15 == 0) heard = escolta.results();
+        if (all || listenTick % 30 == 0) { escolta.update (all); heard = escolta.results(); }   // (cada ~1 s; el resultat es fa a la cua)
+        runAutos();
     }
     // (les proves) Espera que el classificador acabi el que té i en pren el resultat
     void finishListening() { escolta.finish(); heard = escolta.results(); }
+    // Un canal torna a començar a escoltar (li han canviat l'entrada): el que havia sentit ja no val, i el so que encara
+    // és a l'anell o al pla vell (uns 0,3 s) tampoc
+    void restartListen (int id)
+    {
+        escolta.reset (id);
+        listenSkip[id] = (int) (0.3 * rate);
+        listenSig[id] = inputSig (id);
+        if (auto a = autos.find (id); a != autos.end()) a->second.fed = 0.0;
+    }
+    std::string inputSig (int id) const
+    {
+        return std::to_string (model.getNum (id, "trim")) + (model.getFlag (id, "inv") ? "i" : "")
+               + std::to_string (model.getNum (id, "in/l", -1)) + "/" + std::to_string (model.getNum (id, "in/r", -1));
+    }
+    // Els AUTO que ja han sentit prou: s'apliquen
+    void runAutos()
+    {
+        bool due = false;
+        for (const auto& [id, j] : autos) due |= j.fed >= kAutoSecs;
+        if (! due) return;
+        escolta.update (true);                                             // (el resultat d'ara: l'instrument)
+        heard = escolta.results();
+        bool any = false, relisten = false;
+        auto& m = model;
+        auto fmt = [] (double v, int dec = 1) { return (v > 0 ? "+" : "") + juce::String (v, std::fmod (std::abs (v), 1.0) < 0.01 ? 0 : dec); };
+        for (auto it = autos.begin(); it != autos.end();)
+        {
+            const int id = it->first;
+            auto& j = it->second;
+            if (m.strip (id) == nullptr) { it = autos.erase (it); relisten = true; continue; }
+            if (j.fed < kAutoSecs) { ++it; continue; }
+            std::string key;
+            for (const auto& r : heard) if (r.id == id) key = r.guess.key;
+            std::vector<mixer::pq::Band> eqNow;
+            for (int k = 0; k < m.eqBandCount (id); ++k)
+            {
+                const std::string b = "eq/bands/" + std::to_string (k) + "/";
+                if (! m.getFlag (id, b + "on")) continue;
+                mixer::pq::Band x;
+                x.shape = mixer::pq::shapeOf (m.getText (id, b + "shape")); x.f = m.getNum (id, b + "f", 1000); x.g = m.getNum (id, b + "g", 0);
+                x.q = m.getNum (id, b + "q", 1); x.slope = (int) m.getNum (id, b + "slope", 12);
+                eqNow.push_back (x);
+            }
+            if (! m.getFlag (id, "eq/on")) eqNow.clear();
+            const float lc = m.getFlag (id, "lc/on") ? (float) m.getNum (id, "lc/f", 80) : 0.0f;
+            const auto p = escolta.plan (id, key, lc, eqNow, (j.mods & AutoEq) != 0);
+            if (! p.ok || p.secs < kAutoSecs) { j.fed = kAutoSecs - 1.0; ++it; continue; }   // (encara no ha sonat prou: un segon més)
+            juce::StringArray done;
+            const auto* src = mixer::recon::source (key);
+            if (j.mods & AutoTrim)
+            {
+                const double now = m.getNum (id, "trim", 0), want = now + (j.target - p.peak);
+                const double t = std::round (2.0 * std::clamp (want, -24.0, 24.0)) / 2.0;
+                m.setNumAlone (id, "trim", t);
+                juce::String d = U ("TRIM ") + fmt (t - now) + U (" dB (queda a ") + juce::String (t, 1) + U ("): els pics, a ") + juce::String (j.target, 0) + " dBFS";
+                if (std::abs (want - t) >= 0.5) d << U (" (en falten ") << juce::String (std::abs (want - t), 1) << U (" dB: cal tocar el previ)");
+                done.add (d);
+                j.mods &= ~AutoTrim;
+                if (j.mods != 0)                                           // (la resta, amb el TRIM nou: torna a escoltar)
+                {
+                    restartListen (id);
+                    autoMsg[id] = done.joinIntoString (U ("  ·  "));
+                    any = true; ++it; continue;
+                }
+            }
+            if (j.mods & AutoGate)
+            {
+                const auto& g = p.gate;
+                if (m.getText (id, "gate/mdl") != "GATE") m.dynModelOne (id, "gate", "GATE");
+                m.setNumAlone (id, "gate/thr", g.thr); m.setNumAlone (id, "gate/range", g.range); m.setTextAlone (id, "gate/ratio", g.ratio);
+                m.setNumAlone (id, "gate/att", g.att); m.setNumAlone (id, "gate/hld", g.hold); m.setNumAlone (id, "gate/rel", g.rel);
+                m.setFlagAlone (id, "gate/on", true);
+                juce::String d = U ("GATE (") + (g.ratio == "GATE" ? U ("porta") : U ("expansor ") + juce::String (g.ratio)) + U (", ") + juce::String (g.range, 0)
+                                 + U (" dB): llindar ") + juce::String (g.thr, 1) + U (" dB (els cops a ") + juce::String (g.hits, 0);
+                d << (g.bleed > -119.0f ? U (", la sang a ") + juce::String (g.bleed, 0) : U (", sense prou moments fluixos per mesurar la sang")) << ")";
+                if (g.tight) d << U (": poca distància entre la sang i els cops");
+                done.add (d);
+            }
+            if (j.mods & AutoEq)
+            {
+                while (m.eqBandCount (id) > 0) m.removeEqBand (id, m.eqBandCount (id) - 1);
+                for (const auto& b : p.eq) m.addEqBand (id, b.shape, b.f, b.g, b.q, b.slope);
+                m.setFlagAlone (id, "eq/on", true);
+                done.add (U ("EQ (") + (src != nullptr ? U (src->label) : U ("genèrica")) + U ("): ") + (p.eq.empty() ? U ("plana") : juce::String (p.eq.size()) + U (" bandes")));
+            }
+            if ((j.mods & AutoComp) && p.comp.ok)
+            {
+                const auto& c = p.comp;
+                if (m.getText (id, "dyn/mdl") != "COMP") m.dynModelOne (id, "dyn", "COMP");
+                const double thr = std::round (2.0 * std::clamp ((double) c.thr, -60.0, 0.0)) / 2.0;
+                m.setNumAlone (id, "dyn/thr", thr); m.setNumAlone (id, "dyn/ratio", c.ratio); m.setNumAlone (id, "dyn/knee", c.knee);
+                m.setNumAlone (id, "dyn/att", c.att); m.setNumAlone (id, "dyn/rel", c.rel); m.setNumAlone (id, "dyn/gain", c.gain);
+                m.setNumAlone (id, "dyn/mix", 100); m.setTextAlone (id, "dyn/det", "RMS"); m.setTextAlone (id, "dyn/env", "LOG");
+                m.setFlagAlone (id, "dyn/auto", false); m.setFlagAlone (id, "dyn/on", true);
+                done.add (U ("COMP (") + (src != nullptr ? U (src->label) : U ("genèric")) + U ("): llindar ") + juce::String (thr, 1) + " dB, "
+                          + juce::String (c.ratio, 1) + U (":1, en treu ") + juce::String (c.gr, 1) + U (" dB, GAIN ") + fmt (c.gain));
+            }
+            const juce::String before = autoMsg.count (id) ? autoMsg[id] + U ("  ·  ") : juce::String();
+            autoMsg[id] = before + done.joinIntoString (U ("  ·  "));
+            any = true;
+            it = autos.erase (it);
+            relisten = true;
+        }
+        if (relisten || any) publishNow();                                 // (el TRIM i la resta, ja; i els canals que ja no s'escolten)
+        if (any) changed();
+    }
 
 
     // ---- Escenes (Scenes.h): cridar-les, GO, el MIDI i el timecode ---------------------------------------------
@@ -799,7 +965,7 @@ public:
             return rack->resolve (id, k, v);                                                 // plugin
         });
         if (monitors) st.mons = monitors();
-        engine.setListen (listening ? channelIds() : std::vector<int>());
+        engine.setListen (listenList());
         engine.publish (st);
         rack->endResolve(); fxRack.endResolve();
         published = model.stateVersion() + monitorsVer;
@@ -942,7 +1108,7 @@ private:
         }
         watchHistory();
         pollCues();
-        if (listening && ++listenTick % 3 == 0) pumpListen (false);       // (~10 per segon; l'anell en guarda més d'un segon)
+        if (listenActive() && ++listenTick % 3 == 0) pumpListen (false);  // (~10 per segon; l'anell en guarda més d'un segon)
         if (++threadTick % 15 == 0) updateThreads();                    // (cada ~0,5 s: la feina pot canviar sense pla nou)
         engine.collect();
         if (! shot) tallsLog.drain (tallsFile(), rate, [this] (int id) { return model.strip (id) != nullptr ? S (model.name (id)) : "tira " + juce::String (id); });
@@ -959,6 +1125,8 @@ private:
     int listenTick = 0;
     std::vector<float> listenBuf, listenMono;
     uint64_t listenFirst = 0;
+    std::map<int, std::string> listenSig;            // (l'entrada de cada canal: si canvia, el que havia sentit no val)
+    std::map<int, int> listenSkip;                   // (les mostres que encara s'han de llençar d'un canal: restartListen)
     uint64_t published = 0, savedVer = 0, seenVer = 0, monitorsVer = 0;
     // desfer / refer
     std::vector<std::string> undoStack, redoStack;

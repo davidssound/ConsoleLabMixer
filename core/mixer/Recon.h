@@ -150,6 +150,19 @@ using Bands = std::array<float, kBands>;
 // sonat (s) i el nivell més alt (dBFS)
 // L'espectre fi (per a l'EQ de partida): a sisens d'octava, de 25 Hz a 20 kHz (58 bandes), en dB
 constexpr int kSpecBands = 58;
+// El nivell que veu el compressor (per al COMP de partida): l'RMS de 10 ms (com el detector RMS de la WING), cada
+// mil·lisegon, en un histograma de mig dB en mig dB de -90 a +6 dBFS
+constexpr int kEnvBins = 192;
+inline double envDb (int bin) { return -90.0 + 0.5 * bin; }
+
+// La reducció (dB, positiva) del compressor a un nivell x (dB): llindar t, ràtio r, knee de w dB (la corba de sempre)
+inline double compGr (double x, double t, double r, double w)
+{
+    const double d = x - t, k = 1.0 - 1.0 / r;
+    if (2.0 * d <= -w) return 0.0;
+    if (w > 0.0 && 2.0 * d < w) return k * (d + w / 2.0) * (d + w / 2.0) / (2.0 * w);
+    return k * d;
+}
 inline double specFreq (double i) { return 25.0 * std::pow (2.0, (i + 0.5) / 6.0); }      // el centre de la banda i
 
 struct Evidence
@@ -266,6 +279,15 @@ public:
             ring[(size_t) (ringPos++ & (kFft - 1))] = x[i];
             double r = x[i];
             accSq += r * r;
+            ms = r * r + (ms - r * r) * msCoeff;               // (l'RMS de 10 ms, com el detector del compressor)
+            pk = std::max (pk, std::abs (r));                  // (el pic de cada mil·lisegon)
+            if (++envN >= envStep)
+            {
+                envN = 0;
+                curEnv.push_back ((uint8_t) std::clamp ((int) std::lround ((10.0 * std::log10 (ms + 1e-20) + 90.0) * 2.0), 0, kEnvBins - 1));
+                curPk.push_back ((uint8_t) std::clamp ((int) std::lround ((20.0 * std::log10 (pk + 1e-10) + 90.0) * 2.0), 0, kEnvBins - 1));
+                pk = 0.0;
+            }
             for (int k = 0; k < kBands - 1; ++k)
             {
                 const double lo = lp[k].tick (r);    // la banda k: el que queda, per sota del tall k
@@ -284,6 +306,11 @@ public:
                 frames += accN;
                 acc = {}; accSq = 0.0; accN = 0;
                 if (bl.db >= kFloorDb && frames >= kFft) addSpectrum (bl.db);
+                blocks.back().env.swap (curEnv);
+                blocks.back().pk.swap (curPk);
+                curEnv.clear(); curEnv.reserve ((size_t) (kBlockSec * 1000.0f) + 8);
+        curPk.clear(); curPk.reserve ((size_t) (kBlockSec * 1000.0f) + 8); pk = 0.0;
+                curPk.clear(); curPk.reserve ((size_t) (kBlockSec * 1000.0f) + 8);
             }
         }
     }
@@ -346,8 +373,111 @@ public:
         for (double v : p) db.push_back ((float) (10.0 * std::log10 (v / n + 1e-20)));
         return db;
     }
+    // El nivell que veu un detector RMS de 10 ms als moments forts: l'histograma (kEnvBins; buit: encara no)
+    std::vector<double> envelope() const
+    {
+        const float floor = std::max (kFloorDb, peakDb() - kRangeDb);
+        std::vector<double> h ((size_t) kEnvBins, 0.0);
+        double n = 0.0;
+        for (const auto& bl : blocks) if (bl.db >= floor) for (uint8_t b : bl.env) { h[b] += 1.0; n += 1.0; }
+        if (n <= 0.0) return {};
+        return h;
+    }
     // Tot el que se'n sap (per a assign i l'EQ)
     Evidence evidence() const { return { labels(), bands(), heardSecs(), peakDb(), spectrum() }; }
+
+    // El pic dels moments forts (dBFS) dels últims lastSecs segons: el de cada bloc de 0,25 s, i d'aquests el 95è
+    // percentil (el pic típic d'un moment fort: un cop solt més fort no el decideix)
+    static double p95 (std::vector<double>& v)
+    {
+        if (v.empty()) return -120.0;
+        const size_t k = std::min (v.size() - 1, (size_t) std::floor (0.95 * (double) (v.size() - 1) + 0.5));
+        std::nth_element (v.begin(), v.begin() + (long) k, v.end());
+        return v[k];
+    }
+    // La sang (el que sent el micro quan el seu instrument calla): el pic de cada mil·lisegon dels moments fluixos (els
+    // que no són forts), el 95è percentil. -120: no n'hi ha prou (menys de 5 s fluixos).
+    double quietPeak (double lastSecs = 60.0) const
+    {
+        if (blocks.empty()) return -120.0;
+        const float floor = std::max (kFloorDb, peakDb() - kRangeDb);
+        const double from = blocks.back().t - lastSecs;
+        std::vector<double> v;
+        int n = 0;
+        for (const auto& bl : blocks)
+            if (bl.t >= from && bl.db < floor && ! bl.pk.empty()) { ++n; for (uint8_t b : bl.pk) v.push_back (envDb (b)); }
+        return (float) n * kBlockSec >= 5.0f ? p95 (v) : -120.0;
+    }
+    double peakLevel (double lastSecs = 60.0) const
+    {
+        if (blocks.empty()) return -120.0;
+        const float floor = std::max (kFloorDb, peakDb() - kRangeDb);
+        const double from = blocks.back().t - lastSecs;
+        std::vector<double> v;
+        for (const auto& bl : blocks)
+            if (bl.t >= from && bl.db >= floor && ! bl.pk.empty()) v.push_back (envDb (*std::max_element (bl.pk.begin(), bl.pk.end())));
+        return p95 (v);
+    }
+
+    // El compressor de la WING (COMP: el detector RMS de 10 ms, escalat a pic de sinus; la corba amb el knee; l'atac,
+    // el hold i l'alliberament sobre la reducció en dB, com DynProc a ChannelStrip.h) fet anar, mil·lisegon a
+    // mil·lisegon, sobre el que s'ha sentit els últims lastSecs segons, amb el so shift dB més fort (el LO CUT i l'EQ).
+    // Torna el volum (dBFS RMS) dels moments forts abans (in) i després (out) del compressor, sense el GAIN, i el seu pic
+    // (com peakLevel: el 95è percentil del pic de cada bloc) a l'entrada del compressor i a la sortida.
+    struct Sim { double in = -120.0, out = -120.0, inPk = -120.0, outPk = -120.0; };
+    Sim simulate (double shift, double thr, double ratio, double kneeW, double attMs, double relMs, double holdMs = 20.0, double lastSecs = 60.0) const
+    {
+        static const auto table = []
+        {
+            std::array<double, 1601> t {};                                // 10^(g/10) per a g de 0 a -80 dB, de 0,05 en 0,05
+            for (size_t i = 0; i < t.size(); ++i) t[i] = std::pow (10.0, -0.005 * (double) i);
+            return t;
+        }();
+        Sim o;
+        if (blocks.empty()) return o;
+        const float floor = std::max (kFloorDb, peakDb() - kRangeDb);
+        const double from = blocks.back().t - lastSecs, a = attMs > 0.0 ? std::exp (-1.0 / attMs) : 0.0, r = relMs > 0.0 ? std::exp (-1.0 / relMs) : 0.0;
+        const int holdN = (int) std::lround (holdMs);
+        // per a cada nivell de l'histograma: la potència i la reducció que vol la corba (el detector, +3 dB: pic de sinus)
+        std::array<double, kEnvBins> pw {}, want {};
+        for (int b = 0; b < kEnvBins; ++b)
+        {
+            const double x = envDb (b) + shift, lvl = x + 3.0103;
+            pw[(size_t) b] = std::pow (10.0, x / 10.0);
+            want[(size_t) b] = -compGr (lvl, thr, ratio, kneeW);
+        }
+        double gr = 0.0, eIn = 0.0, eOut = 0.0;
+        int hold = 0;
+        long n = 0;
+        std::vector<double> pkIn, pkOut;
+        for (const auto& bl : blocks)
+        {
+            if (bl.t < from) continue;
+            const bool loud = bl.db >= floor;
+            double bIn = -200.0, bOut = -200.0;
+            for (size_t j = 0; j < bl.env.size(); ++j)
+            {
+                const uint8_t b = bl.env[j];
+                const double target = want[b];
+                if (target < gr) { gr = target + (gr - target) * a; hold = holdN; }
+                else if (hold > 0) --hold;
+                else gr = target + (gr - target) * r;
+                if (! loud) continue;
+                eIn += pw[b];
+                eOut += pw[b] * table[std::min (table.size() - 1, (size_t) (-gr * 20.0 + 0.5))];
+                ++n;
+                if (j < bl.pk.size())
+                {
+                    const double p = envDb (bl.pk[j]) + shift;
+                    bIn = std::max (bIn, p); bOut = std::max (bOut, p + gr);
+                }
+            }
+            if (loud && bIn > -200.0) { pkIn.push_back (bIn); pkOut.push_back (bOut); }
+        }
+        if (n > 0) { o.in = 10.0 * std::log10 (eIn / (double) n); o.out = 10.0 * std::log10 (eOut / (double) n); }
+        o.inPk = p95 (pkIn); o.outPk = p95 (pkOut);
+        return o;
+    }
 
 private:
     struct Biquad
@@ -369,6 +499,9 @@ private:
         static constexpr double cuts[kBands - 1] = { 100.0, 400.0, 2000.0, 6000.0 };
         for (int k = 0; k < kBands - 1; ++k) { lp[k].set (false, cuts[k], rate); hp[k].set (true, cuts[k], rate); }
         ring.assign (kFft, 0.0f); ringPos = 0;
+        msCoeff = std::exp (-1.0 / (0.010 * rate)); ms = 0.0;
+        envStep = std::max (1, (int) std::lround (rate / 1000.0)); envN = 0;
+        curEnv.clear(); curEnv.reserve ((size_t) (kBlockSec * 1000.0f) + 8);
         spec.assign ((size_t) (kLevels * kSpecBands), 0.0); specN.assign ((size_t) kLevels, 0.0);
         hann.resize (kFft);
         for (int i = 0; i < kFft; ++i) hann[(size_t) i] = 0.5 - 0.5 * std::cos (6.283185307179586 * i / (kFft - 1));
@@ -424,7 +557,8 @@ private:
         }
     }
     static constexpr int kFft = 8192, kLevels = 61;
-    struct Block { double t = 0; float db = -120.0f; std::array<float, kBands> e {}; };
+    // env: l'RMS de 10 ms, cada ms; pk: el pic de cada ms (els dos, a l'escala de kEnvBins)
+    struct Block { double t = 0; float db = -120.0f; std::array<float, kBands> e {}; std::vector<uint8_t> env, pk; };
     struct Window { double t0, t1; std::vector<std::pair<std::string, float>> labels; };
     double rate = 0.0;
     Biquad lp[kBands - 1], hp[kBands - 1];
@@ -439,6 +573,10 @@ private:
     std::vector<double> hann, spec, specN;             // spec: [nivell][banda], la potència sumada; specN: quants blocs
     std::vector<std::complex<double>> fftBuf;
     std::array<int, kSpecBands> binLo {}, binHi {};
+    std::vector<uint8_t> curEnv, curPk;                // (l'envolupant i el pic del bloc d'ara, cada ms: Block::env, pk)
+    double pk = 0.0;
+    double ms = 0.0, msCoeff = 0.0;
+    int envStep = 48, envN = 0;
 };
 
 // ---- L'EQ de partida -------------------------------------------------------------------------------------------
@@ -500,7 +638,8 @@ inline const std::vector<Move>& recipe (const std::string& key)
         { "violin",    { { 'c', 400, 900, -3, 2 }, { 'c', 2000, 5000, -3, 3 } } },
         { "cello",     { { 'c', 200, 400, -3, 1.5f }, { 'c', 2000, 4000, -3, 3 } } },
         { "strings",   { { 'c', 200, 500, -3, 1.5f }, { 'c', 2000, 5000, -3, 3 } } },
-        { "crowd",     { { 'c', 200, 500, -3, 1 } } } };
+        { "crowd",     { { 'c', 200, 500, -3, 1 } } },
+        { "",          { { 'c', 200, 500, -3, 1.5f }, { 'c', 2000, 5000, -3, 3 } } } };   // (no se sap què és: el fang i la duresa)
     static const std::vector<Move> none;
     auto it = r.find (key);
     return it != r.end() ? it->second : none;
@@ -593,6 +732,176 @@ inline std::vector<pq::Band> eqFor (const std::string& key, const std::vector<fl
     }
     std::sort (out.begin(), out.end(), [] (const pq::Band& a, const pq::Band& b) { return a.f < b.f; });
     return out;
+}
+
+// ---- El TRIM i el COMP de partida -------------------------------------------------------------------------------
+// Primer el TRIM: els pics dels moments forts (peakLevel) al NIVELL (dBFS de pic). Després el compressor de la WING (el
+// model "COMP": WingComp.h) amb una recepta per instrument: la ràtio, l'atac, l'alliberament, el KNEE (0..5, com a la
+// WING: 6 dB cada un) i quanta reducció es vol als moments forts (dB, de mitjana; 0: no comprimeix). El llindar el posa
+// compFor perquè la reducció sigui aquesta, i el GAIN del compressor, perquè els pics en surtin com hi entren (amb el
+// LO CUT i l'EQ: el que hi treuen, el GAIN ho torna).
+struct CompRecipe { float ratio, att, rel, knee, gr; };
+inline CompRecipe compRecipe (const std::string& key)
+{
+    static const std::map<std::string, CompRecipe> r = {
+        { "kick", { 4, 20, 100, 1, 4 } }, { "snare", { 4, 10, 120, 1, 4 } }, { "tom", { 4, 15, 150, 1, 3 } },
+        { "hihat", { 2, 10, 100, 2, 0 } }, { "oh", { 2, 30, 200, 2, 1 } }, { "perc", { 3, 15, 150, 2, 2 } },
+        { "tamb", { 2, 10, 100, 2, 0 } }, { "shaker", { 2, 10, 100, 2, 0 } }, { "timpani", { 3, 30, 300, 2, 2 } },
+        { "marimba", { 2.5f, 20, 200, 2, 2 } }, { "vibes", { 2.5f, 20, 200, 2, 2 } }, { "glock", { 2.5f, 20, 200, 2, 1 } },
+        { "bass", { 4, 20, 200, 2, 5 } }, { "dbass", { 3, 20, 250, 2, 4 } }, { "synthbass", { 4, 10, 150, 2, 3 } },
+        { "gtr", { 3, 20, 200, 2, 3 } }, { "egtr", { 3, 20, 200, 2, 2 } }, { "agtr", { 3, 15, 200, 2, 4 } },
+        { "banjo", { 3, 15, 150, 2, 3 } }, { "mandolin", { 3, 15, 150, 2, 3 } }, { "ukulele", { 3, 15, 150, 2, 3 } },
+        { "sitar", { 3, 15, 150, 2, 3 } }, { "zither", { 3, 15, 150, 2, 3 } }, { "harp", { 2.5f, 20, 250, 2, 2 } },
+        { "piano", { 2.5f, 30, 250, 2, 3 } }, { "epiano", { 2.5f, 20, 200, 2, 2 } }, { "organ", { 2, 30, 300, 3, 2 } },
+        { "synth", { 2, 30, 300, 3, 2 } }, { "harpsi", { 2.5f, 20, 200, 2, 2 } }, { "keys", { 2.5f, 20, 200, 2, 2 } },
+        { "accordion", { 3, 20, 200, 2, 3 } },
+        { "vox", { 3, 10, 150, 2, 5 } }, { "speech", { 3, 10, 200, 2, 6 } }, { "choir", { 2.5f, 20, 200, 2, 3 } },
+        { "tpt", { 3, 15, 150, 2, 3 } }, { "tbn", { 3, 15, 150, 2, 3 } }, { "horn", { 3, 15, 150, 2, 3 } },
+        { "brass", { 3, 15, 150, 2, 3 } }, { "sax", { 3, 15, 150, 2, 4 } }, { "flute", { 2.5f, 20, 200, 2, 3 } },
+        { "clar", { 2.5f, 20, 200, 2, 3 } }, { "oboe", { 2.5f, 20, 200, 2, 3 } }, { "bassoon", { 2.5f, 20, 200, 2, 3 } },
+        { "wind", { 2.5f, 20, 200, 2, 3 } }, { "harmonica", { 3, 10, 150, 2, 4 } }, { "bagpipes", { 2, 20, 200, 2, 2 } },
+        { "violin", { 2.5f, 20, 250, 2, 3 } }, { "cello", { 2.5f, 20, 250, 2, 3 } }, { "strings", { 2.5f, 20, 250, 2, 3 } },
+        { "crowd", { 2, 30, 300, 2, 0 } } };
+    auto it = r.find (key);
+    return it != r.end() ? it->second : CompRecipe { 3, 20, 200, 2, 3 };       // (no se sap què és)
+}
+
+// Quant canvia el nivell (dB) l'espectre que s'ha sentit si hi passen el LO CUT (12 dB/oct) i l'EQ
+inline double filterChange (const std::vector<float>& spec, float lcHz, const std::vector<pq::Band>& eq, double fs = 48000.0)
+{
+    if ((int) spec.size() != kSpecBands) return 0.0;
+    std::vector<std::pair<std::array<pq::Sos, pq::kMaxSos>, int>> sos;
+    for (const auto& b : eq) { std::array<pq::Sos, pq::kMaxSos> x {}; const int n = pq::design (b, fs, x.data()); sos.push_back ({ x, n }); }
+    double before = 0.0, after = 0.0;
+    for (int i = 0; i < kSpecBands; ++i)
+    {
+        const double f = specFreq (i), p = std::pow (10.0, spec[(size_t) i] / 10.0) * f;      // (la potència: densitat per amplada)
+        double g = 0.0;
+        if (lcHz > 0.0f) { const double u = std::pow (f / lcHz, 4.0); g += 10.0 * std::log10 (u / (1.0 + u)); }
+        for (const auto& [x, n] : sos) g += pq::magDb (x.data(), n, f, fs);                  // (20·log|H| = dB de potència)
+        before += p; after += p * std::pow (10.0, g / 10.0);
+    }
+    return before > 0.0 ? 10.0 * std::log10 (after / before) : 0.0;
+}
+
+// El TRIM i el COMP de partida d'un canal (amb el TRIM d'ara: el nou el posa compApply)
+struct CompPlan
+{
+    bool ok = false;
+    float thr = 0, ratio = 2, att = 20, rel = 200, knee = 2;      // thr: amb el TRIM d'ara (sense límits: compApply)
+    float gr = 0;                 // la reducció mitjana dels moments forts (dB)
+    float peak = -120;            // el pic dels moments forts a l'entrada del canal (dBFS; peakLevel)
+    float gain = 0;               // el GAIN del compressor: els pics en surten com hi han entrat (-6..+24, a mig dB)
+};
+// Quin nivell té (dBFS, l'energia mitjana) un histograma del detector desplaçat 'shift' dB, i a la sortida del compressor
+inline double histLevel (const std::vector<double>& h, double shift, double t = 1e9, double r = 1.0, double w = 0.0)
+{
+    double e = 0.0, n = 0.0;
+    for (int b = 0; b < (int) h.size(); ++b)
+    {
+        if (h[(size_t) b] <= 0.0) continue;
+        const double x = envDb (b) + shift;
+        e += h[(size_t) b] * std::pow (10.0, (x - (t < 1e8 ? compGr (x, t, r, w) : 0.0)) / 10.0);
+        n += h[(size_t) b];
+    }
+    return n > 0.0 ? 10.0 * std::log10 (e / n) : -120.0;
+}
+// lis: el que s'ha sentit (el compressor s'hi simula: Listener::simulate); shift: el que hi canvien el LO CUT i l'EQ
+inline CompPlan compFor (const std::string& key, const Listener& lis, double shift = 0.0)
+{
+    CompPlan p;
+    if (! key.empty() && source (key) == nullptr) return p;               // ("": no se sap què és; la recepta genèrica)
+    const CompRecipe r = compRecipe (key);
+    const double w = 6.0 * r.knee, hold = 20.0;                          // (el HOLD de la WING per defecte)
+    auto run = [&] (double t) { return lis.simulate (shift, t, r.ratio, w, r.att, r.rel, hold); };
+    const auto none = run (1e3);
+    if (none.in <= -119.0) return p;
+    p.ok = true; p.ratio = r.ratio; p.att = r.att; p.rel = r.rel; p.knee = r.knee;
+    p.peak = (float) lis.peakLevel();
+    Listener::Sim at;
+    if (r.gr <= 0.0f)
+    {
+        // sense reducció: el llindar ben amunt (el que passa de 0 dBFS ja no és so)
+        p.thr = (float) std::max ((double) none.inPk + 12.0, 0.0);
+        at = run (p.thr);
+    }
+    else
+    {
+        // el llindar que fa la reducció que es vol (més baix, més reducció): bisecció, sense els límits del compressor
+        // (el TRIM el mourà: compApply)
+        double lo = none.in - 40.0, hi = none.in + 10.0;
+        for (int it = 0; it < 8; ++it)                                     // (50 dB / 2^8: 0,2 dB)
+        {
+            const double t = 0.5 * (lo + hi);
+            (none.in - run (t).out > r.gr ? lo : hi) = t;
+        }
+        p.thr = (float) (0.5 * (lo + hi));
+        at = run (p.thr);
+    }
+    p.gr = (float) (none.in - at.out);
+    p.gain = (float) (std::round (2.0 * std::clamp ((double) p.peak - at.outPk, -6.0, 24.0)) / 2.0);
+    return p;
+}
+
+// ---- El GATE de partida ----------------------------------------------------------------------------------------
+// El GATE de la WING (el model "GATE": WingGate.h): porta (RATIO "GATE") o expansor ("1:2"...), RANGE, atac, hold i
+// alliberament, segons l'instrument. El llindar, entre la sang (quietPeak: el que sent el micro quan el seu instrument
+// calla) i els cops (peakLevel): a una fracció de la distància (una porta, més amunt; un expansor, més avall), com a
+// mínim 3 dB per sobre de la sang i 6 per sota dels cops. Amb el TRIM d'ara.
+struct GateRecipe { const char* ratio; float range, att, hold, rel, frac; };
+inline GateRecipe gateRecipe (const std::string& key)
+{
+    static const std::map<std::string, GateRecipe> r = {
+        { "kick", { "GATE", 40, 1, 50, 150, 0.45f } }, { "snare", { "GATE", 30, 1, 40, 150, 0.45f } },
+        { "tom", { "GATE", 40, 1, 80, 300, 0.45f } }, { "perc", { "1:3", 20, 2, 50, 200, 0.35f } },
+        { "timpani", { "1:2", 12, 5, 100, 400, 0.3f } },
+        { "hihat", { "1:2", 10, 5, 20, 200, 0.25f } }, { "oh", { "1:2", 10, 5, 20, 200, 0.25f } },
+        { "vox", { "1:2", 10, 5, 50, 250, 0.25f } }, { "speech", { "1:2", 12, 5, 50, 250, 0.25f } },
+        { "choir", { "1:2", 8, 5, 50, 300, 0.25f } },
+        { "gtr", { "1:2", 10, 5, 50, 300, 0.25f } }, { "egtr", { "1:2", 10, 5, 50, 300, 0.25f } },
+        { "bass", { "1:2", 8, 5, 50, 300, 0.25f } } };
+    auto it = r.find (key);
+    return it != r.end() ? it->second : GateRecipe { "1:2", 6, 10, 50, 300, 0.25f };   // (la resta: un expansor suau)
+}
+struct GatePlan
+{
+    bool ok = false;
+    std::string ratio = "1:2";
+    float thr = -40, range = 10, att = 5, hold = 50, rel = 250;
+    float hits = -120, bleed = -120;     // els pics dels cops i de la sang (dBFS; -120: sense sang mesurada)
+    bool tight = false;                  // poca distància entre la sang i els cops (menys de 9 dB): el llindar, just sobre la sang
+};
+inline GatePlan gateFor (const std::string& key, const Listener& lis)
+{
+    GatePlan g;
+    const GateRecipe r = gateRecipe (key);
+    g.hits = (float) lis.peakLevel();
+    if (g.hits <= -119.0f) return g;
+    g.ok = true; g.ratio = r.ratio; g.range = r.range; g.att = r.att; g.hold = r.hold; g.rel = r.rel;
+    g.bleed = (float) lis.quietPeak();
+    // sense prou moments fluixos (toca tota l'estona): la sang, 20 dB per sota dels cops
+    const double bleed = g.bleed > -119.0f ? g.bleed : g.hits - 20.0, gap = g.hits - bleed;
+    g.tight = gap < 9.0;
+    const double thr = g.tight ? bleed + 3.0 : bleed + std::clamp (r.frac * gap, 3.0, gap - 6.0);
+    g.thr = (float) (std::round (2.0 * std::clamp (thr, -80.0, 0.0)) / 2.0);
+    return g;
+}
+
+// Què s'aplica, amb el NIVELL (dBFS de pic) i el TRIM d'ara. trim: si es toca el TRIM (-24..+24, a mig dB) perquè els
+// pics arribin al NIVELL; el llindar es mou igual (el compressor fa la mateixa feina) i el GAIN no canvia (els pics hi
+// surten com hi entren). miss: el que el TRIM no pot (dB; positiu, massa fluix).
+struct CompApply { float thr = 0, gain = 0, trim = 0, trimAdd = 0, miss = 0; };
+inline CompApply compApply (const CompPlan& p, float targetPeak, float trimNow, bool trim = true)
+{
+    CompApply a;
+    const double need = (double) targetPeak - p.peak;
+    a.trim = trim ? (float) (std::round (2.0 * std::clamp ((double) trimNow + need, -24.0, 24.0)) / 2.0) : trimNow;
+    a.trimAdd = a.trim - trimNow;
+    a.miss = trim ? (float) (need - a.trimAdd) : 0.0f;
+    if (std::abs (a.miss) < 0.5f) a.miss = 0.0f;
+    a.thr = (float) (std::round (2.0 * std::clamp ((double) p.thr + a.trimAdd, -60.0, 0.0)) / 2.0);
+    a.gain = p.gain;
+    return a;
 }
 
 // Els noms proposats, numerats quan n'hi ha més d'un d'iguals (TOM 1, TOM 2...), en l'ordre que venen

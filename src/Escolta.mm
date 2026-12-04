@@ -4,6 +4,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <SoundAnalysis/SoundAnalysis.h>
 #include "Escolta.h"
+#include <atomic>
 #include <cmath>
 #include <map>
 #include <mutex>
@@ -24,8 +25,11 @@ struct Chan
 struct Escolta::Impl
 {
     dispatch_queue_t queue = dispatch_queue_create ("Console Lab Mixer: escolta", DISPATCH_QUEUE_SERIAL);
-    mutable std::mutex lock;                           // (els Listener: la cua hi escriu, results() els llegeix)
-    std::map<int, std::unique_ptr<Chan>> chans;        // (la cua; el mapa no canvia mentre results() el llegeix: lock)
+    mutable std::mutex lock;                           // (els Listener i el resultat: la cua hi escriu, results() el llegeix)
+    std::map<int, std::unique_ptr<Chan>> chans;        // (la cua)
+    std::vector<Escolta::Result> latest;               // l'últim resultat (update)
+    std::atomic<bool> pending { false };
+    void compute();                                    // (la cua)
 };
 
 // L'observador d'un canal: cada finestra, les etiquetes que ens diuen alguna cosa (Recon.h, labelMap)
@@ -133,8 +137,25 @@ void Escolta::reset()
         {
             const std::lock_guard<std::mutex> g (im->lock);
             old.swap (im->chans);
+            im->latest.clear();
         }
         for (auto& [id, c] : old) if (c->an != nil) [c->an removeAllRequests];
+    });
+}
+
+void Escolta::reset (int id)
+{
+    Impl* im = impl.get();
+    dispatch_async (impl->queue, ^{
+        std::unique_ptr<Chan> old;
+        {
+            const std::lock_guard<std::mutex> g (im->lock);
+            auto it = im->chans.find (id);
+            if (it == im->chans.end()) return;
+            old = std::move (it->second);
+            im->chans.erase (it);
+        }
+        if (old->an != nil) [old->an removeAllRequests];
     });
 }
 
@@ -143,16 +164,21 @@ void Escolta::finish()
     Impl* im = impl.get();
     dispatch_sync (impl->queue, ^{
         for (auto& [id, c] : im->chans) if (c->an != nil) { [c->an completeAnalysis]; c->an = nil; }
+        im->compute();
     });
 }
 
-std::vector<Escolta::Result> Escolta::results() const
+// (la cua) El resultat: què és cada canal (tots junts: la bateria), l'EQ i el COMP de partida
+void Escolta::Impl::compute()
 {
     std::vector<Result> v;
     std::vector<mixer::recon::Evidence> ev;
+    std::vector<const mixer::recon::Listener*> lis;
     {
-        const std::lock_guard<std::mutex> g (impl->lock);
-        for (const auto& [id, c] : impl->chans) { Result r; r.id = id; v.push_back (r); ev.push_back (c->lis.evidence()); }
+        // (les finestres del classificador poden arribar d'un altre fil: el lock; els blocs del so només els escriu aquesta
+        // cua, i la simulació del compressor, que és el que costa, els llegeix sense)
+        const std::lock_guard<std::mutex> g (lock);
+        for (const auto& [id, c] : chans) { Result r; r.id = id; v.push_back (r); ev.push_back (c->lis.evidence()); lis.push_back (&c->lis); }
     }
     const auto guesses = mixer::recon::assign (ev);
     for (size_t k = 0; k < v.size(); ++k)
@@ -162,7 +188,49 @@ std::vector<Escolta::Result> Escolta::results() const
         for (const auto& [l, x] : ev[k].conf) r.top.push_back ({ l, x });
         std::sort (r.top.begin(), r.top.end(), [] (const auto& a, const auto& b) { return a.second > b.second; });
         if (r.top.size() > 5) r.top.resize (5);
-        if (const auto* src = mixer::recon::source (r.guess.key)) r.eq = mixer::recon::eqFor (r.guess.key, ev[k].spec, (float) src->lc);
+        if (const auto* src = mixer::recon::source (r.guess.key))
+        {
+            r.eq = mixer::recon::eqFor (r.guess.key, ev[k].spec, (float) src->lc);
+            r.comp = mixer::recon::compFor (r.guess.key, *lis[k], mixer::recon::filterChange (ev[k].spec, (float) src->lc, r.eq));
+        }
     }
-    return v;
+    const std::lock_guard<std::mutex> g (lock);
+    latest = std::move (v);
+}
+
+void Escolta::update (bool wait)
+{
+    Impl* im = impl.get();
+    if (wait) { dispatch_sync (impl->queue, ^{ im->compute(); }); return; }
+    if (impl->pending.exchange (true)) return;                         // (ja n'hi ha un a la cua)
+    dispatch_async (impl->queue, ^{ im->pending = false; im->compute(); });
+}
+
+Escolta::Plan Escolta::plan (int id, const std::string& key, float lcHz, const std::vector<mixer::pq::Band>& eqNow, bool ownEq)
+{
+    __block Plan p;
+    Impl* im = impl.get();
+    const std::string k = key;
+    const std::vector<mixer::pq::Band> now = eqNow;
+    dispatch_sync (impl->queue, ^{
+        auto it = im->chans.find (id);
+        if (it == im->chans.end()) return;
+        const auto& lis = it->second->lis;
+        p.secs = lis.heardSecs();
+        p.peak = (float) lis.peakLevel();
+        if (p.secs <= 0.0f) return;
+        p.ok = true;
+        const auto spec = lis.spectrum();
+        const auto* src = mixer::recon::source (k);
+        p.eq = mixer::recon::eqFor (k, spec, lcHz > 0.0f ? lcHz : src != nullptr ? (float) src->lc : 0.0f);
+        p.comp = mixer::recon::compFor (k, lis, mixer::recon::filterChange (spec, lcHz, ownEq ? p.eq : now));
+        p.gate = mixer::recon::gateFor (k, lis);
+    });
+    return p;
+}
+
+std::vector<Escolta::Result> Escolta::results() const
+{
+    const std::lock_guard<std::mutex> g (impl->lock);
+    return impl->latest;
 }

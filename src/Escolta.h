@@ -18,11 +18,15 @@ public:
     static bool available();
     // (sempre el mateix fil) El so d'un canal, mono, a fs. Es copia: el classificador hi treballa en una altra cua
     void feed (int id, const float* x, int n, double fs);
-    // Torna a començar: oblida el que ha sentit
+    // Torna a començar: oblida el que ha sentit (tot, o un canal: p. ex. si li han canviat el TRIM)
     void reset();
+    void reset (int id);
     // (les proves) Espera que s'hagi analitzat tot el que s'ha donat (i acaba les finestres a mitges)
     void finish();
-    // Què és cada canal, ara
+    // Torna a fer el resultat (a la cua: el compressor es simula, i costa) amb el que s'ha sentit fins ara; wait: espera
+    // que estigui fet
+    void update (bool wait = false);
+    // Què és cada canal: l'últim resultat que s'ha fet (update)
     struct Result
     {
         int id = 0;
@@ -31,8 +35,22 @@ public:
         mixer::recon::Bands bands {};
         std::vector<std::pair<std::string, float>> top;          // les etiquetes més altes (les 5 primeres)
         std::vector<mixer::pq::Band> eq;                         // l'EQ de partida (Recon.h, eqFor)
+        mixer::recon::CompPlan comp;                             // el COMP de partida (compFor, amb el LO CUT i l'EQ)
     };
     std::vector<Result> results() const;
+
+    // El pla d'un canal, ara mateix (espera la cua: el fil de missatges, quan un AUTO ja ha sentit prou): amb el que n'ha
+    // sentit, l'instrument (key; "": no se sap, les receptes genèriques), el LO CUT d'ara (Hz; 0: apagat) i l'EQ amb què
+    // es calcula el COMP (eqNow; ownEq: la que proposa el pla, perquè també s'aplica)
+    struct Plan
+    {
+        bool ok = false;
+        float secs = 0.0f, peak = -120.0f;                       // quant ha sonat i el pic dels moments forts
+        std::vector<mixer::pq::Band> eq;
+        mixer::recon::CompPlan comp;
+        mixer::recon::GatePlan gate;
+    };
+    Plan plan (int id, const std::string& key, float lcHz, const std::vector<mixer::pq::Band>& eqNow, bool ownEq);
 
     struct Impl;                                       // (Escolta.mm)
 private:
@@ -46,6 +64,9 @@ inline Escolta::~Escolta() = default;
 inline bool Escolta::available() { return false; }
 inline void Escolta::feed (int, const float*, int, double) {}
 inline void Escolta::reset() {}
+inline void Escolta::reset (int) {}
 inline void Escolta::finish() {}
+inline void Escolta::update (bool) {}
+inline Escolta::Plan Escolta::plan (int, const std::string&, float, const std::vector<mixer::pq::Band>&, bool) { return {}; }
 inline std::vector<Escolta::Result> Escolta::results() const { return {}; }
 #endif

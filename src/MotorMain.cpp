@@ -647,6 +647,104 @@ private:
                 }
                 check (ok, U ("EQ de partida, ") + U (x->label) + ":" + t);
             }
+            // El TRIM i el COMP de partida, de debò: s'apliquen (com APLICA: LO CUT, EQ, TRIM, COMP i el seu GAIN) i el
+            // mateix so torna a passar pel motor. L'entrada del canal (després del TRIM, a les sortides 4-6) ha de tenir els
+            // pics al NIVELL (-12 dBFS), i la sortida del compressor (PRE fader, a les sortides 1-3), els mateixos pics.
+            constexpr float target = -12.0f;
+            auto& m = s.model;
+            for (int k = 0; k < 3; ++k)
+            {
+                const auto r = what (ch[(size_t) k]);
+                const auto* x = mixer::recon::source (r.guess.key);
+                const int id = ch[(size_t) k];
+                m.setOut (k, id, mixer::TapPre, 0);
+                m.setOut (k + 3, id, mixer::TapInput, 0);
+                if (x == nullptr || ! r.comp.ok) continue;
+                const auto a = mixer::recon::compApply (r.comp, target, (float) m.getNum (id, "trim", 0));
+                m.setFlagAlone (id, "lc/on", true); m.setNumAlone (id, "lc/f", x->lc);
+                for (const auto& b : r.eq) m.addEqBand (id, b.shape, b.f, b.g, b.q, b.slope);
+                m.setFlagAlone (id, "eq/on", true);
+                m.setNumAlone (id, "trim", a.trim);
+                m.dynModelOne (id, "dyn", "COMP");
+                m.setNumAlone (id, "dyn/thr", a.thr); m.setNumAlone (id, "dyn/ratio", r.comp.ratio); m.setNumAlone (id, "dyn/knee", r.comp.knee);
+                m.setNumAlone (id, "dyn/att", r.comp.att); m.setNumAlone (id, "dyn/rel", r.comp.rel); m.setNumAlone (id, "dyn/gain", a.gain);
+                m.setTextAlone (id, "dyn/det", "RMS"); m.setFlagAlone (id, "dyn/auto", false); m.setFlagAlone (id, "dyn/on", true);
+            }
+            s.publishNow();
+            std::vector<float> out[6];
+            for (auto& v : out) v.assign (256, 0.0f);
+            float* outs6[6] = { out[0].data(), out[1].data(), out[2].data(), out[3].data(), out[4].data(), out[5].data() };
+            mixer::recon::Listener after[6];
+            for (size_t b = 0; b < (size_t) (secs * 48000) / 256; ++b)
+            {
+                for (int k = 0; k < 3; ++k)
+                    for (size_t i = 0; i < 256; ++i) in[k][i] = b * 256 + i < src[k].size() ? src[k][b * 256 + i] : 0.0f;
+                s.engine.process (ins, 4, outs6, 6, 256);
+                for (int k = 0; k < 6; ++k) after[k].audio (out[k].data(), 256, 48000.0);
+            }
+            for (int k = 0; k < 3; ++k)
+            {
+                const auto r = what (ch[(size_t) k]);
+                const auto* x = mixer::recon::source (r.guess.key);
+                if (x == nullptr || ! r.comp.ok) continue;
+                const auto a = mixer::recon::compApply (r.comp, target, 0.0f);
+                const double pin = after[k + 3].peakLevel(), pout = after[k].peakLevel();
+                check (std::abs (pin - target) <= 1.0 && std::abs (pout - pin) <= 1.0,
+                       U (x->label) + U (": pics a ") + juce::String (r.comp.peak, 1) + U (", TRIM ") + juce::String (a.trim, 1) + U (" -> entren a ")
+                           + juce::String (pin, 1) + U (" (NIVELL ") + juce::String (target, 0) + U ("); COMP ") + juce::String (a.thr, 1) + U (" dB ")
+                           + juce::String (r.comp.ratio, 1) + U (":1, en treu ") + juce::String (r.comp.gr, 1) + U (" dB, GAIN ") + juce::String (a.gain, 1)
+                           + U (" -> surten a ") + juce::String (pout, 1));
+            }
+        }
+        // Els botons AUTO (pàgina CANAL): els quatre d'un canal amb la veu. Primer el TRIM (6 s), i amb el TRIM nou torna a
+        // escoltar; després el GATE, l'EQ i el COMP alhora. Al final, els pics de l'entrada al NIVELL, i del compressor iguals.
+        {
+            Session s (true);
+            s.model.newScene (1);
+            int ch = -1;
+            for (int id : s.model.stripIds()) if (s.model.kind (id) == Kind::Channel) ch = id;
+            using S = Session;
+            s.autoAdjust (ch, S::AutoTrim | S::AutoGate | S::AutoEq | S::AutoComp, -12.0f);
+            check (s.listenActive() && s.engine.listenRing (ch) != nullptr && s.autos.count (ch) == 1, U ("AUTO: escolta el canal"));
+            s.model.setOut (0, ch, mixer::TapPre, 0);
+            s.model.setOut (1, ch, mixer::TapInput, 0);
+            s.publishNow();
+            std::vector<float> in1 (256), o0 (256), o1 (256);
+            const float* ins1[1] = { in1.data() };
+            float* outs2[2] = { o0.data(), o1.data() };
+            double trimAt = -1.0;
+            size_t pos = 0;
+            for (int b = 0; b < 48000 * 40 / 256 && ! s.autos.empty(); ++b)
+            {
+                for (size_t i = 0; i < 256; ++i, ++pos) in1[i] = src[0][pos % src[0].size()];
+                s.engine.process (ins1, 1, outs2, 2, 256);
+                if (b % 20 == 0) s.pumpListen (false);
+                if (trimAt < 0.0 && std::abs (s.model.getNum (ch, "trim", 0)) > 0.01) trimAt = (double) pos / 48000.0;
+            }
+            const double doneAt = (double) pos / 48000.0;
+            auto& m = s.model;
+            check (s.autos.empty() && trimAt >= S::kAutoSecs && doneAt >= trimAt + S::kAutoSecs,
+                   U ("el TRIM als ") + juce::String (trimAt, 1) + U (" s i la resta als ") + juce::String (doneAt, 1) + U (" s (amb el TRIM nou, ") + juce::String (S::kAutoSecs, 0) + U (" s més)"));
+            check (m.getFlag (ch, "gate/on") && m.getText (ch, "gate/mdl") == "GATE" && m.getFlag (ch, "eq/on") && m.eqBandCount (ch) > 0
+                       && m.getFlag (ch, "dyn/on") && m.getText (ch, "dyn/mdl") == "COMP",
+                   U ("GATE, EQ i COMP posats: ") + s.autoMsg[ch]);
+            // tornar a fer sonar la veu amb tot això: els pics, a l'entrada al NIVELL i a la sortida del compressor iguals
+            mixer::recon::Listener aIn, aOut;
+            for (size_t b = 0; b < (size_t) (secs * 48000) / 256; ++b)
+            {
+                for (size_t i = 0; i < 256; ++i) in1[i] = src[0][(b * 256 + i) % src[0].size()];
+                s.engine.process (ins1, 1, outs2, 2, 256);
+                aOut.audio (o0.data(), 256, 48000.0);
+                aIn.audio (o1.data(), 256, 48000.0);
+            }
+            const double pin = aIn.peakLevel(), pout = aOut.peakLevel();
+            check (std::abs (pin - -12.0) <= 1.0 && std::abs (pout - pin) <= 1.0,
+                   U ("després dels AUTO: TRIM ") + juce::String (m.getNum (ch, "trim", 0), 1) + U (", els pics entren a ") + juce::String (pin, 1)
+                       + U (" (NIVELL -12) i en surten a ") + juce::String (pout, 1));
+            // cancel·lar: tornar a prémer abans que acabi
+            s.autoAdjust (ch, S::AutoGate, -12.0f);
+            s.autoAdjust (ch, S::AutoGate, -12.0f);
+            check (s.autos.empty() && ! s.listenActive(), U ("tornar-lo a prémer el cancel·la (i el canal ja no s'escolta)"));
         }
         std::printf ("%s\n", fails == 0 ? "TOT CORRECTE" : "HI HA ERRORS");
         return fails == 0;

@@ -117,6 +117,16 @@ xarxa (vegeu "Motor i controls").
   tira en té un d'igual: la mateixa banda de l'EQ, l'envio al mateix bus, el mateix model de GATE / COMP (canviar el
   model el canvia a totes), el mateix efecte o plugin a la mateixa posició d'insert. Una tira només pot ser d'un gang;
   a CANALS duu una etiqueta amb el color i el nom del gang. Els gangs es desen amb el xou i les escenes no els toquen.
+- **AUTOAJUST** (pàgina CANAL, a la capçalera d'ENTRADA, GATE, EQ i DINÀMICA): el motor escolta aquell canal de nou (feu-lo
+  sonar com sonarà) i, quan n'ha sentit 6 s de so, ajusta el mòdul ell mateix (es pot desfer). Mentre escolta, el botó
+  és vermell i compta els segons; tornar-lo a prémer el cancel·la. **ENTRADA:** el TRIM porta els pics dels moments
+  forts al NIVELL (el de Reconeix les entrades; per defecte -12 dBFS de pic). **GATE:** el GATE de la WING, amb el
+  llindar entre la sang (el que sent el micro quan el seu instrument calla) i els cops; porta per al bombo, la caixa i
+  els toms, expansor (1:2 o 1:3, RANGE de 6 a 20 dB) per a la resta. **EQ:** l'EQ de partida (talls on sobra i realços
+  suaus). **DINÀMICA:** el compressor segons l'instrument i el seu GAIN perquè en surtin els pics com hi entren (amb el
+  LO CUT i l'EQ que el canal té en aquell moment). L'instrument, el que reconeix el classificador; si no el reconeix,
+  receptes genèriques. Si se'n premen diversos, primer el TRIM i, amb el TRIM nou, la resta (6 s més). Amb el ratolí
+  a sobre, el que ha fet l'últim autoajust del canal.
 - **Copiar i enganxar GATE, EQ i COMP:** a la pàgina CANAL, les icones de dalt a la dreta de cada caixa. Copiar desa
   tota la secció (el model, l'ON i els valors) al porta-retalls del Mac (serveix entre xous); enganxar la posa a
   aquest canal, a tots els canals, a tots els busos, a totes les tires o a una de concreta (si és a més d'una, ho
@@ -309,9 +319,19 @@ xarxa (vegeu "Motor i controls").
   sobre, les bandes): una recepta per instrument amb **talls on sobra**, segons el que sent (el motor mira l'espectre
   del canal a sisens d'octava i talla on fa un bony: la caixa del bombo, el fang i la duresa de la veu, el bum d'una
   acústica...; com més sobresurt, més fort, fins a -4/-6 dB), i **realços suaus** (+1,5/+3 dB: el clic del bombo, la
-  presència, l'aire), que no es fan si allà ja sobresurt o hi ha un tall a prop. El nom es pot editar; **APLICA** posa
-  als canals marcats el que es vulgui (NOM, COLOR, LO CUT, EQ: substitueix les bandes de l'EQ que hi hagi) i es pot
-  desfer. El que sent no passa mai pel so: s'escolta al costat, i la latència no
+  presència, l'aire), que no es fan si allà ja sobresurt o hi ha un tall a prop. Després, per a cada canal, el **TRIM** i
+  el **COMP de partida**, en aquest ordre: primer el TRIM porta **els pics dels moments forts al NIVELL** (a dalt: per
+  defecte -12 dBFS de pic; el pic típic d'un moment fort, el 95è percentil del de cada quart de segon, perquè un cop
+  solt no ho decideixi); després el compressor de la WING amb una recepta per instrument (ràtio, atac, alliberament,
+  knee i quant n'ha de treure als moments forts: veu 5 dB, veu parlada 6, baix 5, bombo i caixa 4, piano 3; charles,
+  pandereta i públic, res), amb el llindar que fa aquesta reducció (es busca fent anar el mateix compressor, amb el
+  seu atac i alliberament, sobre el que ha sentit) i el **GAIN** del compressor que **en deixa sortir els pics com hi
+  entren** (també torna el que hi treuen el LO CUT i l'EQ). Si el TRIM (-24..+24 dB) no hi arriba, la fila ho diu en
+  vermell (el que falta: cal tocar el previ). Sense el TRIM marcat a APLICA, el llindar es calcula amb el TRIM d'ara.
+  Si es canvia el TRIM d'un canal (o l'entrada), el motor torna a començar a escoltar-lo (i en llença els primers 0,3 s,
+  que encara podrien ser d'abans). El mateix, canal per canal i mòdul per mòdul: els botons AUTOAJUST. El nom es pot editar; **APLICA** posa als canals
+  marcats el que es vulgui (NOM, COLOR, LO CUT, EQ, TRIM i COMP: substitueixen l'EQ i el model del COMP que hi hagi)
+  i es pot desfer. El que sent no passa mai pel so: s'escolta al costat, i la latència no
   hi compta. La bateria, el classificador només sap que és bateria: quina peça és ho diu l'espectre, comparant els
   canals entre ells (el bombo, el que té més greus; el charles, més aguts; la caixa, la que s'assembla més a una caixa;
   aeris i toms, pels aguts). Amb tota la banda tocant, cada micro sent els altres: només compten els moments en què
@@ -777,7 +797,9 @@ El plugin LTC no es copia sol a la carpeta de VST3.
   la finestra d'un plugin amb la barra, la pantalla de càrrega (i la de sense motor, per triar-ne un altre), el de GANGS i el de reconèixer les entrades (amb un motor a dins, sense targeta: no desa res).
 - `"Console Lab Mixer Motor" --recon-test`: reconèixer què entra, pel motor i el classificador d'Apple: veu (la fa
   `say`), un charles i una guitarra acústica (Apple Loops, si hi són) i un canal en silenci; i la proposta (nom, color,
-  LO CUT, EQ de partida). Les regles (sense el classificador) són a `mixer_tests`.
+  LO CUT, EQ, TRIM i COMP de partida), i després el mateix so amb tot això aplicat: els pics, a l'entrada (després del
+  TRIM) al NIVELL (-12 dBFS) i a la sortida del compressor iguals (±1 dB); i els quatre AUTOAJUST d'un canal amb la
+  veu: el TRIM als 6 s, la resta 6 s després, i al final els pics al NIVELL i iguals a la sortida; cancel·lar. Les regles (sense el classificador) són a `mixer_tests`.
 - `"Console Lab Mixer Motor" --record-test`: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, pel mateix camí
   que el botó GRAVA, i llegeix els WAV (canals, mostres, format, nivell).
 - `"Console Lab Mixer" --template-test`: les plantilles, en una carpeta temporal: desar-ne una no toca el xou (ni el
@@ -835,7 +857,7 @@ src/ControlSession.h la sessió del control: la còpia del xou (Sync.h), els mes
 src/MotorMain.cpp    el motor (l'app Console Lab Mixer Motor): la seva finestra i les proves del motor (--plugin-selftest,
                      --scene-test, --record-test, --recon-test, --multicard-test...)
 src/MotorSession.h   la sessió del motor: xou, motor, fils, targeta, plugins, MIDI i LTC, gravar, escenes, desfer,
-                     escoltar (reconèixer què entra)
+                     escoltar (reconèixer què entra) i els AUTOAJUST
 src/MotorServer.h    el motor escolta els controls: el protocol, l'estat ("t") i els mesuradors
 src/MotorPanels.h    les finestres de la targeta del motor (diverses targetes; el controlador a Windows)
 src/TallsLog.h       el registre de talls del motor (talls.log): els últims blocs i el que ha passat abans
@@ -866,8 +888,8 @@ core/mixer/          el nucli del mesclador (vegeu core/mixer/README.md): MixerM
                      motor i els controls), MixerEngine (motor),
                      TaskPool (fils), FxInsert (els efectes nostres als inserts), MixerState, ProEq (l'EQ: la Pro-Q 3),
                      Shown (els models dels menús), Scenes (les escenes), Timecode (LTC, MTC, MSC; el
-                     generador d'LTC), Recon (reconèixer què entra: l'instrument, el nom, el color, el LO CUT i
-                     l'EQ de partida)
+                     generador d'LTC), Recon (reconèixer què entra: l'instrument, el nom, el color, el LO CUT,
+                     l'EQ, el TRIM, el GATE i el COMP de partida)
 core/...             el nucli copiat de M32Emu (tools/nucli.txt)
 fxkit/               els efectes com a plugins (so, pantalla, finestra), compartit amb Console Lab (fxkit/README.md)
 ui/                  aspecte de la WING (WingLook.h), gràfics d'EQ i de dinàmica (Graphs.*), CPU (CpuMeter.h)
