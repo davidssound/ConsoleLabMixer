@@ -27,7 +27,7 @@
 //
 // L'estat del motor ("t", status()): el que no és del xou i la interfície vol ensenyar: la targeta, la CPU, els talls,
 // la latència, l'escena d'ara, el timecode, el MIDI, la gravació, desfer, els fils, la càrrega dels plugins, el nom del xou,
-// el que sent cada canal ("escolta": Canal → Reconeix les entrades...) i els monitors que surten per sortides del motor
+// el que sent cada canal ("escolta": Canal → Reconeix les entrades... i Processa i mescla...) i els monitors que surten per sortides del motor
 // ("mouts": de quin control, i per quines).
 //
 // Cada control té el seu monitor (els seus solos i els seus valors): el motor en fa un per a cadascun (MixState::mons, la
@@ -452,6 +452,8 @@ private:
         else if (fn == "viewClose") { sharer.remove (&p, a.str()); closeShared (a.str()); }
         else if (fn == "clearTalls") ses.blockLoad.clearTalls();
         else if (fn == "listen") { if (a.boolean()) ses.startListening(); else ses.stopListening(); }
+        else if (fn == "eqStyle") { ses.setEqStyle (a.str()); force = true; }
+        else if (fn == "instrument") { ses.fixInstrument (num (a, 0), a.items.size() > 1 ? a.items[1].str() : std::string()); force = true; }
         else if (fn == "auto") ses.autoAdjust (num (a, 0), num (a, 1, 0), (float) (a.items.size() > 2 ? a.items[2].number (-12) : -12.0));
         else if (fn == "panel") { if (onPanel) onPanel (S (a.str())); if (isLocal (p)) natiu::activateSelf(); }
         else if (fn == "quit") { if (onQuit) juce::MessageManager::callAsync ([q = onQuit] { q(); }); }
@@ -638,7 +640,7 @@ private:
         set (rec, "folder", str (ses.recFolder().getFullPathName()));
         set (rec, "bits", number (ses.recBits()));
         set (t, "rec", std::move (rec));
-        // reconèixer què entra (Canal → Reconeix les entrades...): per canal, l'instrument (Recon.h), la confiança (%),
+        // reconèixer què entra (Canal → Reconeix les entrades... i Processa i mescla...): per canal, l'instrument (Recon.h), la confiança (%),
         // l'etiqueta que ho ha decidit, quant ha sonat (s), el nivell més alt (dBFS), les etiquetes més altes, l'EQ, i el
         // pic i el COMP de partida
         JValue esc = object();
@@ -653,6 +655,7 @@ private:
             set (o, "k", text (r.guess.key));
             set (o, "c", number (std::round (r.guess.conf * 100.0f)));
             set (o, "why", text (r.guess.why));
+            set (o, "lc", number (r.lc));
             set (o, "s", number (std::floor (r.secs)));
             set (o, "db", number (std::round (r.peakDb)));
             juce::String top;
@@ -667,22 +670,41 @@ private:
             }
             set (o, "eq", std::move (eq));
             if (r.comp.ok)                                           // el TRIM i el COMP de partida: [ llindar, ràtio, atac,
-            {                                                        //   alliberament, knee, reducció, pic, GAIN ]
-                JValue c = array();
-                for (float v : { r.comp.thr, r.comp.ratio, r.comp.att, r.comp.rel, r.comp.knee, r.comp.gr, r.comp.peak, r.comp.gain })
+            {                                                        //   alliberament, knee, reducció, pic, GAIN, i (la mescla)
+                JValue c = array();                                  //   el volum abans i després, el canvi del LO CUT i l'EQ, i
+                                                                     //   el volum abans i després de tota l'escolta ]
+                for (float v : { r.comp.thr, r.comp.ratio, r.comp.att, r.comp.rel, r.comp.knee, r.comp.gr, r.comp.peak, r.comp.gain,
+                                 r.comp.in, r.comp.out, r.comp.shift, r.comp.inAll, r.comp.outAll })
                     c.items.push_back (number (std::round (v * 10.0f) / 10.0));
                 set (o, "comp", std::move (c));
             }
+            if (r.gate.ok)                                           // el GATE: la ràtio (GATE: porta) i [ llindar, RANGE,
+            {                                                        //   atac, hold, alliberament, els cops, la sang, just ]
+                JValue gv = array();
+                for (float v : { r.gate.thr, r.gate.range, r.gate.att, r.gate.hold, r.gate.rel, r.gate.hits, r.gate.bleed, r.gate.tight ? 1.0f : 0.0f })
+                    gv.items.push_back (number (std::round (v * 10.0f) / 10.0));
+                set (o, "gate", std::move (gv));
+                set (o, "gr", text (r.gate.ratio));
+            }
+            set (o, "kw", number (std::round (r.kw * 10.0f) / 10.0));
             chans.members.emplace_back (std::to_string (r.id), std::move (o));
         }
         set (esc, "ch", std::move (chans));
-        // els botons AUTO: el que espera cada canal (els mòduls, i els segons de so que n'ha sentit) i el que ha fet l'últim
+        // els botons AUTO: el que espera cada canal (els mòduls, i els segons de so que n'ha sentit), el que s'hi està posant
+        // (g: els mòduls; p: el paràmetre que es mou ara) i el que ha fet l'últim
         JValue au = object(), am = object();
-        for (const auto& [id, j] : ses.autos)
+        std::set<int> autoIds;
+        for (const auto& [id, j] : ses.autos) autoIds.insert (id);
+        for (const auto& [id, g] : ses.glides) autoIds.insert (id);
+        for (int id : autoIds)
         {
             JValue o = object();
-            set (o, "m", number (j.mods));
-            set (o, "s", number (std::floor (std::min (j.fed, Session::kAutoSecs))));
+            const auto j = ses.autos.find (id);
+            const auto g = ses.glides.find (id);
+            set (o, "m", number (j != ses.autos.end() ? j->second.mods : 0));
+            set (o, "s", number (j != ses.autos.end() ? std::floor (std::min (j->second.fed, Session::kAutoSecs)) : 0.0));
+            set (o, "g", number (g != ses.glides.end() ? g->second.mods() : 0));
+            set (o, "p", text (g != ses.glides.end() ? g->second.path() : std::string()));
             au.members.emplace_back (std::to_string (id), std::move (o));
         }
         for (const auto& [id, t] : ses.autoMsg) if (ses.model.strip (id) != nullptr) am.members.emplace_back (std::to_string (id), str (t));

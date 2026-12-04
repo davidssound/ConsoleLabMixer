@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <set>
 #include <thread>
 
 static int failures = 0;
@@ -1197,6 +1198,19 @@ int main()
         for (const auto& x : g) got += x.key + " ";
         CHECK (got == "kick snare hihat tom tom oh oh bass speech ", "bombo, caixa, charles, dos toms, dos aeris, baix i veu: %s", got.c_str());
         CHECK (decide (kit[1]).key != "snare", "(la caixa sola, sense els altres, no se sap: %s)", decide (kit[1]).key.c_str());
+        // Triats a mà (el desplegable): el 4t és la caixa i el baix és un contrabaix; la resta es decideix sense ells, i
+        // un que no sona també ho és
+        std::vector<std::string> fix (kit.size());
+        fix[3] = "snare"; fix[7] = "dbass";
+        auto kit2 = kit;
+        kit2.push_back (Evidence {});
+        fix.push_back ("vox");
+        const auto gf = assign (kit2, fix);
+        std::string gotF;
+        for (const auto& x : gf) gotF += x.key + " ";
+        CHECK (gotF == "kick snare hihat snare tom oh oh dbass speech vox " && gf[3].why == "triat" && gf[3].conf == 1.0f && gf[9].why == "triat"
+               && gf[1].why != "triat" && assign (kit, std::vector<std::string> (kit.size())).size() == kit.size(),
+               "triats a mà: %s", gotF.c_str());
         const auto nm = numbered ({ "TOM", "TOM", "", "VEU", "TOM" });
         CHECK (nm == std::vector<std::string> ({ "TOM 1", "TOM 2", "", "VEU", "TOM 3" }), "noms repetits, numerats: %s, %s, %s", nm[0].c_str(), nm[1].c_str(), nm[4].c_str());
         bool table = true;
@@ -1229,9 +1243,9 @@ int main()
             return false;
         };
         const auto kickFlat = eqFor ("kick", spectrum (0, 0), 30), kickBox = eqFor ("kick", spectrum (420, 5), 30);
-        CHECK (kickFlat.size() == 2 && has (kickFlat, 60, 2, 2) && has (kickFlat, 4000, 3, 3),
-               "bombo sense res que sobresurti: només els realços de la recepta (+2 a 60 Hz, +3 a 4 kHz)");
-        CHECK (kickBox.size() == 3 && has (kickBox, 420, -6, -3), "bombo amb un bony a 420 Hz: el tall hi va (%s)",
+        CHECK (kickFlat.size() == 2 && has (kickFlat, 60, 2.5, 2.5) && has (kickFlat, 4000, 4, 4),
+               "bombo sense res que sobresurti: només els realços de la recepta, per kEqBite (+2,5 a 60 Hz, +4 a 4 kHz)");
+        CHECK (kickBox.size() == 3 && has (kickBox, 420, -8, -4), "bombo amb un bony de 5 dB a 420 Hz: el tall hi va (abans, -3,5; ara un 30 %% més) (%s)",
                [&] { std::string t; for (const auto& b : kickBox) t += std::to_string ((int) b.f) + " Hz " + std::to_string (b.g).substr (0, 4) + " dB  "; return t; }().c_str());
         const auto kickClick = eqFor ("kick", spectrum (4000, 5), 30);
         CHECK (! has (kickClick, 4000, 0.5, 6), "bombo que ja té el clic (un bony a 4 kHz): no s'hi realça");
@@ -1241,10 +1255,100 @@ int main()
         for (size_t k = 0; k < vox.size(); ++k)
         {
             sorted &= k == 0 || vox[k - 1].f <= vox[k].f;
-            limits &= std::abs (vox[k].g) <= 6.0 && vox[k].f >= 100.0;
+            limits &= std::abs (vox[k].g) <= 8.0 && vox[k].f >= 100.0;
         }
         CHECK (sorted && limits && eqFor ("vox", {}, 100).size() == 2 && eqFor ("?", spectrum (420, 5), 30).empty(),
-               "ordenada per freqüència, cap moviment de més de 6 dB; sense espectre, només la recepta; sense instrument, res");
+               "ordenada per freqüència, cap moviment de més de 8 dB; sense espectre, només la recepta; sense instrument, res");
+        std::vector<bool> valid;
+        const auto small = eqFor ("kick", spectrum (420, 3.5f), 30);
+        const float smallEx = excess (spectrum (420, 3.5f), 30, valid)[(size_t) std::lround (6.0 * std::log2 (420.0 / 25.0) - 0.5)];
+        CHECK (smallEx < 2.0f && has (small, 420, -3.5, -2), "un bony petit (en sobresurt %.1f dB: abans no es tallava) ja es talla, a partir de %.1f dB", smallEx, (double) kMinExcess);
+        // La inclinació no sobresurt enlloc, tampoc a les vores (prop del LO CUT i dels 16 kHz)
+        const auto slope = excess (spectrum (0, 0), 100, valid);
+        float worst = 0.0f;
+        for (int i = 0; i < kSpecBands; ++i) if (valid[(size_t) i]) worst = std::max (worst, std::abs (slope[(size_t) i]));
+        CHECK (worst < 0.05f, "un espectre inclinat (-3 dB/oct) no sobresurt enlloc, ni a les vores (%.2f dB)", worst);
+        // Els realços s'adapten al que se sent: si a la zona hi falta, més (fins a 1,5 vegades); si ja n'hi ha una mica, menys
+        auto gainAt = [] (const std::vector<mixer::pq::Band>& eq, double f) { for (const auto& b : eq) if (std::abs (std::log2 (b.f / f)) < 0.1) return b.g; return 0.0; };
+        const double clickDip = gainAt (eqFor ("kick", spectrum (4000, -4), 30), 4000), clickSome = gainAt (eqFor ("kick", spectrum (4000, 1.5f), 30), 4000);
+        CHECK (clickDip > 4.5 && clickDip <= 6.0 && clickSome > 0.0 && clickSome < 4.0, "el clic del bombo: amb un clot a 4 kHz, %+.1f; amb una mica de clic, %+.1f (sense res, +4)", clickDip, clickSome);
+
+        // L'EQ segons l'estil (el perfil de la mescla): cada perfil en té una, i les receptes són d'instruments que hi són
+        bool styles = eqStyles().size() == mixProfiles().size(), keys = true;
+        for (const auto& p : mixProfiles()) styles &= eqStyle (p.name) != nullptr;
+        for (const auto& st : eqStyles())
+            for (const auto& r : st.r)
+            {
+                keys &= source (r.key) != nullptr && (r.lc == 0 || (r.lc >= 20 && r.lc <= 300));
+                for (const auto& m : r.moves) keys &= std::string ("cbhlx").find (m.t) != std::string::npos && (m.t != 'c' || (m.lo < m.hi && m.g < 0));
+            }
+        CHECK (styles && keys, "una EQ per a cada perfil (%d), amb instruments, LO CUT i moviments que valen", (int) eqStyles().size());
+        CHECK (recipe ("kick", "Per defecte (pop-rock)").size() == baseRecipe ("kick").size() && recipe ("kick", "?").size() == baseRecipe ("kick").size()
+               && lcFor ("kick") == 30 && lcFor ("kick", "Pop") == 35 && lcFor ("dbass", "Jazz") == 40 && lcFor ("egtr", "Reggae") == 200 && lcFor ("") == 0,
+               "per defecte, les receptes de sempre; el LO CUT, el de l'estil (bombo pop 35, contrabaix jazz 40, guitarra reggae 200)");
+        // El bombo: pop (subgreus a 55 Hz, buidat a 350, clic a 4,5 kHz) i jazz (rodó a 90 Hz, sense clic ni buidat)
+        const auto kickPop = eqFor ("kick", spectrum (0, 0), 35, "Pop"), kickJazz = eqFor ("kick", spectrum (0, 0), 35, "Jazz");
+        bool jazzHigh = false;
+        for (const auto& b : kickJazz) jazzHigh |= b.f > 1000.0 || b.g < 0.0;
+        CHECK (has (kickPop, 55, 3, 3.5) && has (kickPop, 350, -3, -2.5) && has (kickPop, 4500, 3.5, 4.5) && has (kickJazz, 90, 2.5, 2.5) && ! jazzHigh,
+               "el bombo, pop: subgreus, buidat i clic; jazz: rodó a 90 Hz, res a dalt ni buidat");
+        // La resta dels instruments: la recepta de sempre, més suau (clàssica) o amb més aire (pop)
+        const double saxDef = gainAt (eqFor ("sax", spectrum (600, 5), 80), 600), saxCla = gainAt (eqFor ("sax", spectrum (600, 5), 80, "Clàssica (cor i orquestra)"), 600);
+        const double hhDef = gainAt (eqFor ("hihat", spectrum (0, 0), 250), 10000), hhPop = gainAt (eqFor ("hihat", spectrum (0, 0), 250, "Pop"), 10000);
+        CHECK (saxCla > saxDef && saxCla <= -2.0 && hhPop > hhDef, "el saxo a la clàssica talla menys (%+.1f, abans %+.1f); el charles al pop, més aire (%+.1f, abans %+.1f)",
+               saxCla, saxDef, hhPop, hhDef);
+        // Una prestatgeria de greus (la guitarra rítmica del funk) i un buidat que no es fa si ja hi ha un clot
+        const auto funk = eqFor ("egtr", spectrum (0, 0), 130, "Funk / soul");
+        bool low = false;
+        for (const auto& b : funk) low |= b.shape == mixer::pq::LowShelf && b.f == 250.0 && b.g <= -2.0;
+        CHECK (low && ! has (eqFor ("kick", spectrum (350, -4), 35, "Pop"), 350, -6, -0.5), "la guitarra del funk, prima (prestatgeria de greus); el buidat del bombo pop no es fa on ja hi ha un clot");
+
+        // La mescla de partida. La ponderació K: els aguts hi pesen 4 dB més i els greus de sota 50 Hz, menys
+        const double k1 = kWeightDb (1000), k10 = kWeightDb (10000), k30 = kWeightDb (30);
+        CHECK (near (k1, 0.7, 0.3) && near (k10 - k1, 3.7, 0.5) && k30 < k1 - 2.0, "ponderació K: 1 kHz %+.1f dB, 10 kHz %+.1f, 30 Hz %+.1f", k1, k10, k30);
+        CHECK (filterChange (spectrum (0, 0), 0, {}, 48000.0, true) > 0.0 && filterChange (spectrum (0, 0), 0, {}, 48000.0) == 0.0,
+               "el que hi afegeix la ponderació K (un espectre que baixa 3 dB per octava: %+.1f dB); sense filtres, el nivell no canvia",
+               filterChange (spectrum (0, 0), 0, {}, 48000.0, true));
+        // els faders: la veu a -20 LU, el bombo a -18 i la guitarra a -30; on han d'anar: 0, -4 i -7. El que n'ha de pujar més
+        // (la guitarra: +23), a 0 dB; la veu, -3 per sota (+20); el bombo, a -9 (+14)
+        const auto fd = mixFaders ({ { -20.0, mixTarget ("vox") }, { -18.0, mixTarget ("kick") }, { -30.0, mixTarget ("agtr") } });
+        CHECK (fd.size() == 3 && fd[2] == 0.0 && fd[0] == -3.0 && fd[1] == -9.0 && mixTarget ("?") < mixTarget ("agtr"),
+               "faders de la mescla: veu %.1f, bombo %.1f, guitarra %.1f (el que n'ha de pujar més, a 0 dB); sense saber què és, més avall", fd[0], fd[1], fd[2]);
+        // les prioritats personalitzades: només les canviades, i es desen com a text (claus que no existeixen, fora)
+        const MixTargets mt = parseMixTargets ("kick=-2;*=-12;agtr=-3.5;nyan=4;vox=x");
+        const auto mtText = mixTargetsText (mt);
+        CHECK (mt.size() == 3 && mixTarget ("kick", mt) == -2.0f && mixTarget ("", mt) == -12.0f && mixTarget ("?", mt) == -12.0f
+                   && mixTarget ("snare", mt) == mixTarget ("snare") && parseMixTargets (mtText) == mt,
+               "prioritats personalitzades: el bombo a -2, el genèric a -12, la caixa la de sempre; es desen com a \"%s\"", mtText.c_str());
+        const auto fc = mixFaders ({ { -20.0, mixTarget ("vox", mt) }, { -18.0, mixTarget ("kick", mt) } });
+        CHECK (fc[0] == 0.0 && fc[1] == -4.0, "amb el bombo a -2: veu %.1f, bombo %.1f (abans, -6 per sota)", fc[0], fc[1]);
+        // els perfils de fàbrica: noms diferents, totes les claus de la taula (cap de mal escrita) i dins dels marges
+        {
+            bool ok = mixProfiles().size() >= 10 && std::string (mixProfiles().front().targets).empty(), keysOk = true;
+            std::set<std::string> seen;
+            for (const auto& p : mixProfiles())
+            {
+                ok &= seen.insert (p.name).second && std::string (p.desc).size() > 10;
+                const std::string t = p.targets;
+                const size_t entries = t.empty() ? 0 : (size_t) std::count (t.begin(), t.end(), ';') + 1;
+                const auto m = parseMixTargets (t);
+                keysOk &= m.size() == entries;
+                for (const auto& [k, v] : m) ok &= v >= -30.0f && v <= 10.0f;
+            }
+            const auto rock = parseMixTargets (mixProfile ("Rock")->targets), talk = parseMixTargets (mixProfile ("Xerrada / conferència")->targets);
+            ok &= mixTarget ("egtr", rock) > mixTarget ("egtr") && mixTarget ("speech", talk) > mixTarget ("kick", talk) + 15.0f && mixProfile ("?") == nullptr;
+            CHECK (ok && keysOk, "%d perfils de fàbrica (Rock, Jazz, Xerrada...): noms diferents, claus bones, de -30 a +10; al Rock, la guitarra elèctrica més amunt", (int) mixProfiles().size());
+            // els desats: el nom i la taula, i tornen igual; withoutDefaults treu el que és com a la taula
+            const UserProfiles up = { { "Banda d'en Pere", parseMixTargets ("kick=-2;bass=-3") }, { "Concert d'estiu", {} } };
+            const auto upText = userProfilesText (up);
+            std::string shown = upText;                                            // (per escriure'l: sense el salt ni el tabulador)
+            for (char& c : shown) if (c == '\n') c = '/'; else if (c == '\t') c = ':';
+            CHECK (parseUserProfiles (upText) == up && withoutDefaults (parseMixTargets ("kick=-4;snare=-2")).size() == 1,
+                   "perfils desats: \"%s\" (un per línia) tornen igual; el bombo a -4 (el de la taula) no compta com a canvi", shown.c_str());
+        }
+        CompPlan mp; mp.ok = true; mp.in = -20.0f; mp.out = -25.0f; mp.gain = 4.0f; mp.shift = -1.0f;
+        CHECK (near (mixLevel (mp, 1.0, 3.0, true, true), -17.0, 1e-6) && near (mixLevel (mp, 1.0, 0.0, false, false), -18.0, 1e-6),
+               "el volum a la sortida de la tira: amb el COMP i el GAIN, el TRIM nou i la ponderació; sense COMP ni EQ, el d'abans");
 
         // El TRIM i el COMP de partida. Un to constant de pic -20 dBFS (RMS -23): el TRIM el porta al NIVELL (-12 dBFS de
         // pic: +8 dB); la veu (3:1) en vol treure 5 dB, i el GAIN en torna a deixar els pics com entren
@@ -1254,6 +1358,18 @@ int main()
         const auto av = compApply (pv, -12.0f, 0.0f);
         CHECK (pv.ok && near (pv.peak, -20.0, 0.2) && near (pv.gr, 5.0, 0.3) && near (pv.gain, 5.0, 0.6) && av.trimAdd == 8.0f && near (av.thr, pv.thr + 8.0, 0.3) && av.miss == 0.0f,
                "to constant de pic %.1f dBFS: TRIM %+.1f; llindar %.1f (amb el TRIM), 3:1, en treu %.1f dB i el GAIN %+.1f en torna els pics", pv.peak, av.trimAdd, av.thr, pv.gr, pv.gain);
+        // La mescla amb tota l'escolta: 30 s a RMS -17 i després 60 s a -23. Els últims 60 s, només el fluix; tota l'escolta,
+        // la mitjana de l'energia (un terç fort, dos terços fluix: -20). A la sortida del compressor (3:1), menys diferència.
+        // Amb menys de 60 s, totes dues igual.
+        {
+            Listener two;
+            tone (1000, 0.2f, 30, two); tone (1000, 0.1f, 60, two, 30.0);
+            const auto p2 = compFor ("vox", two);
+            const double d = mixLevel (p2, 0.0, 0.0, true, true, true) - mixLevel (p2, 0.0, 0.0, true, true);
+            CHECK (p2.ok && near (p2.in, -23.0, 0.3) && near (p2.inAll, -20.0, 0.3) && d > 0.3 && d < 1.5 && pv.inAll == pv.in && pv.outAll == pv.out,
+                   "la mescla: els últims 60 s a %.1f dBFS RMS, tota l'escolta a %.1f; després del COMP, %+.1f dB; amb 5 s, igual",
+                   p2.in, p2.inAll, d);
+        }
         const auto ph = compFor ("hihat", steady);
         CHECK (ph.ok && near (ph.gr, 0.0, 0.05) && near (ph.gain, 0.0, 0.01), "el charles no es comprimeix (llindar %.1f) i el GAIN és 0", ph.thr);
         const auto an = compApply (pv, -12.0f, 0.0f, false);

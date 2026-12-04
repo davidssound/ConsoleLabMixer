@@ -597,6 +597,28 @@ private:
         const std::vector<float> src[3] = { load (tmp, secs), load (loops.getChildFile ("20 Chromium Fray/Flow Hi Hat Topper 01.caf"), secs),
                                             load (loops.getChildFile ("15 Reggaeton Pop/Latin Pop Acoustic Guitar 09.caf"), secs) };
         tmp.deleteFile();
+        // Quant canvien els pics dels moments forts, de l'entrada (in) a la sortida (out), bloc a bloc (0,25 s; els forts:
+        // a menys de 12 dB del més fort de l'entrada): la mediana. És el que ha de fer el GAIN del compressor (que surtin
+        // com entren); el 95è percentil de la sortida no ho diu bé: els cops ràpids que el compressor no agafa (una "t", una
+        // "p", el primer de tots) hi sobresurten, i amb pocs segons depèn de quants n'hi caiguin
+        auto peakChange = [] (const std::vector<float>& in, const std::vector<float>& out)
+        {
+            const size_t L = 12000;
+            std::vector<double> lvl, d;
+            for (size_t k = 0; k + L <= std::min (in.size(), out.size()); k += L)
+            {
+                double e = 0.0, pi = 0.0, po = 0.0;
+                for (size_t i = k; i < k + L; ++i) { e += (double) in[i] * in[i]; pi = std::max (pi, (double) std::abs (in[i])); po = std::max (po, (double) std::abs (out[i])); }
+                lvl.push_back (10.0 * std::log10 (e / (double) L + 1e-20));
+                d.push_back (pi > 0.0 && po > 0.0 ? 20.0 * std::log10 (po / pi) : 0.0);
+            }
+            const double top = lvl.empty() ? 0.0 : *std::max_element (lvl.begin(), lvl.end());
+            std::vector<double> v;
+            for (size_t k = 0; k < lvl.size(); ++k) if (lvl[k] >= std::max (-60.0, top - 12.0)) v.push_back (d[k]);
+            if (v.empty()) return 0.0;
+            std::nth_element (v.begin(), v.begin() + (long) (v.size() / 2), v.end());
+            return v[v.size() / 2];
+        };
         check (! src[0].empty(), U ("la veu (say)"));
         if (src[1].empty() || src[2].empty()) std::printf ("(sense els Apple Loops: només la veu i el silenci)\n");
         {
@@ -628,11 +650,37 @@ private:
             if (! src[1].empty()) check (what (ch[1]).guess.key == "hihat", U ("canal 2, el charles: ") + show (ch[1]));
             if (! src[2].empty()) check (what (ch[2]).guess.key == "agtr" || what (ch[2]).guess.key == "gtr", U ("canal 3, la guitarra acústica: ") + show (ch[2]));
             check (what (ch[3]).guess.key.empty() && what (ch[3]).secs <= 0.0f, U ("canal 4, en silenci: no sona"));
+            // l'instrument triat a mà (el desplegable): el canal en silenci, un bombo; la veu, un cor (amb el COMP del cor);
+            // "": torna al que se sent
+            s.fixInstrument (ch[3], "kick"); s.fixInstrument (ch[0], "choir");
+            check (what (ch[3]).guess.key == "kick" && what (ch[3]).guess.why == "triat" && what (ch[0]).guess.key == "choir" && what (ch[0]).comp.ok,
+                   U ("triat a mà: el canal 4 és un bombo (encara que no soni) i el 1, un cor"));
+            s.fixInstrument (ch[3], {}); s.fixInstrument (ch[0], {});
+            check (what (ch[3]).guess.key.empty() && (what (ch[0]).guess.key == "speech" || what (ch[0]).guess.key == "vox"),
+                   U ("Com ho sent: tornen a ser el que se sent"));
+            // l'estil de l'EQ (el perfil del control): el LO CUT i l'EQ de partida, els seus (la guitarra acústica del pop, a 110 Hz)
+            {
+                const auto before = what (ch[2]).eq.size();
+                s.setEqStyle ("Pop");
+                bool same = true;
+                juce::String t;
+                for (int k = 0; k < 3; ++k)
+                {
+                    const auto r = what (ch[(size_t) k]);
+                    same &= (int) r.lc == mixer::recon::lcFor (r.guess.key, "Pop");
+                    t << "  " << S (r.guess.key) << " " << juce::String ((int) r.lc) << " Hz";
+                }
+                check (same && (what (ch[2]).guess.key != "agtr" || ((int) what (ch[2]).lc == 110 && ! what (ch[2]).eq.empty())),
+                       U ("l'estil Pop: el LO CUT de partida, el seu:") + t + U (" (abans, ") + juce::String ((int) before) + U (" bandes a la guitarra; ara ")
+                           + juce::String ((int) what (ch[2]).eq.size()) + ")");
+                s.setEqStyle ({});
+            }
             // el nom, el color i el LO CUT que se'n proposen (el que aplica la finestra del control)
             const auto* v = mixer::recon::source (what (ch[0]).guess.key);
             check (v != nullptr && std::string (v->name) == "VEU" && mixer::recon::familyColour (v->fam) == std::string ("4FB3E8") && v->lc == 100,
                    U ("la proposta per a la veu: VEU, cel, LO CUT 100 Hz"));
-            // l'EQ de partida de cada canal reconegut: alguna banda, cap de més de 6 dB, per sobre del LO CUT
+            // l'EQ de partida de cada canal reconegut: alguna banda, cap de més de 8 dB (6 de les receptes, per kEqBite), per
+            // sobre del LO CUT
             for (int k = 0; k < 3; ++k)
             {
                 const auto r = what (ch[(size_t) k]);
@@ -642,7 +690,7 @@ private:
                 juce::String t;
                 for (const auto& b : r.eq)
                 {
-                    ok &= std::abs (b.g) <= 6.0 && b.f > x->lc;
+                    ok &= std::abs (b.g) <= 8.0 && b.f > x->lc;
                     t << "  " << juce::String (juce::roundToInt (b.f)) << " Hz " << (b.g > 0 ? "+" : "") << juce::String (b.g, 1);
                 }
                 check (ok, U ("EQ de partida, ") + U (x->label) + ":" + t);
@@ -675,12 +723,13 @@ private:
             for (auto& v : out) v.assign (256, 0.0f);
             float* outs6[6] = { out[0].data(), out[1].data(), out[2].data(), out[3].data(), out[4].data(), out[5].data() };
             mixer::recon::Listener after[6];
+            std::vector<float> heardOut[6];
             for (size_t b = 0; b < (size_t) (secs * 48000) / 256; ++b)
             {
                 for (int k = 0; k < 3; ++k)
                     for (size_t i = 0; i < 256; ++i) in[k][i] = b * 256 + i < src[k].size() ? src[k][b * 256 + i] : 0.0f;
                 s.engine.process (ins, 4, outs6, 6, 256);
-                for (int k = 0; k < 6; ++k) after[k].audio (out[k].data(), 256, 48000.0);
+                for (int k = 0; k < 6; ++k) { after[k].audio (out[k].data(), 256, 48000.0); heardOut[k].insert (heardOut[k].end(), out[k].begin(), out[k].end()); }
             }
             for (int k = 0; k < 3; ++k)
             {
@@ -688,12 +737,74 @@ private:
                 const auto* x = mixer::recon::source (r.guess.key);
                 if (x == nullptr || ! r.comp.ok) continue;
                 const auto a = mixer::recon::compApply (r.comp, target, 0.0f);
-                const double pin = after[k + 3].peakLevel(), pout = after[k].peakLevel();
-                check (std::abs (pin - target) <= 1.0 && std::abs (pout - pin) <= 1.0,
+                // (la finestra calcula el COMP amb l'estimació de l'EQ, filterChange: ±1,5 dB; l'AUTOAJUST, més avall, amb el so
+                // filtrat de debò: ±1 dB)
+                const double pin = after[k + 3].peakLevel(), pout = pin + peakChange (heardOut[k + 3], heardOut[k]);
+                check (std::abs (pin - target) <= 1.0 && std::abs (pout - pin) <= 1.5,
                        U (x->label) + U (": pics a ") + juce::String (r.comp.peak, 1) + U (", TRIM ") + juce::String (a.trim, 1) + U (" -> entren a ")
                            + juce::String (pin, 1) + U (" (NIVELL ") + juce::String (target, 0) + U ("); COMP ") + juce::String (a.thr, 1) + U (" dB ")
                            + juce::String (r.comp.ratio, 1) + U (":1, en treu ") + juce::String (r.comp.gr, 1) + U (" dB, GAIN ") + juce::String (a.gain, 1)
                            + U (" -> surten a ") + juce::String (pout, 1));
+            }
+            // La mescla (Processa i mescla: els faders): el volum que se sent de cada instrument a la sortida de la tira
+            // (l'RMS ponderat K dels moments forts de l'entrada) més el seu fader, respecte del que li toca (mixTarget): tots
+            // a la mateixa distància (±1,5 dB)
+            {
+                auto kLoud = [] (const std::vector<float>& in, const std::vector<float>& out)
+                {
+                    // la ponderació K (BS.1770, 48 kHz): la prestatgeria i el passa-alts
+                    static const double c[2][5] = { { 1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585 },
+                                                     { 1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621 } };
+                    double z[2][2] = {};
+                    std::vector<double> y (out.size());
+                    for (size_t i = 0; i < out.size(); ++i)
+                    {
+                        double v = out[i];
+                        for (int k = 0; k < 2; ++k)
+                        {
+                            const double o = c[k][0] * v + z[k][0];
+                            z[k][0] = c[k][1] * v - c[k][3] * o + z[k][1];
+                            z[k][1] = c[k][2] * v - c[k][4] * o;
+                            v = o;
+                        }
+                        y[i] = v;
+                    }
+                    const size_t L = 12000;
+                    std::vector<double> lvl, e;
+                    for (size_t k = 0; k + L <= std::min (in.size(), y.size()); k += L)
+                    {
+                        double a = 0.0, b = 0.0;
+                        for (size_t i = k; i < k + L; ++i) { a += (double) in[i] * in[i]; b += y[i] * y[i]; }
+                        lvl.push_back (10.0 * std::log10 (a / (double) L + 1e-20)); e.push_back (b / (double) L);
+                    }
+                    const double top = lvl.empty() ? 0.0 : *std::max_element (lvl.begin(), lvl.end());
+                    double sum = 0.0; int n = 0;
+                    for (size_t k = 0; k < lvl.size(); ++k) if (lvl[k] >= std::max (-60.0, top - 12.0)) { sum += e[k]; ++n; }
+                    return n > 0 ? 10.0 * std::log10 (sum / n) : -120.0;
+                };
+                std::vector<std::pair<double, double>> lt;
+                std::vector<int> who;
+                for (int k = 0; k < 3; ++k)
+                {
+                    const auto r = what (ch[(size_t) k]);
+                    if (mixer::recon::source (r.guess.key) == nullptr || ! r.comp.ok) continue;
+                    // (el TRIM ja hi és: compApply amb el d'ara, 0, i el que s'hi ha posat)
+                    const auto a = mixer::recon::compApply (r.comp, target, 0.0f);
+                    lt.push_back ({ mixer::recon::mixLevel (r.comp, r.kw, a.trimAdd, true, true), mixer::recon::mixTarget (r.guess.key) });
+                    who.push_back (k);
+                }
+                const auto f = mixer::recon::mixFaders (lt);
+                juce::String t;
+                double lo = 1e9, hi = -1e9;
+                for (size_t j = 0; j < who.size(); ++j)
+                {
+                    const int k = who[j];
+                    const double heardDb = kLoud (heardOut[k + 3], heardOut[k]), d = heardDb + f[j] - lt[j].second;
+                    lo = std::min (lo, d); hi = std::max (hi, d);
+                    t << U (mixer::recon::source (what (ch[(size_t) k]).guess.key)->label) << U (": fader ") << juce::String (f[j], 1) << U (", se sent a ")
+                      << juce::String (heardDb + f[j], 1) << U (" (li toca ") << juce::String (lt[j].second, 0) << U (", previst ") << juce::String (lt[j].first + f[j], 1) << ")  ";
+                }
+                check (who.size() >= 2 && hi - lo <= 3.0, U ("la mescla: ") + t + U ("· desviació ") + juce::String (hi - lo, 1) + " dB");
             }
         }
         // Els botons AUTO (pàgina CANAL): els quatre d'un canal amb la veu. Primer el TRIM (6 s), i amb el TRIM nou torna a
@@ -712,32 +823,47 @@ private:
             std::vector<float> in1 (256), o0 (256), o1 (256);
             const float* ins1[1] = { in1.data() };
             float* outs2[2] = { o0.data(), o1.data() };
-            double trimAt = -1.0;
+            double trimAt = -1.0, trimEnd = -1.0, lastTrim = 0.0;
+            int trimSteps = 0;
+            juce::StringArray order;                                      // (els mòduls que s'hi van posant, per ordre)
             size_t pos = 0;
-            for (int b = 0; b < 48000 * 40 / 256 && ! s.autos.empty(); ++b)
+            for (int b = 0; b < 48000 * 40 / 256 && ! (s.autos.empty() && s.glides.empty()); ++b)
             {
                 for (size_t i = 0; i < 256; ++i, ++pos) in1[i] = src[0][pos % src[0].size()];
                 s.engine.process (ins1, 1, outs2, 2, 256);
+                if (b % 6 == 0 && s.stepGlides (1000.0 * (double) pos / 48000.0)) s.publishNow();   // (com el temporitzador: ~30 per segon)
                 if (b % 20 == 0) s.pumpListen (false);
-                if (trimAt < 0.0 && std::abs (s.model.getNum (ch, "trim", 0)) > 0.01) trimAt = (double) pos / 48000.0;
+                if (const double t = s.model.getNum (ch, "trim", 0); std::abs (t - lastTrim) > 1e-9)
+                {
+                    if (trimAt < 0.0) trimAt = (double) pos / 48000.0;
+                    trimEnd = (double) pos / 48000.0;
+                    lastTrim = t; ++trimSteps;
+                }
+                if (auto g = s.glides.find (ch); g != s.glides.end())
+                    if (const auto p = juce::String (g->second.path()).upToFirstOccurrenceOf ("/", false, false); p.isNotEmpty() && order[order.size() - 1] != p) order.add (p);
             }
             const double doneAt = (double) pos / 48000.0;
             auto& m = s.model;
             check (s.autos.empty() && trimAt >= S::kAutoSecs && doneAt >= trimAt + S::kAutoSecs,
                    U ("el TRIM als ") + juce::String (trimAt, 1) + U (" s i la resta als ") + juce::String (doneAt, 1) + U (" s (amb el TRIM nou, ") + juce::String (S::kAutoSecs, 0) + U (" s més)"));
+            check (trimSteps >= 10 && trimEnd - trimAt >= 0.5 && order.joinIntoString (" ") == "trim gate eq dyn",
+                   U ("s'hi posa a poc a poc: el TRIM, en ") + juce::String (trimSteps) + U (" passos (") + juce::String (trimEnd - trimAt, 2)
+                       + U (" s); els mòduls, per ordre: ") + order.joinIntoString (", "));
             check (m.getFlag (ch, "gate/on") && m.getText (ch, "gate/mdl") == "GATE" && m.getFlag (ch, "eq/on") && m.eqBandCount (ch) > 0
                        && m.getFlag (ch, "dyn/on") && m.getText (ch, "dyn/mdl") == "COMP",
                    U ("GATE, EQ i COMP posats: ") + s.autoMsg[ch]);
-            // tornar a fer sonar la veu amb tot això: els pics, a l'entrada al NIVELL i a la sortida del compressor iguals
-            mixer::recon::Listener aIn, aOut;
+            // tornar a fer sonar la veu amb tot això: els pics, a l'entrada al NIVELL i a la sortida del compressor iguals (els
+            // de cada moment fort: peakChange)
+            mixer::recon::Listener aIn;
+            std::vector<float> hIn, hOut;
             for (size_t b = 0; b < (size_t) (secs * 48000) / 256; ++b)
             {
                 for (size_t i = 0; i < 256; ++i) in1[i] = src[0][(b * 256 + i) % src[0].size()];
                 s.engine.process (ins1, 1, outs2, 2, 256);
-                aOut.audio (o0.data(), 256, 48000.0);
                 aIn.audio (o1.data(), 256, 48000.0);
+                hIn.insert (hIn.end(), o1.begin(), o1.end()); hOut.insert (hOut.end(), o0.begin(), o0.end());
             }
-            const double pin = aIn.peakLevel(), pout = aOut.peakLevel();
+            const double pin = aIn.peakLevel(), pout = pin + peakChange (hIn, hOut);
             check (std::abs (pin - -12.0) <= 1.0 && std::abs (pout - pin) <= 1.0,
                    U ("després dels AUTO: TRIM ") + juce::String (m.getNum (ch, "trim", 0), 1) + U (", els pics entren a ") + juce::String (pin, 1)
                        + U (" (NIVELL -12) i en surten a ") + juce::String (pout, 1));
@@ -745,6 +871,27 @@ private:
             s.autoAdjust (ch, S::AutoGate, -12.0f);
             s.autoAdjust (ch, S::AutoGate, -12.0f);
             check (s.autos.empty() && ! s.listenActive(), U ("tornar-lo a prémer el cancel·la (i el canal ja no s'escolta)"));
+            // mentre s'hi posa, tornar-lo a prémer l'acaba ja (tot al seu valor); i si algú toca el que es mou, mana ell
+            m.setNumAlone (ch, "dyn/thr", 0.0); m.setNumAlone (ch, "dyn/gain", 0.0);
+            s.autoAdjust (ch, S::AutoComp, -12.0f);
+            for (int b = 0; b < 48000 * 20 / 256 && s.glides.empty(); ++b)
+            {
+                for (size_t i = 0; i < 256; ++i, ++pos) in1[i] = src[0][pos % src[0].size()];
+                s.engine.process (ins1, 1, outs2, 2, 256);
+                if (b % 20 == 0) s.pumpListen (false);
+            }
+            std::vector<std::pair<std::string, double>> want;
+            if (s.glides.count (ch) != 0) for (const auto& st : s.glides[ch].steps) for (const auto& t : st.to) want.push_back (t);
+            const double t0 = 1000.0 * (double) pos / 48000.0;
+            s.stepGlides (t0);
+            s.stepGlides (t0 + 0.5 * S::kGlideMs);                       // (el llindar, a mig camí)
+            const bool moving = s.glides.count (ch) != 0 && s.glides[ch].path() == "dyn/thr";
+            m.setNumAlone (ch, "dyn/thr", -3.0);                          // (algú el toca)
+            s.autoAdjust (ch, S::AutoComp, -12.0f);                       // (i el botó: acaba ja)
+            bool atTarget = ! want.empty();
+            for (const auto& [p, v] : want) if (p != "dyn/thr") atTarget &= std::abs (m.getNum (ch, p, -999) - v) < 1e-6;
+            check (moving && s.glides.empty() && atTarget && std::abs (m.getNum (ch, "dyn/thr", 0) - -3.0) < 1e-9,
+                   U ("prémer-lo mentre s'hi posa l'acaba ja (") + juce::String ((int) want.size()) + U (" paràmetres al seu valor); el llindar, que l'han tocat, es queda a -3"));
         }
         std::printf ("%s\n", fails == 0 ? "TOT CORRECTE" : "HI HA ERRORS");
         return fails == 0;

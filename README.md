@@ -120,13 +120,19 @@ xarxa (vegeu "Motor i controls").
 - **AUTOAJUST** (pàgina CANAL, a la capçalera d'ENTRADA, GATE, EQ i DINÀMICA): el motor escolta aquell canal de nou (feu-lo
   sonar com sonarà) i, quan n'ha sentit 6 s de so, ajusta el mòdul ell mateix (es pot desfer). Mentre escolta, el botó
   és vermell i compta els segons; tornar-lo a prémer el cancel·la. **ENTRADA:** el TRIM porta els pics dels moments
-  forts al NIVELL (el de Reconeix les entrades; per defecte -12 dBFS de pic). **GATE:** el GATE de la WING, amb el
+  forts al NIVELL (el de Processa i mescla; per defecte -12 dBFS de pic). **GATE:** el GATE de la WING, amb el
   llindar entre la sang (el que sent el micro quan el seu instrument calla) i els cops; porta per al bombo, la caixa i
   els toms, expansor (1:2 o 1:3, RANGE de 6 a 20 dB) per a la resta. **EQ:** l'EQ de partida (talls on sobra i realços
   suaus). **DINÀMICA:** el compressor segons l'instrument i el seu GAIN perquè en surtin els pics com hi entren (amb el
   LO CUT i l'EQ que el canal té en aquell moment). L'instrument, el que reconeix el classificador; si no el reconeix,
   receptes genèriques. Si se'n premen diversos, primer el TRIM i, amb el TRIM nou, la resta (6 s més). Amb el ratolí
-  a sobre, el que ha fet l'últim autoajust del canal.
+  a sobre, el que ha fet l'últim autoajust del canal. **No hi va de cop:** cada paràmetre es mou fins al seu valor,
+  d'un en un (0,35 s cadascun; el TRIM, 0,7 s), i es veu i se sent com s'hi posa: el botó diu **AJUSTANT** (ambre) i
+  el potenciòmetre que es mou s'encén (marc i títol). L'ordre: el TRIM; el GATE (el model, la ràtio i ON de cop;
+  després THR, RANGE, ATTACK, HOLD i RELEASE); l'EQ (les bandes d'ara baixen a 0 dB i se'n van; les noves entren
+  planes i van cap al seu guany, d'una en una, i se'n tria la banda); el COMP (THR, RATIO, KNEE, ATTACK, RELEASE i,
+  l'últim, el GAIN). Mentre es mou, tornar-lo a prémer l'acaba ja; si toqueu el paràmetre que s'està movent, mana el
+  vostre. Tot plegat és un sol pas de desfer.
 - **Copiar i enganxar GATE, EQ i COMP:** a la pàgina CANAL, les icones de dalt a la dreta de cada caixa. Copiar desa
   tota la secció (el model, l'ON i els valors) al porta-retalls del Mac (serveix entre xous); enganxar la posa a
   aquest canal, a tots els canals, a tots els busos, a totes les tires o a una de concreta (si és a més d'una, ho
@@ -313,30 +319,72 @@ xarxa (vegeu "Motor i controls").
   l'entrada de tots els canals mentre sonen (un per un o tota la banda). Un classificador de sons diu què hi entra (el
   d'Apple, el que fa anar el Neural Engine: macOS 12 o més; a Windows encara no n'hi ha) i, per a cada canal, la
   finestra proposa un **nom** curt (BOMBO, CAIXA, CHARLES, TOM, OH, BAIX, GTR ELÈC, GTR ACÚS, PIANO, VEU, SAXO...;
-  numerats si se'n repeteixen: TOM 1, TOM 2), el **color** de la família (bateria vermell, percussió rosa, baix marró,
-  guitarres taronja, teclats verd, veus cel, vents groc, cordes lila, públic gris), un **LO CUT** de partida (veu
-  100 Hz, guitarra 90, charles 250, bombo 30...) i una **EQ de partida** (la columna EQ, amb la corba; amb el ratolí a
-  sobre, les bandes): una recepta per instrument amb **talls on sobra**, segons el que sent (el motor mira l'espectre
-  del canal a sisens d'octava i talla on fa un bony: la caixa del bombo, el fang i la duresa de la veu, el bum d'una
-  acústica...; com més sobresurt, més fort, fins a -4/-6 dB), i **realços suaus** (+1,5/+3 dB: el clic del bombo, la
-  presència, l'aire), que no es fan si allà ja sobresurt o hi ha un tall a prop. Després, per a cada canal, el **TRIM** i
-  el **COMP de partida**, en aquest ordre: primer el TRIM porta **els pics dels moments forts al NIVELL** (a dalt: per
-  defecte -12 dBFS de pic; el pic típic d'un moment fort, el 95è percentil del de cada quart de segon, perquè un cop
-  solt no ho decideixi); després el compressor de la WING amb una recepta per instrument (ràtio, atac, alliberament,
-  knee i quant n'ha de treure als moments forts: veu 5 dB, veu parlada 6, baix 5, bombo i caixa 4, piano 3; charles,
-  pandereta i públic, res), amb el llindar que fa aquesta reducció (es busca fent anar el mateix compressor, amb el
-  seu atac i alliberament, sobre el que ha sentit) i el **GAIN** del compressor que **en deixa sortir els pics com hi
-  entren** (també torna el que hi treuen el LO CUT i l'EQ). Si el TRIM (-24..+24 dB) no hi arriba, la fila ho diu en
-  vermell (el que falta: cal tocar el previ). Sense el TRIM marcat a APLICA, el llindar es calcula amb el TRIM d'ara.
-  Si es canvia el TRIM d'un canal (o l'entrada), el motor torna a començar a escoltar-lo (i en llença els primers 0,3 s,
-  que encara podrien ser d'abans). El mateix, canal per canal i mòdul per mòdul: els botons AUTOAJUST. El nom es pot editar; **APLICA** posa als canals
-  marcats el que es vulgui (NOM, COLOR, LO CUT, EQ, TRIM i COMP: substitueixen l'EQ i el model del COMP que hi hagi)
-  i es pot desfer. El que sent no passa mai pel so: s'escolta al costat, i la latència no
-  hi compta. La bateria, el classificador només sap que és bateria: quina peça és ho diu l'espectre, comparant els
-  canals entre ells (el bombo, el que té més greus; el charles, més aguts; la caixa, la que s'assembla més a una caixa;
-  aeris i toms, pels aguts). Amb tota la banda tocant, cada micro sent els altres: només compten els moments en què
-  el canal sona fort. Provat amb el multipista d'un concert (17 canals, a mig concert): en 3 minuts, n'encerta
-  13-15. Amb el ratolí sobre una fila, què n'ha dit el classificador. Tancar la finestra para d'escoltar.
+  numerats si se'n repeteixen: TOM 1, TOM 2) i el **color** de la família (bateria vermell, percussió rosa, baix marró,
+  guitarres taronja, teclats verd, veus cel, vents groc, cordes lila, públic gris). El NOM és un **desplegable per
+  famílies** (Veus, Bateria > Bombo, Caixa, Tom, Charles, Aeris; Percussió, Baixos, Guitarres, Teclats, Vents, Cordes,
+  Ambient): si no l'encerta, o el canal encara no sona, s'hi tria l'instrument (a QUÈ SENT surt «triat»), i el nom i el
+  color el segueixen. L'instrument triat el sap el motor: val també per a Processa i mescla (el seu desplegable
+  INSTRUMENT és el mateix) i per als AUTO de la pàgina CANAL, fins que es canvia (**Com ho sent** el torna al
+  classificador) o s'obre un altre xou. **Escriu el nom...** hi posa un nom vostre (CAIXA DALT). **APLICA** posa als
+  canals marcats el NOM i el COLOR. La bateria, el classificador només sap que és bateria: quina peça és ho
+  diu l'espectre, comparant els canals entre ells (el bombo, el que té més greus; el charles, més aguts; la caixa, la
+  que s'assembla més a una caixa; aeris i toms, pels aguts). Amb tota la banda tocant, cada micro sent els altres: només
+  compten els moments en què el canal sona fort. Provat amb el multipista d'un concert (17 canals, a mig concert): en 3
+  minuts, n'encerta 13-15. Amb el ratolí sobre una fila, què n'ha dit el classificador. El que sent no passa mai pel so:
+  s'escolta al costat, i la latència no hi compta.
+- **Processa i mescla** (Canal → Processa i mescla..., una altra finestra, amb el mateix que s'ha sentit): per a cada
+  canal que sona, el so i la mescla de partida. Si no se sap què és, receptes genèriques (sense LO CUT).
+  - **LO CUT** de l'instrument (veu 100 Hz, guitarra 90, charles 250, bombo 30...).
+  - **GATE** de la WING, amb el llindar entre la sang (el que sent el micro quan el seu instrument calla) i els cops;
+    porta per al bombo, la caixa i els toms, expansor per a la resta.
+  - **EQ de partida** (la columna EQ, amb la corba; amb el ratolí a sobre, les bandes): una recepta per instrument amb
+    **talls on sobra**, segons el que sent (el motor mira l'espectre del canal a sisens d'octava i talla on fa un bony:
+    la caixa del bombo, el fang i la duresa de la veu, el bum d'una acústica...; com més sobresurt, més fort, fins a
+    -4/-8 dB), i **realços suaus** (+2/+4 dB: el clic del bombo, la presència, l'aire) que **s'adapten al que se
+    sent**: si a la zona hi falta, més (fins a 1,5 vegades); si ja n'hi ha una mica, menys; si ja sobresurt o hi ha un
+    tall a prop, res. Una mica més forta que les receptes tal com són (per 1,3: `kEqBite`). **Segons l'estil:** el perfil
+    de PRIORITATS (Rock, Pop, Jazz...) també tria l'EQ i el LO CUT de partida, perquè no és igual un bombo de pop actual
+    (subgreus a 55 Hz, buidat a 350, clic a 4,5 kHz) que un de jazz (rodó a 90 Hz, sense clic ni buidat). Cada perfil
+    té les seves receptes per als instruments que hi canvien (al Metal, molt de clic al bombo; al Reggae, el baix rodó i
+    fosc i la guitarra del contratemps prima; a la Xerrada, la paraula sense el ressò del pit...) i, per a la resta, les
+    de sempre més suaus (Jazz, Clàssica) o amb més aire (Pop, Electrònica). Un perfil teu fa servir l'EQ del perfil d'on
+    surt. L'estil el diu el control al motor (si n'hi ha diversos, el de l'últim que l'ha canviat).
+  - **TRIM** i **COMP**, en aquest ordre: primer el TRIM porta **els pics dels moments forts al NIVELL** (a dalt: per
+    defecte -12 dBFS de pic; el pic típic d'un moment fort, el 95è percentil del de cada quart de segon, perquè un cop
+    solt no ho decideixi); després el compressor de la WING amb una recepta per instrument (ràtio, atac, alliberament,
+    knee i quant n'ha de treure als moments forts: veu 5 dB, veu parlada 6, baix 5, bombo i caixa 4, piano 3; charles,
+    pandereta i públic, res), amb el llindar que fa aquesta reducció (es busca fent anar el mateix compressor, amb el
+    seu atac i alliberament, sobre el que ha sentit) i el **GAIN** del compressor que **en deixa sortir els pics com hi
+    entren** (també torna el que hi treuen el LO CUT i l'EQ; aquí, amb una estimació de l'EQ: ±1,5 dB; els AUTOAJUST,
+    amb el so filtrat de debò). Si el TRIM (-24..+24 dB) no hi arriba, la fila ho diu en vermell (el que falta: cal
+    tocar el previ). Sense el TRIM marcat a APLICA, el llindar es calcula amb el TRIM d'ara.
+  - **FADER** de la mescla: cada instrument al seu volum respecte de la veu principal (el que se sent: l'RMS dels
+    moments forts amb la ponderació K dels loudness meters, a la sortida de la tira, amb el TRIM, l'EQ i el COMP que
+    s'hi posen): veu 0, bombo -4, caixa i baix -5, piano i saxo -6, guitarres -6/-7, teclats -7/-8, toms -8, aeris -10,
+    charles -14, públic -18; si no se sap què és, -10. El canal que n'ha de pujar més queda a 0 dB i cap per sobre (hi
+    queda marge). Compten els canals marcats. Un punt de partida: després, a l'orella. L'instrument el diu el
+    reconeixement (quina línia de la taula li toca); el volum, el que s'ha mesurat. Al costat de FADER, **amb els
+    últims 60 s** o **amb tota l'escolta** (la mitjana de tot el que ha sonat; com a molt, els últims 5 minuts): si
+    durant l'escolta toquen diversos temes, tota l'escolta n'agafa la mitjana. Si es toca el TRIM o la fase d'un canal,
+    el seu torna a començar.
+  - **PRIORITATS...** (també Canal → Prioritats de la mescla...): aquesta taula, per canviar-la. Surt d'un **PERFIL**:
+    els de fàbrica són Per defecte (pop-rock), Rock, Pop, Metal, Jazz, Big band, Acústic / cantautor, Folk /
+    tradicional, Funk / soul, Llatí (salsa, cúmbia), Reggae, Electrònica, Clàssica (cor i orquestra), Gospel, Orquestra
+    de ball (festa major), Teatre / musical, Xerrada / conferència i Missa / celebració (cadascun diu què fa: al Jazz, la
+    bateria sona pels aeris i el contrabaix, el piano i els vents solistes van al davant; a la Xerrada, la paraula a dalt
+    i la música de fons...). Cada instrument amb una barra (de -30 a +10 dB respecte de la veu; més amunt, més
+    prioritat), ordenats de més prioritat a menys en obrir-la i en canviar de perfil; els retocats, en color i amb el
+    del perfil entre parèntesis. Sota el perfil, com sonen l'EQ i el LO CUT de partida de l'estil. Doble clic a una
+    barra: la del perfil; **TORNA AL PERFIL**: totes. **DESA COM A...**
+    desa la taula d'ara com un perfil teu, amb nom (surten a part, a "Els meus"; un de fàbrica no es pot sobreescriure);
+    **ESBORRA**, un dels teus. Canviar de perfil amb retocs sense desar ho pregunta abans. Es desa al control (val per a
+    tots els xous) i Processa i mescla ho fa servir de seguida: el botó diu quin perfil (amb *, si està retocat).
+
+  **APLICA** posa als canals marcats el que es vulgui (LO CUT, GATE, EQ, TRIM, COMP i FADER: substitueixen l'EQ i els
+  models del GATE i del COMP que hi hagi). **MESCLA SENCERA**: tot, a tots els canals que sonen. Es pot desfer. Si es
+  canvia el TRIM d'un canal (o l'entrada), el motor torna a començar a escoltar-lo (i en llença els primers 0,3 s, que
+  encara podrien ser d'abans). El mateix, canal per canal i mòdul per mòdul: els botons AUTOAJUST. Les dues finestres
+  escolten mentre n'hi ha alguna d'oberta; tancar l'última para d'escoltar.
 - **Desfer i refer:** Edita → Desfés (⌘Z) i Refés (⇧⌘Z). Desfà qualsevol canvi del xou (valors, tires, envios,
   inserts, ordre, colors...), fins a 200 passos, també cridar una escena. Moure un fader o girar un potenciòmetre
   seguit és un sol pas. No desfà els solos (no són del xou), la llista d'escenes ni els paràmetres de dins d'un plugin
@@ -794,12 +842,18 @@ El plugin LTC no es copia sol a la carpeta de VST3.
   ho aconsegueix o per què no. Amb `open` (`open -n "Console Lab Mixer.app" --stdout fitxer --args --connect-test
   10.0.1.30`) és l'app de debò, amb el seu permís de Xarxa local; des d'un terminal, el del terminal.
 - `"Console Lab Mixer" --shot carpeta`: captures de les pàgines (CANAL també sense gràfics) i dels diàlegs de targetes, de gravació i d'escenes, i
-  la finestra d'un plugin amb la barra, la pantalla de càrrega (i la de sense motor, per triar-ne un altre), el de GANGS i el de reconèixer les entrades (amb un motor a dins, sense targeta: no desa res).
+  la finestra d'un plugin amb la barra, la pantalla de càrrega (i la de sense motor, per triar-ne un altre), el de GANGS, el de reconèixer les entrades, el de processar i mesclar i el de les prioritats de la mescla (amb un motor a dins, sense targeta: no desa res).
 - `"Console Lab Mixer Motor" --recon-test`: reconèixer què entra, pel motor i el classificador d'Apple: veu (la fa
   `say`), un charles i una guitarra acústica (Apple Loops, si hi són) i un canal en silenci; i la proposta (nom, color,
   LO CUT, EQ, TRIM i COMP de partida), i després el mateix so amb tot això aplicat: els pics, a l'entrada (després del
-  TRIM) al NIVELL (-12 dBFS) i a la sortida del compressor iguals (±1 dB); i els quatre AUTOAJUST d'un canal amb la
-  veu: el TRIM als 6 s, la resta 6 s després, i al final els pics al NIVELL i iguals a la sortida; cancel·lar. Les regles (sense el classificador) són a `mixer_tests`.
+  TRIM) al NIVELL (-12 dBFS) i a la sortida del compressor iguals (±1,5 dB: l'estimació de l'EQ); la mescla (amb els
+  faders proposats, el volum ponderat K de cada instrument respecte del que li toca: tots a ±1,5 dB); i els quatre
+  AUTOAJUST d'un canal amb la
+  veu: el TRIM als 6 s (i a poc a poc: més de 10 passos en 0,7 s), la resta 6 s després i per ordre (TRIM, GATE, EQ,
+  COMP), i al final els pics al NIVELL i iguals a la sortida; cancel·lar; i prémer-lo mentre s'hi posa (s'acaba ja; el
+  paràmetre que algú ha tocat es queda com l'ha deixat). "Iguals a la sortida": bloc a bloc (0,25 s), la mediana del
+  que canvia el pic de cada moment fort (el 95è percentil de la sortida no ho diu bé: els cops ràpids que el compressor
+  no agafa hi sobresurten). Les regles (sense el classificador) són a `mixer_tests`.
 - `"Console Lab Mixer Motor" --record-test`: grava 1 s (el main i l'entrada d'un canal) a una carpeta temporal, pel mateix camí
   que el botó GRAVA, i llegeix els WAV (canals, mostres, format, nivell).
 - `"Console Lab Mixer" --template-test`: les plantilles, en una carpeta temporal: desar-ne una no toca el xou (ni el

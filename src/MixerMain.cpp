@@ -198,7 +198,22 @@ struct MKnob : public Knob, public Bound
         slider.updateText();
         updating = false;
     }
-    Session& ses; IdFn id; std::string path; bool updating = false;
+    // Encès: un AUTOAJUST l'està movent (un marc i el títol, del color d'ajustar)
+    static juce::Colour litColour() { return juce::Colour (0xffffb020); }
+    void setLit (bool b)
+    {
+        if (b == lit) return;
+        lit = b;
+        caption.setColour (juce::Label::textColourId, b ? litColour() : m32ui::dimText);
+        repaint();
+    }
+    void paintOverChildren (juce::Graphics& g) override
+    {
+        if (! lit) return;
+        g.setColour (litColour());
+        g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (1.0f), 4.0f, 1.5f);
+    }
+    Session& ses; IdFn id; std::string path; bool updating = false, lit = false;
 };
 
 // Botó que s'encén (true / false)
@@ -2437,7 +2452,7 @@ private:
         for (auto* c : std::initializer_list<juce::Component*> { &title, &nameEd, &delBtn, &moveBtn[0], &moveBtn[1], &copyStripBtn, &pasteStripBtn, &colourBtn, &strongBtn, &safeBtn }) c->setVisible (id >= 0);
         for (int k = 0; k < 3; ++k) { copyBtn[k]->setVisible (id >= 0); pasteBtn[k]->setVisible (id >= 0); }
         for (auto& b : autoBtn) b.setVisible (id >= 0 && ses.model.kind (id) == Kind::Channel);
-        autoShown = -1;
+        autoShown = -1; litPath = "-";
         if (id >= 0)
         {
             // ENTRADA
@@ -2978,18 +2993,27 @@ private:
     juce::TextButton autoBtn[4];
     int autoShown = -1;                              // (el que ensenyen els botons: canal, mòduls, segons i missatge)
     juce::String autoSeen;
+    std::string litPath = "-";                       // (el potenciòmetre encès: el que mou un AUTOAJUST; "-": cal tornar-ho a mirar)
     void tickAuto()
     {
         const int id = cur();
         if (! autoBtn[0].isVisible()) return;
-        const int mods = ses.autoMods (id), secs = ses.autoSecs (id), need = ses.autoNeed();
+        // el paràmetre que un AUTOAJUST està movent ara: encès (si és d'una banda de l'EQ, aquesta banda, triada)
+        if (const std::string p = ses.autoPath (id); p != litPath)
+        {
+            litPath = p;
+            if (p.rfind ("eq/bands/", 0) == 0)
+                if (const int k = std::atoi (p.c_str() + 9); k != eqSel && k < ses.model.eqBandCount (id)) { eqSel = k; ses.changed(); }
+            for (auto* b : bound) if (auto* k = dynamic_cast<MKnob*> (b)) k->setLit (! p.empty() && k->path == p);
+        }
+        const int mods = ses.autoMods (id), glide = ses.autoGlide (id), secs = ses.autoSecs (id), need = ses.autoNeed();
         const juce::String msg = ses.autoMsg (id);
         const bool can = ses.connected() && ses.canListen();
-        const int key = (id * 31 + mods) * 61 + secs + (can ? 7 : 0);
+        const int key = ((id * 31 + mods) * 17 + glide) * 61 + secs + (can ? 7 : 0);
         if (key == autoShown && msg == autoSeen) return;
         autoShown = key; autoSeen = msg;
         static const char* what[4] = {
-            "porta els pics dels moments forts al NIVELL (el de Canal → Reconeix les entrades; per defecte -12 dBFS de pic)",
+            "porta els pics dels moments forts al NIVELL (el de Canal → Processa i mescla; per defecte -12 dBFS de pic)",
             "posa el GATE: el llindar entre la sang (quan el seu instrument calla) i els cops; porta per al bombo, la caixa i els "
             "toms, expansor suau per a la resta",
             "posa l'EQ de partida: talls on sobra (segons el que sent) i realços suaus, segons l'instrument (substitueix la que hi ha)",
@@ -2997,14 +3021,16 @@ private:
         for (int k = 0; k < 4; ++k)
         {
             auto& b = autoBtn[k];
-            const bool on = (mods & kAutoMod[k]) != 0;
-            b.setButtonText (on ? U ("● ") + juce::String (secs) + "/" + juce::String (need) + " s" : juce::String ("AUTOAJUST"));
-            b.setColour (juce::TextButton::buttonColourId, on ? juce::Colour (0xffd23a32) : m32ui::panel.brighter (0.12f));
-            b.setEnabled (can || on);
+            const bool on = (mods & kAutoMod[k]) != 0, moving = (glide & kAutoMod[k]) != 0;
+            b.setButtonText (moving ? U ("AJUSTANT") : on ? U ("● ") + juce::String (secs) + "/" + juce::String (need) + " s" : juce::String ("AUTOAJUST"));
+            b.setColour (juce::TextButton::buttonColourId, moving ? MKnob::litColour() : on ? juce::Colour (0xffd23a32) : m32ui::panel.brighter (0.12f));
+            b.setColour (juce::TextButton::textColourOffId, moving ? juce::Colours::black : m32ui::text);
+            b.setEnabled (can || on || moving);
             juce::String tip = can ? U ("AUTOAJUST: el motor escolta aquest canal (feu-lo sonar com sonarà) i, quan n'ha sentit ") + juce::String (need)
                                          + U (" s, ") + U (what[k]) + U (". Es pot desfer; tornar-lo a prémer abans, el cancel·la.")
                                    : U ("Aquest motor no pot escoltar (cal un Mac amb macOS 12 o més).");
             if (on) tip << U ("\nEscoltant: ") << secs << U (" s de so de ") << need << ".";
+            if (moving) tip << U ("\nS'hi està posant: cada paràmetre es mou fins al seu valor (el que s'encén). Prémer-lo: acabar ja.");
             if (msg.isNotEmpty()) tip << U ("\nL'últim autoajust d'aquest canal: ") << msg;
             b.setTooltip (tip);
         }
@@ -3692,12 +3718,15 @@ void openRecordDialog (Session& s)
     o.launchAsync();
 }
 
-// ---- Reconeix les entrades (Canal → Reconeix les entrades...) ----------------------------------------------------
+// ---- Reconeix les entrades i Processa i mescla (menú Canal) -------------------------------------------------------
 // El motor escolta l'entrada de tots els canals i un classificador de sons diu què hi entra (MotorSession.h, Escolta.h,
-// mixer/Recon.h). Per a cada canal, el que sent i la proposta: el nom (es pot editar), el color de la família, un LO
-// CUT, una EQ de partida (talls on sobra, realços suaus; substitueix la que hi ha), el TRIM que porta els pics dels
-// moments forts al NIVELL i un COMP de partida amb el GAIN que en deixa sortir els pics com hi entren. El que es marca
-// s'aplica al xou (es pot desfer). Tancar la finestra para d'escoltar.
+// mixer/Recon.h). Dues finestres, amb el mateix que s'ha sentit:
+//   Reconeix les entrades: el nom (es pot editar) i el color de la família.
+//   Processa i mescla: el LO CUT, el GATE, l'EQ de partida (talls on sobra, realços suaus; substitueix la que hi ha), el
+//   TRIM que porta els pics dels moments forts al NIVELL, el COMP amb el GAIN que en deixa sortir els pics com hi
+//   entren, i el FADER de la mescla (cada instrument al seu volum respecte de la veu; el més alt, a 0 dB). MESCLA
+//   SENCERA: tot, a tots els canals que sonen (si no se sap què és, les receptes genèriques).
+// El que es marca s'aplica al xou (es pot desfer). Escolten mentre n'hi ha alguna d'oberta.
 juce::String eqText (const std::vector<mixer::pq::Band>& eq)
 {
     auto hz = [] (double f) { return f >= 1000.0 ? juce::String (f / 1000.0, f >= 10000.0 || std::abs (std::fmod (f, 1000.0)) < 1e-6 ? 0 : 1) + " kHz" : juce::String (juce::roundToInt (f)) + " Hz"; };
@@ -3705,35 +3734,412 @@ juce::String eqText (const std::vector<mixer::pq::Band>& eq)
     juce::StringArray v;
     for (const auto& b : eq)
         if (b.shape == mixer::pq::HighShelf) v.add (U ("prestatgeria ") + db (b.g) + U (" a ") + hz (b.f));
+        else if (b.shape == mixer::pq::LowShelf) v.add (U ("prestatgeria de greus ") + db (b.g) + U (" a ") + hz (b.f));
         else if (b.shape == mixer::pq::HighCut) v.add (U ("tall d'aguts a ") + hz (b.f));
         else v.add (db (b.g) + U (" a ") + hz (b.f) + " (Q " + juce::String (b.q, 1) + ")");
     return v.joinIntoString (U ("  ·  "));
 }
-class ReconPanel : public juce::Component, private juce::Timer
+// ---- Prioritats de la mescla (Canal → Prioritats de la mescla..., i el botó de Processa i mescla) --------------------
+// La taula de la mescla de partida (Recon.h, mixTarget): on va cada instrument respecte de la veu principal, en dB (el
+// volum que se sent, ponderat K; més amunt, més prioritat a la mescla). Surt d'un perfil (els de fàbrica: Rock, Jazz,
+// Xerrada...; o un de desat amb DESA COM A...) i s'hi pot tocar. Tot es desa al control (val per a tots els xous;
+// Session::mixTargets, useMixProfile) i Processa i mescla ho fa servir de seguida. Doble clic a una barra: la del perfil;
+// TORNA AL PERFIL: totes. Les files, de més prioritat a menys (en obrir-lo i en canviar de perfil; movent-les, no).
+class MixPrioPanel : public juce::Component
 {
 public:
-    explicit ReconPanel (Session& s) : ses (s)
+    explicit MixPrioPanel (Session& s) : ses (s)
     {
-        help.setText (U ("El motor escolta l'entrada de tots els canals. Feu sonar cada instrument (un per un o tota la banda) "
-                         "i marqueu què voleu aplicar. Amb la banda sencera, cada micro sent també els altres: compten els "
-                         "moments en què el canal sona més fort. L'EQ talla on sobra (segons el que sent) i fa realços suaus; "
-                         "el TRIM porta els pics al NIVELL; el COMP comprimeix segons l'instrument i el seu GAIN en deixa sortir "
-                         "els pics com hi entren."),
+        help.setText (U ("On va cada instrument a la mescla de partida respecte de la veu principal (dB del volum que se sent, "
+                         "ponderat K): més amunt, més prioritat. Processa i mescla posa els faders perquè hi quedin, i el que "
+                         "n'ha de pujar més, a 0 dB. El perfil també tria l'estil de l'EQ i del LO CUT de partida. Tria un perfil i "
+                         "retoca'l; DESA COM A... en fa un de teu (amb l'EQ del perfil d'on surt). Valen per a tots els xous."),
                       juce::dontSendNotification);
-        targetTitle.setText (U ("NIVELL (pics quan sona fort):"), juce::dontSendNotification);
-        targetTitle.setFont (font (11.0f, true));
-        targetTitle.setColour (juce::Label::textColourId, text);
-        targetTitle.setJustificationType (juce::Justification::centredRight);
-        addAndMakeVisible (targetTitle);
-        for (int db = -24; db <= -6; db += 2) target.addItem (juce::String (db) + U (" dBFS de pic"), 100 + db);
-        target.setSelectedId (100 + juce::jlimit (-24, -6, ses.settings->getIntValue ("reconPeak", -12)), juce::dontSendNotification);
-        target.setTooltip (U ("On han d'arribar els pics de cada canal als moments forts: el TRIM els hi porta, i el GAIN del compressor els en deixa sortir igual"));
-        target.onChange = [this] { ses.settings->setValue ("reconPeak", target.getSelectedId() - 100); refresh(); };
-        addAndMakeVisible (target);
         help.setFont (font (11.0f));
         help.setColour (juce::Label::textColourId, dimText);
         help.setJustificationType (juce::Justification::topLeft);
         addAndMakeVisible (help);
+        profTitle.setText (U ("PERFIL:"), juce::dontSendNotification);
+        profTitle.setFont (font (11.0f, true));
+        profTitle.setColour (juce::Label::textColourId, text);
+        addAndMakeVisible (profTitle);
+        profile.onChange = [this] { pick(); };
+        addAndMakeVisible (profile);
+        saveAs.setButtonText (U ("DESA COM A..."));
+        saveAs.setTooltip (U ("Desa la taula d'ara com un perfil teu, amb un nom"));
+        saveAs.onClick = [this] { askName(); };
+        addAndMakeVisible (saveAs);
+        del.setButtonText (U ("ESBORRA"));
+        del.setTooltip (U ("Esborra aquest perfil (només els teus; la taula d'ara no canvia)"));
+        del.onClick = [this] { askDelete(); };
+        addAndMakeVisible (del);
+        desc.setFont (font (11.0f));
+        desc.setColour (juce::Label::textColourId, text);
+        desc.setJustificationType (juce::Justification::topLeft);
+        addAndMakeVisible (desc);
+        add ("*", U ("No se sap què és"), m32ui::dimText);
+        for (const auto& src : mixer::recon::sources())
+            add (src.key, U (src.label), juce::Colour::fromString (juce::String ("ff") + mixer::recon::familyColour (src.fam)));
+        view.setViewedComponent (&list, false);
+        view.setScrollBarsShown (true, false);
+        addAndMakeVisible (view);
+        reset.setButtonText (U ("TORNA AL PERFIL"));
+        reset.setTooltip (U ("Totes les barres, com són al perfil (es perden els retocs)"));
+        reset.onClick = [this] { ses.useMixProfile (ses.mixProfileName()); load (true); };
+        addAndMakeVisible (reset);
+        close.setButtonText (U ("TANCA"));
+        close.onClick = [this] { if (auto* dw = findParentComponentOfClass<juce::DialogWindow>()) dw->exitModalState (0); };
+        addAndMakeVisible (close);
+        count.setFont (font (11.0f));
+        count.setColour (juce::Label::textColourId, dimText);
+        addAndMakeVisible (count);
+        load (true);
+    }
+    void paint (juce::Graphics& g) override { g.fillAll (m32ui::panel); }
+    void resized() override
+    {
+        auto a = getLocalBounds().reduced (12, 10);
+        help.setBounds (a.removeFromTop (46));
+        a.removeFromTop (6);
+        auto top = a.removeFromTop (30);
+        profTitle.setBounds (top.removeFromLeft (56));
+        del.setBounds (top.removeFromRight (90).reduced (0, 2));
+        top.removeFromRight (6);
+        saveAs.setBounds (top.removeFromRight (120).reduced (0, 2));
+        top.removeFromRight (8);
+        profile.setBounds (top.reduced (0, 2));
+        a.removeFromTop (4);
+        desc.setBounds (a.removeFromTop (60));
+        a.removeFromTop (4);
+        auto bottom = a.removeFromBottom (30);
+        close.setBounds (bottom.removeFromRight (100).reduced (0, 2));
+        bottom.removeFromRight (8);
+        reset.setBounds (bottom.removeFromRight (150).reduced (0, 2));
+        count.setBounds (bottom);
+        a.removeFromBottom (8);
+        view.setBounds (a);
+        layoutRows();
+    }
+
+private:
+    void layoutRows()
+    {
+        list.setSize (view.getWidth() - view.getScrollBarThickness(), (int) rows.size() * Row::kH);
+        for (size_t k = 0; k < rows.size(); ++k) rows[k]->setBounds (0, (int) k * Row::kH, list.getWidth(), Row::kH);
+    }
+    // Una fila: un instrument (el color de la família, el nom i la barra)
+    struct Row : public juce::Component
+    {
+        static constexpr int kH = 28;
+        std::string key;
+        juce::String label;
+        juce::Colour col;
+        float def = 0.0f;                              // el del perfil
+        bool custom = false;                           // retocat (no és el del perfil)
+        juce::Slider slider { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight };
+        Row()
+        {
+            slider.setRange (-30.0, 10.0, 0.5);
+            slider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 70, 20);
+            slider.textFromValueFunction = [] (double v) { return (v > 0 ? "+" : "") + juce::String (v, 1) + " dB"; };
+            slider.valueFromTextFunction = [] (const juce::String& t) { return t.retainCharacters ("+-.,0123456789").replaceCharacter (',', '.').getDoubleValue(); };
+            addAndMakeVisible (slider);
+        }
+        void resized() override { slider.setBounds (getLocalBounds().withTrimmedLeft (220).reduced (0, 3)); }
+        void paint (juce::Graphics& g) override
+        {
+            auto r = getLocalBounds();
+            g.setColour (m32ui::panelEdge.withAlpha (0.4f));
+            g.drawHorizontalLine (getHeight() - 1, 0.0f, (float) getWidth());
+            g.setColour (col); g.fillRoundedRectangle (r.removeFromLeft (8).reduced (0, 7).toFloat(), 2.0f);
+            r.removeFromLeft (8);
+            g.setColour (custom ? wingAccent : text);
+            g.setFont (font (12.0f, custom));
+            g.drawText (label, r.removeFromLeft (170), juce::Justification::centredLeft, true);
+            g.setColour (dimText); g.setFont (font (10.0f));
+            if (custom) g.drawText (U ("(") + juce::String (def, std::fmod (std::abs (def), 1.0f) < 0.01f ? 0 : 1) + ")", r.removeFromLeft (38), juce::Justification::centredLeft);
+        }
+    };
+    void add (const std::string& key, const juce::String& label, juce::Colour col)
+    {
+        auto r = std::make_unique<Row>();
+        r->key = key; r->label = label; r->col = col;
+        auto* raw = r.get();
+        r->slider.onValueChange = [this, raw] { store (*raw); };
+        list.addAndMakeVisible (*r);
+        rows.push_back (std::move (r));
+    }
+    static std::string tableKey (const std::string& key) { return key == "*" ? std::string() : key; }
+    // (la barra d'una fila s'ha mogut) es desa la taula d'ara
+    void store (Row& r)
+    {
+        if (loading) return;
+        auto m = ses.mixTargets();
+        m[r.key] = (float) r.slider.getValue();
+        ses.setMixTargets (m);
+        r.custom = std::abs ((float) r.slider.getValue() - r.def) >= 0.01f;
+        r.repaint();
+        showState();
+    }
+    // La taula d'ara i el perfil: les barres, el que és del perfil i el que s'hi ha retocat; sort: ordenades de més
+    // prioritat a menys (en obrir i en canviar de perfil)
+    void load (bool sort)
+    {
+        fillProfiles();
+        const auto now = ses.mixTargets(), base = ses.profileTargets (ses.mixProfileName());
+        loading = true;
+        for (auto& r : rows)
+        {
+            const std::string k = tableKey (r->key);
+            r->def = mixer::recon::mixTarget (k, base);
+            const float v = mixer::recon::mixTarget (k, now);
+            r->custom = std::abs (v - r->def) >= 0.01f;
+            r->slider.setDoubleClickReturnValue (true, r->def);
+            r->slider.setTooltip (U ("Al perfil: ") + juce::String (r->def, 1) + U (" dB respecte de la veu. Doble clic: el del perfil."));
+            r->slider.setValue (v, juce::dontSendNotification);
+            r->slider.updateText();                                         // (el 0: el valor no canvia, però el text sí)
+            r->repaint();
+        }
+        loading = false;
+        if (sort)
+        {
+            // de més prioritat a menys (els iguals, en l'ordre de la taula: per famílies)
+            std::stable_sort (rows.begin(), rows.end(), [] (const auto& a, const auto& b) { return a->slider.getValue() > b->slider.getValue(); });
+            layoutRows();
+        }
+        showState();
+    }
+    // El desplegable: els de fàbrica i, a part, els desats
+    void fillProfiles()
+    {
+        names.clear();
+        profile.clear (juce::dontSendNotification);
+        const std::string now = ses.mixProfileName();
+        for (const auto& p : mixer::recon::mixProfiles()) { names.push_back (p.name); profile.addItem (U (p.name), (int) names.size()); }
+        const auto mine = ses.userProfiles();
+        if (! mine.empty())
+        {
+            profile.addSectionHeading (U ("Els meus"));
+            for (const auto& [n, m] : mine) { names.push_back (n); profile.addItem (S (n), (int) names.size()); }
+        }
+        for (size_t k = 0; k < names.size(); ++k) if (names[k] == now) profile.setSelectedId ((int) k + 1, juce::dontSendNotification);
+        const auto* p = mixer::recon::mixProfile (now);
+        juce::String d = p != nullptr ? U (p->desc) : U ("Un perfil teu (desat en aquest control); l'EQ, la de ") + S (ses.profileBase (now)) + ".";
+        if (const auto* st = mixer::recon::eqStyle (ses.profileBase (now))) d << "\n" << U ("L'EQ i el LO CUT de partida: ") << U (st->desc);
+        desc.setText (d, juce::dontSendNotification);
+        del.setEnabled (ses.isUserProfile (now));
+    }
+    void showState()
+    {
+        int n = 0;
+        for (auto& r : rows) n += r->custom ? 1 : 0;
+        const juce::String name = S (ses.mixProfileName());
+        count.setText (n == 0 ? name + U (": tal com és.")
+                              : name + U (", amb ") + juce::String (n) + (n == 1 ? U (" retoc") : U (" retocs")) + U (" (en color; entre parèntesis, el del perfil)."),
+                       juce::dontSendNotification);
+        reset.setEnabled (n > 0);
+    }
+    // S'ha triat un perfil al desplegable: si la taula d'ara té retocs, primer ho pregunta (es perdrien)
+    void pick()
+    {
+        const int id = profile.getSelectedId();
+        if (id < 1 || id > (int) names.size()) return;
+        const std::string name = names[(size_t) id - 1];
+        if (name == ses.mixProfileName() && ! ses.mixProfileTouched()) return;
+        auto go = [this, name] { ses.useMixProfile (name); load (true); };
+        if (! ses.mixProfileTouched()) { go(); return; }
+        juce::Component::SafePointer<MixPrioPanel> safe (this);
+        juce::AlertWindow::showAsync (juce::MessageBoxOptions::makeOptionsOkCancel (juce::MessageBoxIconType::QuestionIcon, U ("Canviar de perfil"),
+                                          U ("La taula d'ara té retocs que no són a cap perfil: es perdran. (Per guardar-los, cancel·la i fes DESA COM A...)"),
+                                          U ("Canvia"), U ("Cancel·la")),
+                                      [safe, go] (int k) { if (safe == nullptr) return; if (k == 1) go(); else safe->fillProfiles(); });
+    }
+    // DESA COM A...: el nom (un de fàbrica, no; un dels teus, el substitueix si ho confirmes)
+    void askName()
+    {
+        const std::string now = ses.mixProfileName();
+        auto* aw = new juce::AlertWindow (U ("Desa el perfil"), U ("La taula d'ara, com un perfil teu (en aquest control). El nom:"), juce::MessageBoxIconType::NoIcon);
+        aw->addTextEditor ("nom", ses.isUserProfile (now) ? S (now) : juce::String(), U ("Nom:"));
+        aw->addButton (U ("Desa"), 1, juce::KeyPress (juce::KeyPress::returnKey));
+        aw->addButton (U ("Cancel·la"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
+        juce::Component::SafePointer<MixPrioPanel> safe (this);
+        aw->enterModalState (true, juce::ModalCallbackFunction::create ([safe, aw] (int r)
+        {
+            // (sense tabuladors ni salts de línia: és com es desen)
+            const juce::String name = aw->getTextEditorContents ("nom").removeCharacters ("\t\r\n").trim();
+            if (r != 1 || name.isEmpty() || safe == nullptr) return;
+            const std::string n = name.toStdString();
+            if (mixer::recon::mixProfile (n) != nullptr)
+            {
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, U ("Desa el perfil"),
+                                                        U ("\"") + name + U ("\" és un perfil de fàbrica: posa-li un altre nom."));
+                return;
+            }
+            auto save = [safe, n]
+            {
+                if (safe == nullptr) return;
+                auto& ses = safe->ses;
+                auto v = ses.userProfiles();
+                const auto table = mixer::recon::withoutDefaults (ses.mixTargets());
+                bool found = false;
+                for (auto& [pn, m] : v) if (pn == n) { m = table; found = true; }
+                if (! found) v.push_back ({ n, table });
+                ses.setProfileBase (n, ses.eqStyle());               // (l'EQ, la del perfil d'on surt)
+                ses.setUserProfiles (v);
+                ses.useMixProfile (n);
+                safe->load (false);
+            };
+            if (! safe->ses.isUserProfile (n)) { save(); return; }
+            juce::AlertWindow::showAsync (juce::MessageBoxOptions::makeOptionsOkCancel (juce::MessageBoxIconType::QuestionIcon, U ("Desa el perfil"),
+                                              U ("Ja tens un perfil \"") + name + U ("\". El vols substituir?"), U ("Substitueix"), U ("Cancel·la")),
+                                          [save] (int k) { if (k == 1) save(); });
+        }), true);
+    }
+    // ESBORRA (un perfil teu): la taula d'ara no canvia; queda com a retocs del perfil per defecte
+    void askDelete()
+    {
+        const std::string n = ses.mixProfileName();
+        if (! ses.isUserProfile (n)) return;
+        juce::Component::SafePointer<MixPrioPanel> safe (this);
+        juce::AlertWindow::showAsync (juce::MessageBoxOptions::makeOptionsOkCancel (juce::MessageBoxIconType::QuestionIcon, U ("Esborra el perfil"),
+                                          U ("Esborrar el perfil \"") + S (n) + U ("\"? La taula d'ara no canvia."), U ("Esborra"), U ("Cancel·la")),
+                                      [safe, n] (int k)
+                                      {
+                                          if (k != 1 || safe == nullptr) return;
+                                          auto& ses = safe->ses;
+                                          auto v = ses.userProfiles();
+                                          v.erase (std::remove_if (v.begin(), v.end(), [&n] (const auto& p) { return p.first == n; }), v.end());
+                                          const auto table = ses.mixTargets();
+                                          ses.setUserProfiles (v);
+                                          ses.setProfileBase (n, {});
+                                          ses.settings->setValue ("mixProfile", juce::String());
+                                          ses.setMixTargets (table);
+                                          safe->load (false);
+                                      });
+    }
+
+    Session& ses;
+    bool loading = false;
+    std::vector<std::string> names;                  // (els del desplegable: l'id és la posició + 1)
+    juce::Label help, profTitle, desc, count;
+    juce::ComboBox profile;
+    juce::TextButton saveAs, del, reset, close;
+    juce::Viewport view;
+    juce::Component list;
+    std::vector<std::unique_ptr<Row>> rows;
+};
+void openMixPrioDialog (Session& s)
+{
+    auto* p = new MixPrioPanel (s);
+    p->setSize (600, 700);
+    juce::DialogWindow::LaunchOptions o;
+    o.content.setOwned (p);
+    o.dialogTitle = U ("Prioritats de la mescla");
+    o.dialogBackgroundColour = m32ui::panel;
+    o.escapeKeyTriggersCloseButton = true;
+    o.useNativeTitleBar = true;
+    o.resizable = true;
+    o.launchAsync();
+}
+
+// El desplegable de l'instrument (Reconeix les entrades: el NOM; Processa i mescla: l'INSTRUMENT): per famílies
+// (Bateria > Caixa...), amb l'instrument d'ara marcat. El text és el que s'hi ha de veure (el nom de la tira o
+// l'instrument). onPick: la clau triada ("": com ho sent, el classificador). canType: hi ha "Escriu el nom..." (s'hi
+// escriu al mateix lloc; onText, el nom escrit)
+class InstrumentBox : public juce::ComboBox
+{
+public:
+    std::string current;                               // l'instrument d'ara (surt marcat)
+    bool fixed = false;                                // triat a mà (si no, surt marcat "Com ho sent")
+    bool canType = false;
+    std::function<void (const std::string&)> onPick;
+    std::function<void (const juce::String&)> onText;
+    InstrumentBox()
+    {
+        setTextWhenNothingSelected (U ("tria..."));
+        onChange = [this] { if (onText) onText (getText().trim()); };     // (només l'escrit: els ítems no passen pel ComboBox)
+    }
+    void showPopup() override
+    {
+        juce::PopupMenu m;
+        m.addItem (1, U ("Com ho sent (el classificador)"), true, ! fixed);
+        m.addSeparator();
+        const auto& all = mixer::recon::sources();
+        for (auto f : mixer::recon::kFamilies)
+        {
+            juce::PopupMenu sub;
+            bool here = false;
+            for (size_t k = 0; k < all.size(); ++k)
+                if (all[k].fam == f)
+                {
+                    const bool on = fixed && current == all[k].key;
+                    sub.addItem (100 + (int) k, U (all[k].label), true, on);
+                    here |= on;
+                }
+            m.addSubMenu (U (mixer::recon::familyLabel (f)), sub, true, juce::Image(), here);
+        }
+        if (canType) { m.addSeparator(); m.addItem (2, U ("Escriu el nom...")); }
+        m.setLookAndFeel (&getLookAndFeel());
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMinimumWidth (getWidth()),
+                         [sp = juce::Component::SafePointer<InstrumentBox> (this)] (int r)
+                         {
+                             if (sp == nullptr) return;
+                             sp->hidePopup();
+                             if (r == 1) { if (sp->onPick) sp->onPick ({}); }
+                             else if (r == 2) { sp->setEditableText (true); sp->showEditor(); }
+                             else if (r >= 100 && sp->onPick) sp->onPick (mixer::recon::sources()[(size_t) (r - 100)].key);
+                         });
+    }
+    // (la finestra, de tant en tant) Acabat d'escriure: torna a ser un desplegable
+    void settle() { if (isTextEditable() && ! hasKeyboardFocus (true)) setEditableText (false); }
+    bool typing() const { return isTextEditable(); }
+};
+
+class ReconPanel : public juce::Component, private juce::Timer
+{
+public:
+    enum Mode { Names, Process };
+    // les opcions de cada finestra (Names: NOM, COLOR; Process: LO CUT, GATE, EQ, TRIM, COMP, FADER)
+    enum { OptName = 0, OptColour };
+    enum { OptLc = 0, OptGate, OptEq, OptTrim, OptComp, OptFader };
+
+    ReconPanel (Session& s, Mode m) : ses (s), mode (m)
+    {
+        ++openPanels;
+        help.setText (mode == Names
+                        ? U ("El motor escolta l'entrada de tots els canals. Feu sonar cada instrument (un per un o tota la banda) i "
+                             "marqueu a quins canals voleu posar el nom i el color de la família. Amb la banda sencera, cada micro "
+                             "sent també els altres: compten els moments en què el canal sona més fort. Si no l'encerta (o encara no "
+                             "sona), trieu l'instrument al desplegable del NOM (Bateria > Caixa...): val també per a Processa i "
+                             "mescla i els AUTO. Escriu el nom..., un nom vostre.")
+                        : U ("El motor escolta l'entrada de tots els canals (feu sonar la banda com sonarà). Per a cada canal: el "
+                             "LO CUT, el GATE (entre la sang i els cops), l'EQ de partida (talls on sobra i realços suaus), el TRIM "
+                             "(els pics al NIVELL), el COMP (el GAIN en deixa sortir els pics com hi entren) i el FADER de la "
+                             "mescla: cada instrument al seu volum (l'RMS dels últims 60 s o de tota l'escolta) respecte de la veu, "
+                             "el més alt a 0 dB. Si no se sap què és, "
+                             "receptes genèriques. MESCLA SENCERA: tot, a tots els canals que sonen."),
+                      juce::dontSendNotification);
+        help.setFont (font (11.0f));
+        help.setColour (juce::Label::textColourId, dimText);
+        help.setJustificationType (juce::Justification::topLeft);
+        addAndMakeVisible (help);
+        if (mode == Process)
+        {
+            targetTitle.setText (U ("NIVELL (pics quan sona fort):"), juce::dontSendNotification);
+            targetTitle.setFont (font (11.0f, true));
+            targetTitle.setColour (juce::Label::textColourId, text);
+            targetTitle.setJustificationType (juce::Justification::centredRight);
+            addAndMakeVisible (targetTitle);
+            for (int db = -24; db <= -6; db += 2) target.addItem (juce::String (db) + U (" dBFS de pic"), 100 + db);
+            target.setSelectedId (100 + juce::jlimit (-24, -6, ses.settings->getIntValue ("reconPeak", -12)), juce::dontSendNotification);
+            target.setTooltip (U ("On han d'arribar els pics de cada canal als moments forts: el TRIM els hi porta, i el GAIN del compressor els en deixa sortir igual"));
+            target.onChange = [this] { ses.settings->setValue ("reconPeak", target.getSelectedId() - 100); refresh(); };
+            addAndMakeVisible (target);
+            prio.setButtonText (U ("PRIORITATS..."));                       // (refresh hi posa el perfil)
+            prio.setTooltip (U ("On va cada instrument a la mescla respecte de la veu (la taula dels FADERS): es pot canviar"));
+            prio.onClick = [this] { openMixPrioDialog (ses); };
+            addAndMakeVisible (prio);
+        }
         go.onClick = [this]
         {
             ses.setListening (! ses.listening());
@@ -3750,18 +4156,38 @@ public:
         applyTitle.setFont (font (11.0f, true));
         applyTitle.setColour (juce::Label::textColourId, text);
         addAndMakeVisible (applyTitle);
-        const char* keys[kOpts] = { "reconName", "reconColour", "reconLc", "reconEq", "reconTrim", "reconComp" };
-        const char* labels[kOpts] = { "NOM", "COLOR", "LO CUT", "EQ", "TRIM", "COMP" };
-        for (int k = 0; k < kOpts; ++k)
+        static const char* nameKeys[] = { "reconName", "reconColour" };
+        static const char* nameLabels[] = { "NOM", "COLOR" };
+        static const char* procKeys[] = { "reconLc", "reconGate", "reconEq", "reconTrim", "reconComp", "reconFader" };
+        static const char* procLabels[] = { "LO CUT", "GATE", "EQ", "TRIM", "COMP", "FADER" };
+        nOpts = mode == Names ? 2 : 6;
+        keys = mode == Names ? nameKeys : procKeys;
+        for (int k = 0; k < nOpts; ++k)
         {
-            opt[k].setButtonText (U (labels[k]));
+            opt[k].setButtonText (U ((mode == Names ? nameLabels : procLabels)[k]));
             opt[k].setToggleState (ses.settings->getBoolValue (keys[k], true), juce::dontSendNotification);
-            opt[k].onClick = [this, k, keys] { ses.settings->setValue (keys[k], opt[k].getToggleState()); refresh(); };
+            opt[k].onClick = [this, k] { ses.settings->setValue (keys[k], opt[k].getToggleState()); refresh(); };
             addAndMakeVisible (opt[k]);
         }
         apply.setColour (juce::TextButton::buttonColourId, wingAccent.withAlpha (0.6f));
         apply.onClick = [this] { applyMarked(); };
         addAndMakeVisible (apply);
+        if (mode == Process)
+        {
+            whole.setButtonText (U ("MESCLA SENCERA"));
+            whole.setColour (juce::TextButton::buttonColourId, wingAccent.withAlpha (0.85f));
+            whole.setTooltip (U ("Tot (LO CUT, GATE, EQ, TRIM, COMP i FADER) a tots els canals que sonen. Es pot desfer."));
+            whole.onClick = [this] { wholeMix(); };
+            addAndMakeVisible (whole);
+            mixWin.addItem (U ("amb els últims 60 s"), 1);
+            mixWin.addItem (U ("amb tota l'escolta"), 2);
+            mixWin.setSelectedId (ses.settings->getBoolValue ("reconMixAll", false) ? 2 : 1, juce::dontSendNotification);
+            mixWin.setTooltip (U ("El volum de cada canal per als FADERS: la mitjana RMS (ponderada K) dels moments en què sona fort, "
+                                  "dels últims 60 s o de tota l'escolta (com a molt, els últims 5 minuts). Si es toca el TRIM o la fase "
+                                  "d'un canal, el seu torna a començar."));
+            mixWin.onChange = [this] { ses.settings->setValue ("reconMixAll", mixWin.getSelectedId() == 2); refresh(); };
+            addAndMakeVisible (mixWin);
+        }
         close.setButtonText (U ("TANCA"));
         close.onClick = [this] { if (auto* dw = findParentComponentOfClass<juce::DialogWindow>()) dw->exitModalState (0); };
         addAndMakeVisible (close);
@@ -3771,7 +4197,7 @@ public:
         refresh();
         startTimerHz (4);
     }
-    ~ReconPanel() override { if (ses.listening()) ses.setListening (false); }
+    ~ReconPanel() override { if (--openPanels == 0 && ses.listening()) ses.setListening (false); }
 
     void paint (juce::Graphics& g) override
     {
@@ -3782,30 +4208,45 @@ public:
         auto h = head;
         h.removeFromLeft (Row::kCheck);
         g.drawText (U ("CANAL"), h.removeFromLeft (Row::kChan), juce::Justification::centredLeft);
-        g.drawText (U ("QUÈ SENT"), h.removeFromLeft (Row::kHeard), juce::Justification::centredLeft);
-        g.drawText (U ("NOM"), h.removeFromLeft (Row::kName), juce::Justification::centredLeft);
-        g.drawText (U ("COLOR · LO CUT"), h.removeFromLeft (Row::kColour), juce::Justification::centredLeft);
+        if (mode == Names)
+        {
+            g.drawText (U ("QUÈ SENT"), h.removeFromLeft (Row::kHeard), juce::Justification::centredLeft);
+            g.drawText (U ("NOM"), h.removeFromLeft (Row::kName), juce::Justification::centredLeft);
+            g.drawText (U ("COLOR"), h, juce::Justification::centredLeft);
+            return;
+        }
+        g.drawText (U ("INSTRUMENT"), h.removeFromLeft (Row::kInst), juce::Justification::centredLeft);
+        g.drawText (U ("LO CUT"), h.removeFromLeft (Row::kLc), juce::Justification::centredLeft);
+        g.drawText (U ("GATE"), h.removeFromLeft (Row::kGate), juce::Justification::centredLeft);
         g.drawText (U ("EQ DE PARTIDA"), h.removeFromLeft (Row::kEq), juce::Justification::centredLeft);
-        g.drawText (U ("TRIM · COMP · GAIN"), h, juce::Justification::centredLeft);
+        g.drawText (U ("TRIM · COMP · GAIN"), h.removeFromLeft (Row::kComp), juce::Justification::centredLeft);
+        g.drawText (U ("FADER"), h, juce::Justification::centredLeft);
     }
     void resized() override
     {
         auto a = getLocalBounds().reduced (12, 10);
-        help.setBounds (a.removeFromTop (44));
+        help.setBounds (a.removeFromTop (mode == Names ? 58 : 44));
         a.removeFromTop (4);
         auto top = a.removeFromTop (30);
         go.setBounds (top.removeFromLeft (150).reduced (0, 2));
         top.removeFromLeft (10);
-        target.setBounds (top.removeFromRight (170).reduced (0, 3));
-        targetTitle.setBounds (top.removeFromRight (190));
+        if (mode == Process)
+        {
+            target.setBounds (top.removeFromRight (170).reduced (0, 3));
+            targetTitle.setBounds (top.removeFromRight (190));
+            top.removeFromRight (12);
+            prio.setBounds (top.removeFromRight (230).reduced (0, 2));
+        }
         status.setBounds (top);
         a.removeFromTop (8);
         auto bottom = a.removeFromBottom (30);
         close.setBounds (bottom.removeFromRight (100).reduced (0, 2));
         bottom.removeFromRight (8);
-        apply.setBounds (bottom.removeFromRight (150).reduced (0, 2));
+        apply.setBounds (bottom.removeFromRight (130).reduced (0, 2));
+        if (mode == Process) { bottom.removeFromRight (8); whole.setBounds (bottom.removeFromRight (150).reduced (0, 2)); }
         applyTitle.setBounds (bottom.removeFromLeft (52));
-        for (auto& o : opt) o.setBounds (bottom.removeFromLeft (o.getButtonText().length() > 3 ? 84 : 62));
+        for (int k = 0; k < nOpts; ++k) opt[k].setBounds (bottom.removeFromLeft (opt[k].getButtonText().length() > 3 ? 84 : 62));
+        if (mode == Process) mixWin.setBounds (bottom.removeFromLeft (std::min (bottom.getWidth(), 165)).reduced (0, 3));
         a.removeFromBottom (4);
         note.setBounds (a.removeFromBottom (18));
         a.removeFromBottom (4);
@@ -3813,40 +4254,50 @@ public:
         view.setBounds (a);
         layoutRows();
     }
+    static juce::Point<int> idealSize (Mode m) { return m == Names ? juce::Point<int> (740, 620) : juce::Point<int> (1175, 600); }
 
 private:
     // Una fila: un canal
     struct Row : public juce::Component, public juce::SettableTooltipClient
     {
-        static constexpr int kH = 30, kCheck = 28, kChan = 130, kHeard = 210, kName = 150, kColour = 110, kEq = 160;
+        static constexpr int kH = 30, kCheck = 28, kChan = 130;
+        static constexpr int kHeard = 210, kName = 170;                                  // (Names)
+        static constexpr int kInst = 165, kLc = 60, kGate = 112, kEq = 140, kComp = 270; // (Process; i el FADER)
+        Mode mode = Names;
         int id = 0;
         Session::Heard heard;
         juce::ToggleButton check;
-        juce::TextEditor name;
+        InstrumentBox name;                            // Names: el nom (desplegable o escrit); Process: l'instrument
         bool checkTouched = false, nameTouched = false;
+        // l'instrument que s'acaba de triar, fins que el motor ho diu (si no hi ha motor que reconegui, es queda aquí)
+        bool hasPending = false;
+        std::string pending;
+        std::string key() const { return hasPending ? pending : heard.key; }
+        bool fixed() const { return hasPending ? ! pending.empty() : heard.fixed(); }
         const mixer::recon::Source* src = nullptr;
+        int lcHz = 0;                                  // el LO CUT de partida (el de l'estil: el motor; si no, aquí)
         juce::String chan, input;
         mixer::recon::CompApply comp;                  // el que posaria el COMP (amb el NIVELL i el TRIM d'ara)
+        float gateThr = 0.0f;                          // el llindar del GATE (amb el TRIM que s'hi posa)
+        bool hasFader = false;
+        double fader = 0.0, faderNow = 0.0;            // el fader de la mescla, i el d'ara
 
         Row()
         {
             check.onClick = [this] { checkTouched = true; };
             addAndMakeVisible (check);
-            name.setFont (font (12.0f, true));
-            name.setColour (juce::TextEditor::backgroundColourId, m32ui::bg);
-            name.setColour (juce::TextEditor::textColourId, text);
-            name.setColour (juce::TextEditor::outlineColourId, m32ui::panelEdge);
-            name.setIndents (6, 5);
-            name.onTextChange = [this] { nameTouched = true; };
-            addAndMakeVisible (name);
+            name.onText = [this] (const juce::String& t) { nameTouched = t.isNotEmpty(); };
+            addChildComponent (name);
         }
         void resized() override
         {
             auto r = getLocalBounds();
             check.setBounds (r.removeFromLeft (kCheck));
-            r.removeFromLeft (kChan + kHeard);
-            name.setBounds (r.removeFromLeft (kName - 8).reduced (0, 3));
+            r.removeFromLeft (kChan);
+            if (mode == Names) { r.removeFromLeft (kHeard); name.setBounds (r.removeFromLeft (kName - 8).reduced (0, 3)); }
+            else name.setBounds (r.removeFromLeft (kInst).withTrimmedLeft (12).withTrimmedRight (8).reduced (0, 3));
         }
+        static juce::String sg (float v) { return (v > 0 ? "+" : "") + juce::String (v, std::fmod (std::abs (v), 1.0f) < 0.01f ? 0 : 1); }
         void paint (juce::Graphics& g) override
         {
             auto r = getLocalBounds();
@@ -3859,14 +4310,18 @@ private:
             g.drawText (chan, c.removeFromLeft (80), juce::Justification::centredLeft, true);
             g.setColour (dimText); g.setFont (font (10.0f));
             g.drawText (input, c, juce::Justification::centredLeft, true);
-            // el que sent: l'instrument i la confiança, i una barra amb el nivell més alt
+            if (mode == Names) paintNames (g, r); else paintProcess (g, r);
+        }
+        // què sent (l'instrument i la confiança, i una barra amb el nivell més alt), el nom (l'editor) i el color
+        void paintNames (juce::Graphics& g, juce::Rectangle<int> r)
+        {
             auto hd = r.removeFromLeft (kHeard).reduced (0, 2);
             if (src != nullptr)
             {
                 g.setColour (text); g.setFont (font (12.0f));
                 g.drawText (U (src->label), hd.removeFromLeft (122), juce::Justification::centredLeft, true);
-                g.setColour (dimText); g.setFont (font (11.0f));
-                g.drawText (juce::String (heard.conf) + " %", hd.removeFromLeft (40), juce::Justification::centredLeft);
+                g.setColour (fixed() ? wingAccent : dimText); g.setFont (font (11.0f, fixed()));
+                g.drawText (fixed() ? U ("triat") : juce::String (heard.conf) + " %", hd.removeFromLeft (40), juce::Justification::centredLeft);
             }
             else
             {
@@ -3878,20 +4333,47 @@ private:
             g.setColour (m32ui::bg); g.fillRect (bar);
             const float lvl = juce::jlimit (0.0f, 1.0f, (float) (heard.db + 60) / 60.0f);
             g.setColour (m32ui::meterOk.withAlpha (0.8f)); g.fillRect (bar.withWidth (bar.getWidth() * lvl));
-            // la proposta: el color i el LO CUT
             r.removeFromLeft (kName);
             if (src == nullptr) return;
-            auto cl = r.removeFromLeft (kColour);
+            auto cl = r.removeFromLeft (110);
             const auto col = juce::Colour::fromString (juce::String ("ff") + mixer::recon::familyColour (src->fam));
             g.setColour (col); g.fillRoundedRectangle (cl.removeFromLeft (22).reduced (2, 7).toFloat(), 3.0f);
             cl.removeFromLeft (8);
             g.setColour (text); g.setFont (font (11.0f));
-            g.drawText (U ("LC ") + juce::String (src->lc) + " Hz", cl, juce::Justification::centredLeft);
-            // el TRIM (el canvi) i el COMP: el llindar, la ràtio i el GAIN
-            auto ca = r.withTrimmedLeft (kEq).reduced (0, 2);
+            g.drawText (U (mixer::recon::familyLabel (src->fam)), cl, juce::Justification::centredLeft, true);
+        }
+        // l'instrument, el LO CUT, el GATE, l'EQ, el TRIM i el COMP, i el FADER
+        void paintProcess (juce::Graphics& g, juce::Rectangle<int> r)
+        {
+            auto in = r.removeFromLeft (kInst).reduced (0, 2);
+            if (heard.secs <= 0)
+            {
+                g.setColour (dimText); g.setFont (font (11.0f));
+                g.drawText (U ("— no sona"), in, juce::Justification::centredLeft);
+                return;
+            }
+            if (src != nullptr)                        // (l'instrument: el desplegable, al costat)
+            {
+                const auto col = juce::Colour::fromString (juce::String ("ff") + mixer::recon::familyColour (src->fam));
+                g.setColour (col); g.fillRoundedRectangle (in.removeFromLeft (6).reduced (0, 6).toFloat(), 2.0f);
+            }
+            g.setFont (font (11.0f));
+            auto lc = r.removeFromLeft (kLc);
+            g.setColour (src != nullptr ? text : dimText);
+            g.drawText (src != nullptr && lcHz > 0 ? juce::String (lcHz) + " Hz" : U ("—"), lc, juce::Justification::centredLeft);
+            auto ga = r.removeFromLeft (kGate);
+            if (heard.gate.ok)
+            {
+                g.setColour (heard.gate.tight ? m32ui::meterHot : text);
+                g.drawText ((heard.gate.ratio == "GATE" ? U ("porta ") : juce::String (heard.gate.ratio) + " ") + juce::String (gateThr, 0) + " dB",
+                            ga, juce::Justification::centredLeft, true);
+            }
+            // l'EQ de partida: la corba (20 Hz - 20 kHz, ±8 dB)
+            auto ea = r.removeFromLeft (kEq).reduced (0, 3).withTrimmedRight (8).toFloat();
+            auto ca = r.removeFromLeft (kComp).reduced (0, 2);
+            auto fa = r.reduced (0, 2);
             if (heard.comp.ok)
             {
-                auto sg = [] (float v) { return (v > 0 ? "+" : "") + juce::String (v, std::fmod (std::abs (v), 1.0f) < 0.01f ? 0 : 1); };
                 juce::AttributedString t;
                 t.append (U ("TRIM ") + sg (comp.trimAdd) + U (" · "), font (11.0f, true), std::abs (comp.trimAdd) >= 0.5f ? m32ui::meterHot : dimText);
                 t.append (juce::String (comp.thr, 0) + U (" dB · ") + juce::String (heard.comp.ratio, 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + U (":1 · GAIN ") + sg (comp.gain),
@@ -3899,10 +4381,19 @@ private:
                 if (std::abs (comp.miss) >= 0.5f) t.append (U (" · ") + (comp.miss > 0 ? U ("falten ") : U ("sobren ")) + juce::String (std::abs (comp.miss), 0) + " dB", font (11.0f, true), m32ui::meterClip);
                 t.setJustification (juce::Justification::centredLeft);
                 t.setWordWrap (juce::AttributedString::none);
+                juce::Graphics::ScopedSaveState keep (g);
+                g.reduceClipRegion (ca.withTrimmedRight (6));
                 t.draw (g, ca.toFloat());
             }
-            // l'EQ de partida: la corba (20 Hz - 20 kHz, ±6 dB: els moviments no hi passen)
-            auto ea = r.removeFromLeft (kEq).reduced (0, 3).withTrimmedRight (8).toFloat();
+            if (hasFader)
+            {
+                juce::AttributedString t;
+                t.append (juce::String (fader, 1) + " dB", font (12.0f, true), text);
+                t.append (U ("  (ara ") + juce::String (faderNow, 1) + ")", font (10.0f), dimText);
+                t.setJustification (juce::Justification::centredLeft);
+                t.setWordWrap (juce::AttributedString::none);
+                t.draw (g, fa.toFloat());
+            }
             g.setColour (m32ui::graphBg); g.fillRoundedRectangle (ea, 3.0f);
             g.setColour (m32ui::grid); g.drawHorizontalLine ((int) ea.getCentreY(), ea.getX(), ea.getRight());
             if (heard.eq.empty()) { g.setColour (dimText); g.setFont (font (10.0f)); g.drawText (U ("plana"), ea, juce::Justification::centred); return; }
@@ -3916,7 +4407,7 @@ private:
                 const double f = 20.0 * std::pow (1000.0, (double) i / steps);
                 double db = 0.0;
                 for (const auto& [x, n] : sos) db += mixer::pq::magDb (x.data(), n, f, fs);
-                const float y = ea.getCentreY() - (float) juce::jlimit (-6.0, 6.0, db) / 6.0f * (ea.getHeight() * 0.5f - 1.0f);
+                const float y = ea.getCentreY() - (float) juce::jlimit (-8.0, 8.0, db) / 8.0f * (ea.getHeight() * 0.5f - 1.0f);
                 const float xx = ea.getX() + (float) i;
                 if (i == 0) p.startNewSubPath (xx, y); else p.lineTo (xx, y);
             }
@@ -3937,8 +4428,27 @@ private:
         list.setSize (view.getWidth() - view.getScrollBarThickness(), (int) rows.size() * Row::kH);
         for (size_t k = 0; k < rows.size(); ++k) rows[k]->setBounds (0, (int) k * Row::kH, list.getWidth(), Row::kH);
     }
+    bool on (int k) const { return opt[k].getToggleState(); }
+    // què es pot aplicar a una fila: el nom i el color, si se sap què és (o s'hi ha escrit un nom: només el nom); el so i
+    // la mescla, si sona
+    bool usable (const Row& r) const
+    {
+        if (mode == Names) return r.src != nullptr || (r.nameTouched && r.name.getText().trim().isNotEmpty());
+        return r.heard.secs > 0 && (r.heard.comp.ok || r.heard.gate.ok || ! r.heard.eq.empty());
+    }
+    // S'ha triat un instrument al desplegable: el motor el dona per bo (a les dues finestres i als AUTO); el nom torna a
+    // seguir l'instrument
+    void pick (Row& r, const std::string& key)
+    {
+        r.hasPending = true; r.pending = key;
+        r.nameTouched = false;
+        ses.setInstrument (r.id, key);
+        refresh();
+    }
     void refresh()
     {
+        ses.syncEqStyle();                                  // (l'EQ i el LO CUT de partida, amb l'estil del nostre perfil)
+        const std::string style = ses.eqStyle();
         // els canals d'ara (si n'hi ha de nous o se n'han esborrat, les files es refan; les que hi eren es queden)
         const auto ids = channels();
         std::vector<int> had;
@@ -3951,7 +4461,9 @@ private:
             for (int id : ids)
             {
                 auto r = old.count (id) ? std::move (old[id]) : std::make_unique<Row>();
-                r->id = id;
+                r->id = id; r->mode = mode;
+                r->name.canType = mode == Names;
+                r->name.onPick = [this, raw = r.get()] (const std::string& k) { pick (*raw, k); };
                 list.addAndMakeVisible (*r);
                 rows.push_back (std::move (r));
             }
@@ -3962,7 +4474,11 @@ private:
         for (auto& r : rows)
         {
             r->heard = ses.heard (r->id);
-            r->src = mixer::recon::source (r->heard.key);
+            if (r->hasPending && (r->pending.empty() ? ! r->heard.fixed() : r->heard.fixed() && r->heard.key == r->pending)) r->hasPending = false;
+            r->src = mixer::recon::source (r->key());
+            r->lcHz = ! r->hasPending && r->heard.lc > 0 ? r->heard.lc : mixer::recon::lcFor (r->key(), style);
+            r->name.current = r->key(); r->name.fixed = r->fixed();
+            r->name.settle();
             names.push_back (r->src != nullptr ? r->src->name : "");
             r->chan = S (ses.model.name (r->id));
             const int l = (int) ses.model.getNum (r->id, "in/l", -1), rr = (int) ses.model.getNum (r->id, "in/r", -1);
@@ -3973,89 +4489,169 @@ private:
         for (size_t k = 0; k < rows.size(); ++k)
         {
             Row& r = *rows[k];
-            const bool has = r.src != nullptr;
-            found += has ? 1 : 0;
-            if (! r.nameTouched) { r.name.setText (S (names[k]), false); r.nameTouched = false; }
-            r.name.setVisible (has);
+            const bool has = usable (r);
+            found += r.src != nullptr ? 1 : 0;
+            if (mode == Names)
+            {
+                if (! r.nameTouched && ! r.name.typing()) r.name.setText (S (names[k]), juce::dontSendNotification);
+                r.name.setVisible (true);                  // (sempre: s'hi pot triar l'instrument encara que no soni)
+            }
+            else
+            {
+                r.name.setText (r.src != nullptr ? U (r.src->label) : r.heard.top.empty() ? U ("escoltant...") : U ("no ho sé (genèric)"), juce::dontSendNotification);
+                r.name.setVisible (r.heard.secs > 0);
+            }
             r.check.setEnabled (has);
             if (! r.checkTouched || ! has) r.check.setToggleState (has, juce::dontSendNotification);
             marked += has && r.check.getToggleState() ? 1 : 0;
             juce::String tip;
-            if (! r.heard.top.empty()) tip << U ("El classificador: ") << S (r.heard.top) << (r.heard.why == "espectre" ? U ("  ·  la peça de la bateria, per l'espectre") : juce::String());
-            if (has) tip << (tip.isEmpty() ? "" : "\n") << U ("EQ de partida: ") << (r.heard.eq.empty() ? U ("plana (no hi ha res a tocar)") : eqText (r.heard.eq));
+            if (r.fixed()) tip << U ("L'instrument s'ha triat a mà (al desplegable, Com ho sent ho torna a deixar al classificador).");
+            if (! r.heard.top.empty()) tip << (tip.isEmpty() ? "" : "\n") << U ("El classificador: ") << S (r.heard.top) << (r.heard.why == "espectre" ? U ("  ·  la peça de la bateria, per l'espectre") : juce::String());
             r.comp = {};
-            if (has && r.heard.comp.ok)
+            r.gateThr = r.heard.gate.thr;
+            if (mode == Process && has)
             {
-                const auto& p = r.heard.comp;
-                r.comp = mixer::recon::compApply (p, (float) targetDb(), (float) ses.model.getNum (r.id, "trim", 0), opt[4].getToggleState());
-                tip << "\n" << U ("TRIM: els pics dels moments forts són a ") << juce::String (p.peak, 1) << U (" dBFS; ");
-                if (! opt[4].getToggleState()) tip << U ("el TRIM no es toca (desmarcat).");
-                else if (std::abs (r.comp.trimAdd) < 0.5f) tip << U ("ja són al NIVELL.");
-                else tip << U ("el TRIM passa a ") << juce::String (r.comp.trim, 1) << U (" dB (") << (r.comp.trimAdd > 0 ? "+" : "") << juce::String (r.comp.trimAdd, 1)
-                         << U (") i els deixa a ") << juce::String (targetDb()) << " dBFS.";
-                if (std::abs (r.comp.miss) >= 0.5f)
-                    tip << U (" El TRIM no hi arriba: ") << (r.comp.miss > 0 ? U ("falten ") : U ("sobren ")) << juce::String (std::abs (r.comp.miss), 1) << U (" dB (cal tocar el previ).");
-                tip << "\n" << U ("COMP: llindar ") << juce::String (r.comp.thr, 1) << U (" dBFS, ") << juce::String (p.ratio, 1) << U (":1, atac ")
-                    << juce::String (p.att, 0) << U (" ms, alliberament ") << juce::String (p.rel, 0) << U (" ms, knee ") << juce::String (p.knee, 0)
-                    << U (": en treu uns ") << juce::String (p.gr, 1) << U (" dB quan sona fort, i el GAIN ") << (r.comp.gain > 0 ? "+" : "")
-                    << juce::String (r.comp.gain, 1) << U (" dB en deixa sortir els pics com hi entren (també el que hi treuen el LO CUT i l'EQ).");
+                if (r.src == nullptr) tip << (tip.isEmpty() ? "" : "\n") << U ("No se sap què és: les receptes genèriques, sense LO CUT.");
+                if (r.src != nullptr && r.lcHz > 0) tip << (tip.isEmpty() ? "" : "\n") << U ("LO CUT: ") << juce::String (r.lcHz) << U (" Hz (") << U (r.src->label) << U (", ") << S (style) << ")";
+                tip << (tip.isEmpty() ? "" : "\n") << U ("EQ de partida (") << S (style) << U ("): ") << (r.heard.eq.empty() ? U ("plana (no hi ha res a tocar)") : eqText (r.heard.eq));
+                if (r.heard.comp.ok)
+                {
+                    const auto& p = r.heard.comp;
+                    r.comp = mixer::recon::compApply (p, (float) targetDb(), (float) ses.model.getNum (r.id, "trim", 0), on (OptTrim));
+                    tip << "\n" << U ("TRIM: els pics dels moments forts són a ") << juce::String (p.peak, 1) << U (" dBFS; ");
+                    if (! on (OptTrim)) tip << U ("el TRIM no es toca (desmarcat).");
+                    else if (std::abs (r.comp.trimAdd) < 0.5f) tip << U ("ja són al NIVELL.");
+                    else tip << U ("el TRIM passa a ") << juce::String (r.comp.trim, 1) << U (" dB (") << (r.comp.trimAdd > 0 ? "+" : "") << juce::String (r.comp.trimAdd, 1)
+                             << U (") i els deixa a ") << juce::String (targetDb()) << " dBFS.";
+                    if (std::abs (r.comp.miss) >= 0.5f)
+                        tip << U (" El TRIM no hi arriba: ") << (r.comp.miss > 0 ? U ("falten ") : U ("sobren ")) << juce::String (std::abs (r.comp.miss), 1) << U (" dB (cal tocar el previ).");
+                    tip << "\n" << U ("COMP: llindar ") << juce::String (r.comp.thr, 1) << U (" dBFS, ") << juce::String (p.ratio, 1) << U (":1, atac ")
+                        << juce::String (p.att, 0) << U (" ms, alliberament ") << juce::String (p.rel, 0) << U (" ms, knee ") << juce::String (p.knee, 0)
+                        << U (": en treu uns ") << juce::String (p.gr, 1) << U (" dB quan sona fort, i el GAIN ") << (r.comp.gain > 0 ? "+" : "")
+                        << juce::String (r.comp.gain, 1) << U (" dB en deixa sortir els pics com hi entren (també el que hi treuen el LO CUT i l'EQ).");
+                }
+                if (r.heard.gate.ok)
+                {
+                    const auto& gp = r.heard.gate;
+                    r.gateThr = juce::jlimit (-80.0f, 0.0f, gp.thr + r.comp.trimAdd);
+                    tip << "\n" << U ("GATE: ") << (gp.ratio == "GATE" ? U ("porta") : U ("expansor ") + juce::String (gp.ratio)) << U (", RANGE ")
+                        << juce::String (gp.range, 0) << U (" dB, llindar ") << juce::String (r.gateThr, 1) << U (" dB (els cops a ") << juce::String (gp.hits + r.comp.trimAdd, 0)
+                        << (gp.bleed > -119.0f ? U (", la sang a ") + juce::String (gp.bleed + r.comp.trimAdd, 0) : U (", sense prou moments fluixos per mesurar la sang")) << ")"
+                        << (gp.tight ? U (": poca distància entre la sang i els cops") : juce::String()) << ".";
+                }
             }
             r.setTooltip (tip);
-            r.repaint();
         }
-        const bool on = ses.listening();
+        // la mescla: els faders dels que es marquen (el volum que tindran, ponderat K, i on ha d'anar cada instrument)
+        if (mode == Process)
+        {
+            const auto custom = ses.mixTargets();                          // (les prioritats: Prioritats de la mescla)
+            prio.setButtonText (U ("PRIORITATS: ") + S (ses.mixProfileName()) + (ses.mixProfileTouched() ? U (" *") : juce::String()));
+            std::vector<std::pair<double, double>> lt;
+            std::vector<Row*> who;
+            for (auto& r : rows)
+            {
+                r->hasFader = false;
+                r->faderNow = ses.model.getNum (r->id, "fdr", 0);
+                if (! usable (*r) || ! r->check.getToggleState() || ! r->heard.comp.ok) continue;
+                lt.push_back ({ mixer::recon::mixLevel (r->heard.comp, r->heard.kw, r->comp.trimAdd, on (OptLc) || on (OptEq), on (OptComp), mixAll()),
+                                mixer::recon::mixTarget (r->heard.key, custom) });
+                who.push_back (r.get());
+            }
+            const auto f = mixer::recon::mixFaders (lt);
+            for (size_t k = 0; k < who.size(); ++k)
+            {
+                Row& r = *who[k];
+                r.hasFader = true; r.fader = f[k];
+                r.setTooltip (r.getTooltip() + "\n" + U ("FADER: ") + juce::String (r.fader, 1) + U (" dB (ara ") + juce::String (r.faderNow, 1)
+                              + U ("): el volum que tindrà (la mitjana RMS dels moments forts ") + (mixAll() ? U ("de tota l'escolta") : U ("dels últims 60 s"))
+                              + U ("), ponderat K, a ") + juce::String (lt[k].second, 1)
+                              + U (" dB de la veu (PRIORITATS...); el canal que n'ha de pujar més, a 0 dB. Compten els canals marcats."));
+            }
+        }
+        for (auto& r : rows) r->repaint();
+        const bool listen = ses.listening();
         const int sec = ses.listenSecs();
-        go.setButtonText (on ? U ("■ PARA") : U ("● ESCOLTA"));
-        go.setColour (juce::TextButton::buttonColourId, on ? juce::Colour (0xffd23a32) : m32ui::panel.brighter (0.15f));
-        go.setEnabled (ses.connected() && (on || ses.canListen()));
+        go.setButtonText (listen ? U ("■ PARA") : U ("● ESCOLTA"));
+        go.setColour (juce::TextButton::buttonColourId, listen ? juce::Colour (0xffd23a32) : m32ui::panel.brighter (0.15f));
+        go.setEnabled (ses.connected() && (listen || ses.canListen()));
         juce::String t;
         if (ses.connected() && ! ses.canListen()) t = U ("Aquest motor no pot reconèixer els sons (cal un Mac amb macOS 12 o més).");
         else
         {
-            if (on) t << U ("Escoltant ") << juce::String (sec / 60) << ":" << juce::String (sec % 60).paddedLeft ('0', 2) << U ("  ·  ");
+            if (listen) t << U ("Escoltant ") << juce::String (sec / 60) << ":" << juce::String (sec % 60).paddedLeft ('0', 2) << U ("  ·  ");
             else if (found == 0) t << U ("Aturat  ·  ");
             t << found << U (" de ") << (int) rows.size() << ((int) rows.size() == 1 ? U (" canal reconegut") : U (" canals reconeguts"));
         }
         status.setText (t, juce::dontSendNotification);
         bool any = false;
-        for (auto& o : opt) any |= o.getToggleState();
+        for (int k = 0; k < nOpts; ++k) any |= on (k);
         apply.setButtonText (U ("APLICA (") + juce::String (marked) + ")");
         apply.setEnabled (marked > 0 && any);
+        if (mode == Process)
+        {
+            int sounding = 0;
+            for (auto& r : rows) sounding += usable (*r) ? 1 : 0;
+            whole.setEnabled (sounding > 0);
+        }
+    }
+    // MESCLA SENCERA: totes les opcions i tots els canals que sonen
+    void wholeMix()
+    {
+        for (int k = 0; k < nOpts; ++k) { opt[k].setToggleState (true, juce::dontSendNotification); ses.settings->setValue (keys[k], true); }
+        for (auto& r : rows) { r->checkTouched = false; r->check.setToggleState (usable (*r), juce::dontSendNotification); }
+        refresh();
+        applyMarked();
     }
     void applyMarked()
     {
-        const bool doName = opt[0].getToggleState(), doColour = opt[1].getToggleState(), doLc = opt[2].getToggleState(), doEq = opt[3].getToggleState(),
-                   doTrim = opt[4].getToggleState(), doComp = opt[5].getToggleState();
+        auto& m = ses.model;
         int n = 0;
         for (auto& r : rows)
         {
-            if (r->src == nullptr || ! r->check.getToggleState()) continue;
-            if (doName && r->name.getText().trim().isNotEmpty()) ses.model.setText (r->id, "name", r->name.getText().trim().toStdString());
-            if (doColour) ses.model.setColour (r->id, mixer::recon::familyColour (r->src->fam));
-            if (doLc) { ses.model.setFlagAlone (r->id, "lc/on", true); ses.model.setNumAlone (r->id, "lc/f", r->src->lc); }
-            if (doEq && ! r->heard.eq.empty())                              // (substitueix les bandes que hi havia)
+            if (! usable (*r) || ! r->check.getToggleState()) continue;
+            const int id = r->id;
+            if (mode == Names)
             {
-                while (ses.model.eqBandCount (r->id) > 0) ses.model.removeEqBand (r->id, ses.model.eqBandCount (r->id) - 1);
-                for (const auto& b : r->heard.eq) ses.model.addEqBand (r->id, b.shape, b.f, b.g, b.q, b.slope);
-                ses.model.setFlagAlone (r->id, "eq/on", true);
+                if (on (OptName) && r->name.getText().trim().isNotEmpty()) m.setText (id, "name", r->name.getText().trim().toStdString());
+                if (on (OptColour) && r->src != nullptr) m.setColour (id, mixer::recon::familyColour (r->src->fam));
             }
-            if (doTrim && r->heard.comp.ok && std::abs (r->comp.trimAdd) >= 0.5f) ses.model.setNumAlone (r->id, "trim", r->comp.trim);
-            if (doComp && r->heard.comp.ok)                                 // (el compressor de la WING, amb la recepta)
+            else
             {
-                const auto& p = r->heard.comp;
-                auto& m = ses.model;
-                if (m.getText (r->id, "dyn/mdl") != "COMP") m.dynModelOne (r->id, "dyn", "COMP");
-                m.setNumAlone (r->id, "dyn/thr", r->comp.thr);
-                m.setNumAlone (r->id, "dyn/ratio", p.ratio);
-                m.setNumAlone (r->id, "dyn/knee", p.knee);
-                m.setNumAlone (r->id, "dyn/att", p.att);
-                m.setNumAlone (r->id, "dyn/rel", p.rel);
-                m.setNumAlone (r->id, "dyn/gain", r->comp.gain);
-                m.setNumAlone (r->id, "dyn/mix", 100);
-                m.setTextAlone (r->id, "dyn/det", "RMS");
-                m.setTextAlone (r->id, "dyn/env", "LOG");
-                m.setFlagAlone (r->id, "dyn/auto", false);
-                m.setFlagAlone (r->id, "dyn/on", true);
+                const auto& h = r->heard;
+                if (on (OptLc) && r->src != nullptr && r->lcHz > 0) { m.setFlagAlone (id, "lc/on", true); m.setNumAlone (id, "lc/f", r->lcHz); }
+                if (on (OptGate) && h.gate.ok)                                  // (el GATE de la WING; el llindar, amb el TRIM nou)
+                {
+                    const auto& g = h.gate;
+                    if (m.getText (id, "gate/mdl") != "GATE") m.dynModelOne (id, "gate", "GATE");
+                    m.setNumAlone (id, "gate/thr", r->gateThr); m.setNumAlone (id, "gate/range", g.range); m.setTextAlone (id, "gate/ratio", g.ratio);
+                    m.setNumAlone (id, "gate/att", g.att); m.setNumAlone (id, "gate/hld", g.hold); m.setNumAlone (id, "gate/rel", g.rel);
+                    m.setFlagAlone (id, "gate/on", true);
+                }
+                if (on (OptEq) && ! h.eq.empty())                               // (substitueix les bandes que hi havia)
+                {
+                    while (m.eqBandCount (id) > 0) m.removeEqBand (id, m.eqBandCount (id) - 1);
+                    for (const auto& b : h.eq) m.addEqBand (id, b.shape, b.f, b.g, b.q, b.slope);
+                    m.setFlagAlone (id, "eq/on", true);
+                }
+                if (on (OptTrim) && h.comp.ok && std::abs (r->comp.trimAdd) >= 0.5f) m.setNumAlone (id, "trim", r->comp.trim);
+                if (on (OptComp) && h.comp.ok)                                  // (el compressor de la WING, amb la recepta)
+                {
+                    const auto& p = h.comp;
+                    if (m.getText (id, "dyn/mdl") != "COMP") m.dynModelOne (id, "dyn", "COMP");
+                    m.setNumAlone (id, "dyn/thr", r->comp.thr);
+                    m.setNumAlone (id, "dyn/ratio", p.ratio);
+                    m.setNumAlone (id, "dyn/knee", p.knee);
+                    m.setNumAlone (id, "dyn/att", p.att);
+                    m.setNumAlone (id, "dyn/rel", p.rel);
+                    m.setNumAlone (id, "dyn/gain", r->comp.gain);
+                    m.setNumAlone (id, "dyn/mix", 100);
+                    m.setTextAlone (id, "dyn/det", "RMS");
+                    m.setTextAlone (id, "dyn/env", "LOG");
+                    m.setFlagAlone (id, "dyn/auto", false);
+                    m.setFlagAlone (id, "dyn/on", true);
+                }
+                if (on (OptFader) && r->hasFader) m.setNumAlone (id, "fdr", r->fader);
             }
             r->checkTouched = true;
             r->check.setToggleState (false, juce::dontSendNotification);      // (fet: no es torna a aplicar sense voler)
@@ -4068,25 +4664,31 @@ private:
     }
 
     Session& ses;
+    Mode mode;
+    static inline int openPanels = 0;                // (les finestres obertes: l'última que es tanca para d'escoltar)
     juce::Label help, status, applyTitle, note;
-    juce::TextButton go, apply, close;
-    static constexpr int kOpts = 6;                  // NOM, COLOR, LO CUT, EQ, TRIM, COMP
-    juce::ToggleButton opt[kOpts];
+    juce::TextButton go, apply, whole, close, prio;
+    int nOpts = 0;
+    const char* const* keys = nullptr;
+    juce::ToggleButton opt[6];
     juce::Label targetTitle;
     juce::ComboBox target;
-    int targetDb() const { return target.getSelectedId() - 100; }
+    juce::ComboBox mixWin;                                // (Process) el volum per als FADERS: els últims 60 s o tota l'escolta
+    bool mixAll() const { return mode == Process && mixWin.getSelectedId() == 2; }
+    int targetDb() const { return mode == Process ? target.getSelectedId() - 100 : juce::jlimit (-24, -6, ses.settings->getIntValue ("reconPeak", -12)); }
     juce::Viewport view;
     juce::Component list;
     juce::Rectangle<int> head;
     std::vector<std::unique_ptr<Row>> rows;
 };
-void openReconDialog (Session& s)
+void openReconDialog (Session& s, ReconPanel::Mode mode)
 {
-    auto* p = new ReconPanel (s);
-    p->setSize (1080, 600);
+    auto* p = new ReconPanel (s, mode);
+    const auto sz = ReconPanel::idealSize (mode);
+    p->setSize (sz.x, sz.y);
     juce::DialogWindow::LaunchOptions o;
     o.content.setOwned (p);
-    o.dialogTitle = U ("Reconeix les entrades");
+    o.dialogTitle = mode == ReconPanel::Names ? U ("Reconeix les entrades") : U ("Processa i mescla");
     o.dialogBackgroundColour = m32ui::panel;
     o.escapeKeyTriggersCloseButton = true;
     o.useNativeTitleBar = true;
@@ -5146,6 +5748,8 @@ public:
             m.addItem (14, "Afegeix un main");
             m.addItem (18, U ("Crea una llista de canals..."));
             m.addItem (26, U ("Reconeix les entrades..."), ses->connected());
+            m.addItem (27, U ("Processa i mescla..."), ses->connected());
+            m.addItem (28, U ("Prioritats de la mescla..."));
             m.addSeparator();
             m.addItem (15, "Esborra el canal obert", ses->model.strip (ses->selected) != nullptr);
             m.addSeparator();
@@ -5258,7 +5862,9 @@ public:
             case 15: s.model.removeStrip (s.selected); s.selected = -1; s.changed(); break;
             case 16: s.model.clearSolo(); s.changed(); break;
             case 17: gangsDialog (s, std::max (0, s.model.gangOf (s.selected))); break;
-            case 26: openReconDialog (s); break;
+            case 26: openReconDialog (s, ReconPanel::Names); break;
+            case 27: openReconDialog (s, ReconPanel::Process); break;
+            case 28: openMixPrioDialog (s); break;
             case 18:
             {
                 auto* d = new StripListDialog (s, [this] { revealNew(); });
@@ -5539,6 +6145,19 @@ private:
         v.setBank (2); snap ("mixer_canals_busos");
         v.setBank (0);
         v.setPage (1); snap ("mixer_canal");
+        {   // un AUTOAJUST a mig fer: el GATE s'hi està posant (el llindar es mou: encès) i el COMP encara escolta (3 de 6 s)
+            using MS = motor::Session;
+            const int id = s.selected;
+            lm.motor.autos[id] = { MS::AutoComp, -12.0f, 3.0 };
+            auto& g = lm.motor.glides[id];
+            MS::GlideStep st;
+            st.mod = MS::AutoGate; st.to = { { "gate/thr", -30.0 } }; st.ms = MS::kGlideMs;
+            g.steps.push_back (st);
+            g.t0 = juce::Time::getMillisecondCounterHiRes();
+            g.run.push_back ({ "gate/thr", m.getNum (id, "gate/thr"), -30.0, m.getNum (id, "gate/thr"), false });
+            lm.sync(); snap ("mixer_canal_autoajust");
+            lm.motor.autos.clear(); lm.motor.glides.clear(); lm.sync();
+        }
         s.setNoGraphs (true); snap ("mixer_canal_sense_grafics"); s.setNoGraphs (false);
         s.selected = ids[2]; s.changed(); snap ("mixer_canal_la2a");
         s.selected = bus; s.changed(); snap ("mixer_canal_bus");
@@ -5644,9 +6263,10 @@ private:
             juce::PNGImageFormat().writeImageToStream (rp.createComponentSnapshot (rp.getLocalBounds(), true, 1.0f), out);
         }
         {
-            // Canal -> Reconeix les entrades... (el motor escoltant fa 42 s; el que hauria sentit cada canal)
-            const char* keys[] = { "kick", "snare", "", "speech", "vox", "tom", "tom", "agtr" };
-            const float confs[] = { 0.55f, 0.82f, 0.0f, 0.97f, 0.61f, 0.48f, 0.41f, 0.68f };
+            // Canal -> Reconeix les entrades... i Processa i mescla... (el motor escoltant fa 42 s; el que hauria sentit cada canal;
+            // el 3 encara no sona i se n'ha triat l'instrument a mà: el baix)
+            const char* keys[] = { "kick", "snare", "bass", "speech", "vox", "tom", "tom", "agtr" };
+            const float confs[] = { 0.55f, 0.82f, 1.0f, 0.97f, 0.61f, 0.48f, 0.41f, 0.68f };
             const float secs[] = { 30, 34, 0, 21, 25, 9, 7, 38 };
             std::vector<int> chans;
             for (int id : m.allOrder()) if (m.kind (id) == Kind::Channel) chans.push_back (id);
@@ -5655,7 +6275,7 @@ private:
             {
                 Escolta::Result r;
                 r.id = chans[k]; r.guess.key = keys[k]; r.guess.conf = confs[k]; r.secs = secs[k]; r.peakDb = secs[k] > 0 ? -18.0f - 2.0f * (float) k : -120.0f;
-                r.guess.why = k == 0 || (k >= 5 && k <= 6) ? "espectre" : k == 1 ? "snare_drum" : "";
+                r.guess.why = k == 0 || (k >= 5 && k <= 6) ? "espectre" : k == 1 ? "snare_drum" : k == 2 ? "triat" : "";
                 if (k == 1) r.top = { { "percussion", 0.86f }, { "drum", 0.83f }, { "snare_drum", 0.82f }, { "drum_kit", 0.69f }, { "bass_drum", 0.64f } };
                 // l'EQ de partida (la del multipista del concert: Recon.h, eqFor)
                 auto bell = [] (double f, double g, double q) { mixer::pq::Band b; b.f = f; b.g = g; b.q = q; return b; };
@@ -5675,21 +6295,46 @@ private:
                     auto& c = r.comp;
                     c.ok = true; c.thr = comps[k][0]; c.ratio = comps[k][1]; c.att = comps[k][2]; c.rel = comps[k][3]; c.knee = comps[k][4];
                     c.gr = comps[k][5]; c.peak = comps[k][6]; c.gain = comps[k][7];
+                    // (la mescla) el volum dels moments forts abans i després del compressor, el canvi de l'EQ, i la ponderació K
+                    c.in = c.peak - 12.0f - (float) k; c.out = c.in - c.gr; c.shift = -1.0f;
+                    r.kw = k == 0 ? -2.5f : k == 7 ? 0.5f : 1.0f;
+                }
+                // el GATE de partida (porta al bombo, la caixa i els toms; expansor a la resta)
+                if (secs[k] > 0)
+                {
+                    auto& g = r.gate;
+                    const bool door = k <= 1 || k == 5 || k == 6;
+                    g.ok = true; g.ratio = door ? "GATE" : "1:2"; g.range = door ? 40.0f : 10.0f; g.hits = -12.0f - (float) k;
+                    g.bleed = k == 3 ? -120.0f : g.hits - 18.0f; g.thr = door ? g.hits - 10.0f : g.hits - 15.0f; g.tight = k == 6;
                 }
                 lm.motor.heard.push_back (r);
             }
             lm.motor.listening = true;
             lm.motor.listenStarted = juce::Time::getCurrentTime() - juce::RelativeTime::seconds (42);
             lm.sync();
-            ReconPanel rp (s);
-            rp.setSize (1080, 470);
-            juce::File f = dir.getChildFile ("mixer_reconeix.png");
-            f.deleteFile();
-            juce::FileOutputStream out (f);
-            juce::PNGImageFormat().writeImageToStream (rp.createComponentSnapshot (rp.getLocalBounds(), true, 1.0f), out);
+            {   // (totes dues obertes: la que es tanca primer no para d'escoltar)
+                ReconPanel names (s, ReconPanel::Names), proc (s, ReconPanel::Process);
+                for (auto* rp : { &names, &proc })
+                {
+                    const bool n = rp == &names;
+                    rp->setSize (ReconPanel::idealSize (n ? ReconPanel::Names : ReconPanel::Process).x, 470);
+                    juce::File f = dir.getChildFile (n ? "mixer_reconeix.png" : "mixer_processa.png");
+                    f.deleteFile();
+                    juce::FileOutputStream out (f);
+                    juce::PNGImageFormat().writeImageToStream (rp->createComponentSnapshot (rp->getLocalBounds(), true, 1.0f), out);
+                }
+            }
             lm.motor.listening = false;
             lm.motor.heard.clear();
             lm.sync();
+        }
+        {   // Canal -> Prioritats de la mescla... (les de cada control: no se'n toca cap)
+            MixPrioPanel mp (s);
+            mp.setSize (600, 700);
+            juce::File f = dir.getChildFile ("mixer_prioritats.png");
+            f.deleteFile();
+            juce::FileOutputStream out (f);
+            juce::PNGImageFormat().writeImageToStream (mp.createComponentSnapshot (mp.getLocalBounds(), true, 1.0f), out);
         }
         {
             GangsDialog gd (s, 0);

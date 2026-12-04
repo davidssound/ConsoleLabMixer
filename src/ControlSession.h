@@ -377,13 +377,27 @@ public:
     int recBits() const { return (int) statusNum ("rec", "bits", 24); }
     void setRecFolder (const juce::File& f) { call ("recFolder", mixer::sync::text (f.getFullPathName().toStdString())); }
     void setRecBits (int b) { call ("recBits", mixer::sync::number (b)); }
-    // Reconèixer què entra (Canal → Reconeix les entrades...): el motor escolta tots els canals (MotorSession.h)
+    // Reconèixer què entra (Canal → Reconeix les entrades... i Processa i mescla...): el motor escolta tots els canals (MotorSession.h)
     void setListening (bool on) { call ("listen", boolean (on)); }
     bool listening() const { return statusFlag ("escolta", "on"); }
     bool canListen() const { return statusFlag ("escolta", "ok"); }
     int listenSecs() const { return (int) statusNum ("escolta", "secs", 0); }
-    // El que ha sentit a un canal (key buida: res encara)
-    struct Heard { std::string key, why, top; int conf = 0, secs = 0, db = -120; std::vector<mixer::pq::Band> eq; mixer::recon::CompPlan comp; };
+    // L'instrument d'un canal, triat a mà (el desplegable de Reconeix les entrades; "": el que se sent): el motor el dona
+    // per bo a tot arreu (les dues finestres i els AUTO) fins que es canvia o s'obre un altre xou
+    void setInstrument (int id, const std::string& key)
+    {
+        JValue a = mixer::sync::array();
+        a.items.push_back (mixer::sync::number (id));
+        a.items.push_back (mixer::sync::text (key));
+        call ("instrument", std::move (a));
+    }
+    // El que ha sentit a un canal (key buida: res encara; fixed: l'instrument s'ha triat a mà)
+    struct Heard
+    {
+        std::string key, why, top; int conf = 0, secs = 0, db = -120, lc = 0;
+        std::vector<mixer::pq::Band> eq; mixer::recon::CompPlan comp; mixer::recon::GatePlan gate; float kw = 0.0f;
+        bool fixed() const { return why == "triat"; }
+    };
     Heard heard (int id) const
     {
         Heard h;
@@ -392,6 +406,7 @@ public:
         if (o == nullptr) return h;
         h.key = Model::text (o, "k"); h.why = Model::text (o, "why"); h.top = Model::text (o, "top");
         h.conf = (int) Model::num (o, "c", 0); h.secs = (int) Model::num (o, "s", 0); h.db = (int) Model::num (o, "db", -120);
+        h.lc = (int) Model::num (o, "lc", 0);
         if (const JValue* eq = o->child ("eq"))
             for (const auto& x : eq->items)
                 if (x.items.size() == 5)
@@ -401,27 +416,96 @@ public:
                     b.q = x.items[3].number(); b.slope = (int) x.items[4].number();
                     h.eq.push_back (b);
                 }
-        if (const JValue* c = o->child ("comp"); c != nullptr && c->items.size() == 8)
+        if (const JValue* c = o->child ("comp"); c != nullptr && c->items.size() >= 8)
         {
             auto& p = h.comp;
-            float* v[8] = { &p.thr, &p.ratio, &p.att, &p.rel, &p.knee, &p.gr, &p.peak, &p.gain };
-            for (size_t k = 0; k < 8; ++k) *v[k] = (float) c->items[k].number();
+            float* v[13] = { &p.thr, &p.ratio, &p.att, &p.rel, &p.knee, &p.gr, &p.peak, &p.gain, &p.in, &p.out, &p.shift, &p.inAll, &p.outAll };
+            for (size_t k = 0; k < std::min ((size_t) 13, c->items.size()); ++k) *v[k] = (float) c->items[k].number();
+            if (c->items.size() < 13) { p.inAll = p.in; p.outAll = p.out; }      // (un motor d'abans: només els últims 60 s)
             p.ok = true;
         }
+        if (const JValue* g = o->child ("gate"); g != nullptr && g->items.size() == 8)
+        {
+            auto& p = h.gate;
+            float* v[7] = { &p.thr, &p.range, &p.att, &p.hold, &p.rel, &p.hits, &p.bleed };
+            for (size_t k = 0; k < 7; ++k) *v[k] = (float) g->items[k].number();
+            p.tight = g->items[7].number() > 0.5;
+            p.ratio = Model::text (o, "gr");
+            p.ok = true;
+        }
+        h.kw = (float) Model::num (o, "kw", 0);
         return h;
     }
     // Els botons AUTO de la pàgina CANAL: el motor escolta el canal i ajusta el mòdul (1 TRIM, 2 GATE, 4 EQ, 8 COMP) quan
-    // n'ha sentit prou; tornar-lo a prémer el cancel·la. El NIVELL (pics, per al TRIM) és el de Reconeix les entrades.
+    // n'ha sentit prou; tornar-lo a prémer el cancel·la. El NIVELL (pics, per al TRIM) és el de Processa i mescla.
     enum AutoMod { AutoTrim = 1, AutoGate = 2, AutoEq = 4, AutoComp = 8 };
     int autoPeak() const { return juce::jlimit (-24, -6, settings->getIntValue ("reconPeak", -12)); }
+    // Les prioritats de la mescla (Canal → Prioritats de la mescla...): on va cada instrument respecte de la veu, amb els
+    // canvis d'aquest control (la resta, els de Recon.h, mixTarget). Valen per a tots els xous.
+    mixer::recon::MixTargets mixTargets() const { return mixer::recon::parseMixTargets (settings->getValue ("mixTargets").toStdString()); }
+    void setMixTargets (const mixer::recon::MixTargets& m) { settings->setValue ("mixTargets", juce::String (mixer::recon::mixTargetsText (mixer::recon::withoutDefaults (m)))); }
+    // Els perfils: els de fàbrica (Rock, Jazz, Xerrada...: Recon.h, mixProfiles) i els desats en aquest control. La taula
+    // d'ara surt del perfil triat (useMixProfile) i s'hi pot tocar (mixProfileTouched: ja no és la del perfil).
+    mixer::recon::UserProfiles userProfiles() const { return mixer::recon::parseUserProfiles (settings->getValue ("mixProfiles").toStdString()); }
+    void setUserProfiles (const mixer::recon::UserProfiles& v) { settings->setValue ("mixProfiles", S (mixer::recon::userProfilesText (v))); }
+    bool isUserProfile (const std::string& name) const
+    {
+        for (const auto& [n, m] : userProfiles()) if (n == name) return true;
+        return false;
+    }
+    std::string mixProfileName() const
+    {
+        const std::string n = settings->getValue ("mixProfile").toStdString();
+        return mixer::recon::mixProfile (n) != nullptr || isUserProfile (n) ? n : std::string (mixer::recon::mixProfiles().front().name);
+    }
+    mixer::recon::MixTargets profileTargets (const std::string& name) const
+    {
+        if (const auto* p = mixer::recon::mixProfile (name)) return mixer::recon::parseMixTargets (p->targets);
+        for (const auto& [n, m] : userProfiles()) if (n == name) return m;
+        return {};
+    }
+    void useMixProfile (const std::string& name) { settings->setValue ("mixProfile", S (name)); setMixTargets (profileTargets (name)); syncEqStyle(); }
+    // L'estil de l'EQ de partida i del LO CUT: el del perfil de la mescla (un de fàbrica, el seu; un de teu, el del perfil
+    // de què parteix: profileBase). El motor el fa servir a les dues finestres i als AUTO (Recon.h, eqStyles)
+    std::string profileBase (const std::string& name) const
+    {
+        if (mixer::recon::mixProfile (name) != nullptr) return name;
+        for (const auto& l : juce::StringArray::fromLines (settings->getValue ("mixProfileBases")))
+            if (l.upToFirstOccurrenceOf ("\t", false, false).toStdString() == name)
+                if (const auto b = l.fromFirstOccurrenceOf ("\t", false, false).toStdString(); mixer::recon::mixProfile (b) != nullptr) return b;
+        return mixer::recon::mixProfiles().front().name;
+    }
+    void setProfileBase (const std::string& name, const std::string& base)          // (base "": se n'oblida)
+    {
+        juce::StringArray v;
+        for (const auto& l : juce::StringArray::fromLines (settings->getValue ("mixProfileBases")))
+            if (l.isNotEmpty() && l.upToFirstOccurrenceOf ("\t", false, false).toStdString() != name) v.add (l);
+        if (! base.empty()) v.add (S (name) + "\t" + S (base));
+        settings->setValue ("mixProfileBases", v.joinIntoString ("\n"));
+    }
+    std::string eqStyle() const { return profileBase (mixProfileName()); }
+    // (en connectar, en canviar de perfil, a les finestres i abans d'un AUTO) Si el motor no té el nostre estil, l'hi diu
+    void syncEqStyle()
+    {
+        if (pipe == nullptr || ! ready) return;
+        const auto st = eqStyle();
+        if (st == sentEqStyle) return;
+        sentEqStyle = st;
+        call ("eqStyle", mixer::sync::text (st));
+    }
+    bool mixProfileTouched() const { return mixer::recon::withoutDefaults (mixTargets()) != mixer::recon::withoutDefaults (profileTargets (mixProfileName())); }
     void autoAdjust (int id, int mod)
     {
+        syncEqStyle();
         JValue a = mixer::sync::array();
         for (double v : { (double) id, (double) mod, (double) autoPeak() }) a.items.push_back (mixer::sync::number (v));
         call ("auto", std::move (a));
     }
     int autoMods (int id) const { const JValue* o = autoNode ("auto", id); return o != nullptr ? (int) Model::num (o, "m", 0) : 0; }
     int autoSecs (int id) const { const JValue* o = autoNode ("auto", id); return o != nullptr ? (int) Model::num (o, "s", 0) : 0; }
+    // El que s'hi està posant (els paràmetres es mouen d'un en un): els mòduls, i el camí del que es mou ara ("": cap)
+    int autoGlide (int id) const { const JValue* o = autoNode ("auto", id); return o != nullptr ? (int) Model::num (o, "g", 0) : 0; }
+    std::string autoPath (int id) const { const JValue* o = autoNode ("auto", id); return o != nullptr ? Model::text (o, "p") : std::string(); }
     int autoNeed() const { return (int) statusNum ("escolta", "need", 6); }
     juce::String autoMsg (int id) const { const JValue* o = autoNode ("msg", id); return o != nullptr ? S (o->str()) : juce::String(); }
     // Timecode i MIDI
@@ -676,6 +760,7 @@ private:
     friend class RackView;
     using Model = mixer::Model;
     bool shot = false, closing = false, ready = false;
+    std::string sentEqStyle;                         // l'estil de l'EQ que s'ha dit al motor (syncEqStyle)
     std::unique_ptr<clink::Pipe> pipe;
     std::unique_ptr<mixer::sync::Control> sync;
     mixer::sync::Tree status;
@@ -828,6 +913,7 @@ private:
             if (const JValue* d = m.child ("doc")) sync->full (*d, (uint32_t) (m.child ("ack") != nullptr ? m.child ("ack")->number() : 0));
             const bool was = ready;
             ready = true;
+            sentEqStyle.clear();                         // (un motor nou, o que torna: no sap el nostre estil)
             launchTries = 0;
             lastError.clear();
             fromStatus (true);

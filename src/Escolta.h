@@ -21,6 +21,13 @@ public:
     // Torna a començar: oblida el que ha sentit (tot, o un canal: p. ex. si li han canviat el TRIM)
     void reset();
     void reset (int id);
+    // L'instrument d'un canal, triat a mà (Recon.h, la clau; "": el que se sent): el resultat el dona per bo (why
+    // "triat", també si no sona) i hi fa les propostes (EQ, COMP, GATE). No s'oblida amb reset; forgetFixed: tots
+    void fix (int id, const std::string& key);
+    void forgetFixed();
+    // L'estil de l'EQ de partida i del LO CUT (el perfil de la mescla del control: Recon.h, eqStyles; "": les receptes
+    // tal com són). No s'oblida amb reset
+    void setStyle (const std::string& profile);
     // (les proves) Espera que s'hagi analitzat tot el que s'ha donat (i acaba les finestres a mitges)
     void finish();
     // Torna a fer el resultat (a la cua: el compressor es simula, i costa) amb el que s'ha sentit fins ara; wait: espera
@@ -34,14 +41,23 @@ public:
         float secs = 0.0f, peakDb = -120.0f;                     // quant ha sonat i el nivell més alt (Listener)
         mixer::recon::Bands bands {};
         std::vector<std::pair<std::string, float>> top;          // les etiquetes més altes (les 5 primeres)
-        std::vector<mixer::pq::Band> eq;                         // l'EQ de partida (Recon.h, eqFor)
+        // la proposta (també si no se sap què és, amb les receptes genèriques; si no sona, res)
+        float lc = 0.0f;                                         // el LO CUT de partida (Hz; 0: no se sap què és; lcFor, amb l'estil)
+        std::vector<mixer::pq::Band> eq;                         // l'EQ de partida (Recon.h, eqFor, amb l'estil)
         mixer::recon::CompPlan comp;                             // el COMP de partida (compFor, amb el LO CUT i l'EQ)
+        mixer::recon::GatePlan gate;                             // el GATE de partida (gateFor)
+        float kw = 0.0f;                                         // (la mescla) el que hi afegeix la ponderació K
     };
     std::vector<Result> results() const;
 
+    // Guardar el so d'un canal (els últims kKeepSecs; es perd amb reset): plan() hi fa passar el LO CUT i l'EQ de debò
+    // per calcular-hi el COMP. Només els dels AUTO (la finestra, amb tots els canals, en faria massa)
+    static constexpr double kKeepSecs = 12.0;
+    void keep (int id, bool on);
     // El pla d'un canal, ara mateix (espera la cua: el fil de missatges, quan un AUTO ja ha sentit prou): amb el que n'ha
     // sentit, l'instrument (key; "": no se sap, les receptes genèriques), el LO CUT d'ara (Hz; 0: apagat) i l'EQ amb què
-    // es calcula el COMP (eqNow; ownEq: la que proposa el pla, perquè també s'aplica)
+    // es calcula el COMP (eqNow; ownEq: la que proposa el pla, perquè també s'aplica). Si se n'ha guardat el so (keep),
+    // el COMP es calcula amb el so filtrat; si no, amb l'estimació (filterChange)
     struct Plan
     {
         bool ok = false;
@@ -65,6 +81,10 @@ inline bool Escolta::available() { return false; }
 inline void Escolta::feed (int, const float*, int, double) {}
 inline void Escolta::reset() {}
 inline void Escolta::reset (int) {}
+inline void Escolta::fix (int, const std::string&) {}
+inline void Escolta::forgetFixed() {}
+inline void Escolta::setStyle (const std::string&) {}
+inline void Escolta::keep (int, bool) {}
 inline void Escolta::finish() {}
 inline void Escolta::update (bool) {}
 inline Escolta::Plan Escolta::plan (int, const std::string&, float, const std::vector<mixer::pq::Band>&, bool) { return {}; }

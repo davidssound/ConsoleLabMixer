@@ -268,17 +268,35 @@ classificador troba més "caixa" que "bombo"; la resta, aeris si tenen aguts (2 
 Mesurat amb el multipista d'un concert (bombo, caixa, charles, dos toms, dos aeris, baix, guitarra acústica, mandolina,
 teclat, dos pianos, flauta i tres veus), a quatre trossos de 3 minuts a mig concert: n'encerta 13-15 de 17; la
 bateria, gairebé sempre (sol fallar el charles quan gairebé no es toca: el micro sent més la caixa).
+`assign (ev, fixed)`: els que s'han triat a mà (el desplegable de la finestra; `Escolta::fix`) ja ho són (why "triat",
+confiança 1, també si no sonen), i la resta es decideix sense ells (la bateria, entre les peces que queden).
 
 **L'EQ de partida** (`eqFor`). El `Listener` també fa l'espectre fi: a cada bloc que sona, una FFT de 8192 punts
 (finestra de Hann) a sisens d'octava (58 bandes, de 25 Hz a 20 kHz; `specFreq`), sumada per nivells de dB en dB (així
 `spectrum()` torna la mitjana dels moments forts, com `bands()`, sense guardar cada bloc). `excess` diu quant
-sobresurt cada banda: la mitjana de mitja octava menys la de dues octaves, només per sobre de 1,4 vegades el LO CUT i
-per sota de 16 kHz (un bony surt positiu; la inclinació general de l'instrument, no). Cada instrument té una recepta
-(`recipe`): talls que es busquen ('c': on sobresurt més dins d'un rang, si és un cim de debò i fa 2 dB o més; 1,25
-vegades el bony, a mig dB, de 2 dB fins al màxim de la recepta; dos talls a menys d'un terç d'octava, el més fort),
-realços fixos ('b': no si allà ja sobresurt o hi ha un tall a menys de mitja octava), una prestatgeria d'aguts ('h':
-no si els aguts ja sobresurten) i un tall d'aguts ('x'). Les freqüències, arrodonides (420 Hz, 3,4 kHz). Sense
-espectre, només la recepta. Al multipista del concert, a dos trossos: el bombo -4 dB a 540 Hz, el baix -5 a 190-200,
+sobresurt cada banda: la mitjana de mitja octava menys la de dues octaves (el valor a la banda de la recta que passa
+pel mig: al mig és la mitjana, i a les vores, on el voltant només és d'un costat, no hi ha el biaix de la inclinació),
+només per sobre de 1,4 vegades el LO CUT i per sota de 16 kHz (un bony surt positiu; la inclinació general de
+l'instrument, no). Cada instrument té una recepta (`baseRecipe`): talls que es busquen ('c': on sobresurt més dins
+d'un rang, si és un cim de debò i fa `kMinExcess`, 1,5 dB, o més; 1,25 vegades el bony, a mig dB, de 2 dB fins al
+màxim de la recepta; dos talls a menys d'un terç d'octava, el més fort), campanes ('b': un realç, o un buidat de
+l'estil amb g negatiu; no si hi ha un tall a menys de mitja octava), prestatgeries d'aguts ('h') i de greus ('l', per
+sobre del LO CUT) i un tall d'aguts ('x'). 'b', 'h' i 'l' s'adapten al que se sent (`adaptGain`, amb el que sobresurt
+allà; a les prestatgeries, la mitjana de la zona): res si ja n'hi ha prou (un realç on sobresurt `kMinExcess`, un
+buidat on hi ha un clot igual), i si no, la recepta menys la meitat del que sobresurt (on hi falta, més), fins a 1,5
+vegades la recepta. Els talls (també el seu màxim) i les campanes i prestatgeries, per `kEqBite` (1,3: una mica més
+que les receptes tal com són; abans, 1 i 2 dB).
+
+**L'estil** (`eqStyles`, `eqStyle`, `recipe (key, perfil)`, `lcFor`): cada perfil de la mescla (`mixProfiles`) té el seu
+so. Per als instruments que hi canvien, la recepta i el LO CUT propis (`StyleRecipe`: lc 0, el de l'instrument;
+moves buit, la recepta de sempre); per a la resta, la de sempre amb els talls per `cut`, els realços per `boost` i
+`air` dB de més a les prestatgeries d'aguts que realcen (Jazz 0,75/0,6; Clàssica 0,6/0,4; Pop i Electrònica, +1 dB
+d'aire). El primer, "Per defecte (pop-rock)", les receptes tal com són; un nom que no és cap perfil, també. El motor
+el sap per `Escolta::setStyle` (el control l'hi diu: `syncEqStyle`, amb el perfil d'ara; un perfil desat al control,
+el del perfil d'on surt: `profileBase`), i hi fa l'EQ i el LO CUT de partida (`Result::lc`) de les dues finestres i
+dels AUTO. Més endavant: corbes objectiu per a cada instrument i estil, calibrades amb multipistes. Les freqüències, arrodonides (420 Hz,
+3,4 kHz). Sense espectre, només la recepta. Els números del concert, d'aquí al final del paràgraf, són d'abans de
+`kEqBite`. Al multipista del concert, a dos trossos: el bombo -4 dB a 540 Hz, el baix -5 a 190-200,
 la guitarra acústica -4/-5 a 300-320, una veu -4 a 310-330 i -3 a 3,9 kHz (les mateixes freqüències als dos).
 
 **El TRIM i el COMP de partida** (`compFor`, `compApply`). Primer el TRIM: els pics dels moments forts al NIVELL
@@ -290,17 +308,50 @@ ràtio, atac, alliberament, KNEE i la reducció que es vol de mitjana als moment
 `Listener::simulate` fa anar el compressor de la WING (`DynProc` de `core/ChannelStrip.h`: el detector RMS escalat a
 pic de sinus, +3 dB; la corba amb el knee de KNEE·6 dB; l'atac, el HOLD de 20 ms i l'alliberament sobre la reducció en
 dB) sobre els últims 60 s, amb el so més fort o més fluix el que hi canvien el LO CUT i l'EQ proposats (`filterChange`,
-de l'espectre fi), i torna el volum (l'energia mitjana) i el pic dels moments forts abans i després. `compFor` busca el
-llindar (bisecció, 8 passos) que fa la reducció de la recepta, sense els límits del compressor, i el GAIN (-6..+24, a
-mig dB) = el pic a l'entrada del canal menys el que en surt (el que treuen el compressor, el LO CUT i l'EQ). Com que
-l'atac deixa passar els cops, els pics baixen menys que la mitjana: amb 5 dB de reducció, el GAIN sol ser de +2,5 a +5.
+de l'espectre fi), i torna el volum (l'energia mitjana) i el pic dels moments forts abans i després, i quant baixa el
+pic de cada moment fort (`grPk`: la mediana, bloc a bloc). `compFor` busca el llindar (bisecció, 8 passos) que fa la
+reducció de la recepta, sense els límits del compressor, i el GAIN (-6..+24, a mig dB) = el pic a l'entrada del canal
+menys el que arriba al compressor (el LO CUT i l'EQ: `inPk`) més el que en treu el compressor (`grPk`). No el 95è
+percentil de la sortida: els cops ràpids (una "t", una "p") passen sencers abans que el compressor ataqui, i a la
+sortida en sobresurten uns quants blocs; amb 6 s de so, segons quants n'hi caiguin al 5 % de dalt, saltava 2 dB. Com
+que l'atac deixa passar els cops, els pics baixen menys que la mitjana: amb 5 dB de reducció, el GAIN sol ser de +2,5
+a +5.
+
+L'EQ no és només un canvi de nivell: també canvia la relació entre els pics i l'RMS que fa anar el compressor (en una
+veu, -4 dB a 370 Hz i +2 dB a 3 kHz baixen l'RMS 2 dB i els pics 1,5, i el compressor en treu 2 dB més als pics del
+que deia la simulació amb `filterChange`). Per això, els AUTOAJUST guarden els últims 12 s del so del canal
+(`Escolta::keep`), i `Escolta::plan` els fa passar pel LO CUT (12 dB/oct) i l'EQ de debò (`pq::Eq`) i hi simula el
+compressor (`compFor` amb `in`: el `Listener` del so filtrat, i el de l'entrada per als pics que n'han de sortir).
+La finestra Processa i mescla (tots els canals: en guardaria massa) continua amb l'estimació (`filterChange`; a la
+prova, ±1,5 dB).
 `compApply` (al control, amb el NIVELL i el TRIM d'ara): el TRIM (-24..+24, a mig dB) que porta els pics al NIVELL, el
 llindar mogut igual (el compressor fa la mateixa feina) i el GAIN tal com és; `miss`, el que el TRIM no pot. Sense
 tocar el TRIM, el llindar amb el d'ara. L'estimació estàtica (sense atac ni alliberament, i sense els +3 dB del
 detector) s'equivocava uns 2 dB; amb la simulació, la prova hi arriba a 0,5 dB. El resultat es fa a la cua de
-l'anàlisi (`Escolta::update`, cada segon: uns 2 ms per canal amb 60 s), no al fil de missatges del motor.
+l'anàlisi (`Escolta::update`, cada segon: uns 2 ms per canal amb 60 s, i per a la mescla amb tota l'escolta, una simulació més
+de fins a 5 minuts), no al fil de missatges del motor.
 
-**El GATE de partida** (`gateFor`, per als AUTOAJUST): el GATE de la WING amb una recepta per instrument (`gateRecipe`:
+**La mescla de partida** (`mixTarget`, `mixLevel`, `mixFaders`; la finestra Processa i mescla): on va cada instrument
+respecte de la veu principal, en LU (`mixTarget`: veu 0, bombo -4, caixa i baix -5, guitarres -6/-7, toms -8, aeris
+-10, charles -14, públic -18; si no se sap què és, -10). Es pot canviar (Canal → Prioritats de la mescla...):
+`MixTargets`, només els canviats (la clau; "*", quan no se sap què és), que el control desa com a text
+(`mixTargetsText`, `parseMixTargets`: "kick=-2;vox=0;*=-12"; les claus que no són de la taula, fora; de -40 a +20), i
+`mixTarget (key, custom)` els fa servir abans que els de la taula. Els perfils (`mixProfiles`: Rock, Jazz, Xerrada...,
+18 de fàbrica, cadascun amb una descripció) són també canvis sobre la taula, en el mateix text; el primer, cap (la
+taula tal com és). Els que es desen al control: `userProfilesText`, `parseUserProfiles` (un per línia, el nom i la
+taula separats per un tabulador). `withoutDefaults` treu els que són com a la taula (per comparar-ne dues: si la d'ara
+encara és la del perfil). El volum que tindrà cada canal a la sortida de la tira
+(`mixLevel`): l'RMS dels moments forts (la mitjana de l'energia dels últims 60 s, `Listener::kRecentSecs`; amb `all`,
+de tota l'escolta: `inAll`, `outAll`, el mateix compressor sobre tot el que guarda el Listener, com a molt 5 minuts,
+una simulació més per canal) després del compressor (`CompPlan::out`, sense el GAIN) més el GAIN, el TRIM
+que s'hi posa i el que hi afegeix la ponderació K (`filterChange` amb `kw`: l'espectre fi filtrat pel LO CUT i l'EQ,
+amb i sense la ponderació K de l'ITU-R BS.1770, `kWeightDb`); sense COMP, abans del compressor (`in`), i sense LO CUT
+ni EQ, sense el seu canvi (`shift`). Els faders (`mixFaders`): cada canal on li toca, i el que n'ha de pujar més, a 0
+dB (cap per sobre; fins a -60). A la prova (veu, charles i guitarra acústica, de debò pel motor), el volum ponderat K
+que se sent de cada un, amb el seu fader, queda a 0,4 dB de la distància que li toca, i el previst, a menys de 0,6 dB
+del de debò.
+
+**El GATE de partida** (`gateFor`, per als AUTOAJUST i la finestra Processa i mescla): el GATE de la WING amb una recepta per instrument (`gateRecipe`:
 porta, "GATE", per al bombo, la caixa i els toms; expansor 1:2 o 1:3 per a la resta; RANGE, atac, hold, alliberament i
 a quina fracció de la distància va el llindar). Els cops: `peakLevel`. La sang (el que sent el micro quan el seu
 instrument calla): `quietPeak`, el pic de cada mil·lisegon dels moments que no són forts, el 95è percentil (amb menys
@@ -308,7 +359,8 @@ de 5 s fluixos, no es mesura: 20 dB per sota dels cops). El llindar, a la fracci
 0,25-0,35), com a mínim 3 dB per sobre de la sang i 6 per sota dels cops; amb menys de 9 dB de distància, 3 dB sobre la
 sang (`tight`). Sense saber què és (key ""), l'EQ, el COMP i el GATE fan servir receptes genèriques.
 
-`familyColour` (els colors de la paleta de les tires) i `numbered` (TOM, TOM → TOM 1, TOM 2). Proves: "Escoltar
+`familyColour` (els colors de la paleta de les tires), `kFamilies` i `familyLabel` (el desplegable: Bateria > Caixa...)
+i `numbered` (TOM, TOM → TOM 1, TOM 2). Proves: "Escoltar
 l'entrada dels canals" (mono amb guany, estèreo, sense anell, esborrar i parar) i "Reconèixer què entra" (les bandes,
 els moments forts, les regles, la bateria del concert, els noms; l'espectre fi, el tall on hi ha el bony, el realç que
 no es fa si ja sobresurt, els límits; el TRIM i el COMP: un to constant, el charles sense comprimir, sense tocar el TRIM, el TRIM

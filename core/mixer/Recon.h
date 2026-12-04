@@ -14,6 +14,8 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <utility>
@@ -105,6 +107,25 @@ inline const Source* source (const std::string& key)
 {
     for (const auto& s : sources()) if (key == s.key) return &s;
     return nullptr;
+}
+// Les famílies, en l'ordre del desplegable de l'instrument (Bateria > Caixa...), i com es diuen (UTF-8)
+inline constexpr Family kFamilies[] = { Family::Vocal, Family::Drums, Family::Perc, Family::Bass, Family::Guitar,
+                                        Family::Keys, Family::Wind, Family::Strings, Family::Ambient };
+inline const char* familyLabel (Family f)
+{
+    switch (f)
+    {
+        case Family::Drums:   return "Bateria";
+        case Family::Perc:    return "Percussió";
+        case Family::Bass:    return "Baixos";
+        case Family::Guitar:  return "Guitarres";
+        case Family::Keys:    return "Teclats";
+        case Family::Vocal:   return "Veus";
+        case Family::Wind:    return "Vents";
+        case Family::Strings: return "Cordes";
+        case Family::Ambient: return "Ambient";
+    }
+    return "";
 }
 
 // Les etiquetes del classificador que ens diuen alguna cosa: a quin instrument porten i si són concretes (tier 2) o
@@ -259,6 +280,20 @@ inline std::vector<Guess> assign (const std::vector<Evidence>& ev)
     for (size_t i : rest) set (i, ev[i].bands[High] + ev[i].bands[Air] >= 0.10f ? "oh" : "tom", "espectre", g[i].conf);
     return g;
 }
+// Amb els que s'han triat a mà (fixed[i]: la clau de l'instrument; "": el que se sent): aquests ja ho són (why
+// "triat"), també si no sonen, i la resta es decideix com sempre, sense ells (la bateria, entre les peces que queden)
+inline std::vector<Guess> assign (const std::vector<Evidence>& ev, const std::vector<std::string>& fixed)
+{
+    auto isFixed = [&] (size_t i) { return i < fixed.size() && source (fixed[i]) != nullptr; };
+    std::vector<Evidence> free;
+    std::vector<size_t> at;
+    for (size_t i = 0; i < ev.size(); ++i) if (! isFixed (i)) { free.push_back (ev[i]); at.push_back (i); }
+    const auto r = assign (free);
+    std::vector<Guess> g (ev.size());
+    for (size_t k = 0; k < at.size(); ++k) g[at[k]] = r[k];
+    for (size_t i = 0; i < ev.size(); ++i) if (isFixed (i)) { g[i].key = fixed[i]; g[i].conf = 1.0f; g[i].why = "triat"; }
+    return g;
+}
 
 // ---- Un canal: el so (l'espectre i el nivell, a blocs de 0,25 s) i el que diu el classificador (finestres) ----------
 class Listener
@@ -268,6 +303,7 @@ public:
     static constexpr float kRangeDb = 12.0f;          // només compta fins a tant per sota del màxim del canal
     static constexpr float kBlockSec = 0.25f;
     static constexpr size_t kMaxBlocks = 1200;        // (5 minuts: el que ha sonat abans s'oblida)
+    static constexpr double kRecentSecs = 60.0;       // el que s'ha sentit fa poc (els pics, la sang, el compressor)
 
     // (un fil) El so del canal, mono, a fs
     void audio (const float* x, int n, double fs)
@@ -323,6 +359,8 @@ public:
     void clear() { *this = Listener(); }
 
     // Quant ha sonat (segons per sobre de kFloorDb) i el nivell més alt (dBFS, RMS de 0,25 s)
+    // Els segons que guarda (de l'inici del primer bloc al final de l'últim; com a molt, els últims 5 minuts)
+    double spanSecs() const { return blocks.empty() ? 0.0 : blocks.back().t - blocks.front().t + kBlockSec; }
     float heardSecs() const { int n = 0; for (const auto& bl : blocks) n += bl.db >= kFloorDb ? 1 : 0; return (float) n * kBlockSec; }
     float peakDb() const { float m = -120.0f; for (const auto& bl : blocks) m = std::max (m, bl.db); return m; }
     // L'espectre dels moments forts
@@ -397,7 +435,7 @@ public:
     }
     // La sang (el que sent el micro quan el seu instrument calla): el pic de cada mil·lisegon dels moments fluixos (els
     // que no són forts), el 95è percentil. -120: no n'hi ha prou (menys de 5 s fluixos).
-    double quietPeak (double lastSecs = 60.0) const
+    double quietPeak (double lastSecs = kRecentSecs) const
     {
         if (blocks.empty()) return -120.0;
         const float floor = std::max (kFloorDb, peakDb() - kRangeDb);
@@ -408,7 +446,7 @@ public:
             if (bl.t >= from && bl.db < floor && ! bl.pk.empty()) { ++n; for (uint8_t b : bl.pk) v.push_back (envDb (b)); }
         return (float) n * kBlockSec >= 5.0f ? p95 (v) : -120.0;
     }
-    double peakLevel (double lastSecs = 60.0) const
+    double peakLevel (double lastSecs = kRecentSecs) const
     {
         if (blocks.empty()) return -120.0;
         const float floor = std::max (kFloorDb, peakDb() - kRangeDb);
@@ -422,10 +460,13 @@ public:
     // El compressor de la WING (COMP: el detector RMS de 10 ms, escalat a pic de sinus; la corba amb el knee; l'atac,
     // el hold i l'alliberament sobre la reducció en dB, com DynProc a ChannelStrip.h) fet anar, mil·lisegon a
     // mil·lisegon, sobre el que s'ha sentit els últims lastSecs segons, amb el so shift dB més fort (el LO CUT i l'EQ).
-    // Torna el volum (dBFS RMS) dels moments forts abans (in) i després (out) del compressor, sense el GAIN, i el seu pic
-    // (com peakLevel: el 95è percentil del pic de cada bloc) a l'entrada del compressor i a la sortida.
-    struct Sim { double in = -120.0, out = -120.0, inPk = -120.0, outPk = -120.0; };
-    Sim simulate (double shift, double thr, double ratio, double kneeW, double attMs, double relMs, double holdMs = 20.0, double lastSecs = 60.0) const
+    // Torna el volum (dBFS RMS) dels moments forts abans (in) i després (out) del compressor, sense el GAIN; el seu pic
+    // (com peakLevel: el 95è percentil del pic de cada bloc) a l'entrada del compressor i a la sortida; i quant baixa el
+    // pic de cada moment fort (grPk: la mediana, bloc a bloc). Per al GAIN, grPk: els cops ràpids (una "t", una "p")
+    // passen sencers abans que el compressor ataqui, i a la sortida en sobresurten uns quants blocs; amb pocs segons, el
+    // 95è percentil de la sortida salta segons quants n'hi caiguin.
+    struct Sim { double in = -120.0, out = -120.0, inPk = -120.0, outPk = -120.0, grPk = 0.0; };
+    Sim simulate (double shift, double thr, double ratio, double kneeW, double attMs, double relMs, double holdMs = 20.0, double lastSecs = kRecentSecs) const
     {
         static const auto table = []
         {
@@ -449,7 +490,7 @@ public:
         double gr = 0.0, eIn = 0.0, eOut = 0.0;
         int hold = 0;
         long n = 0;
-        std::vector<double> pkIn, pkOut;
+        std::vector<double> pkIn, pkOut, drop;
         for (const auto& bl : blocks)
         {
             if (bl.t < from) continue;
@@ -472,9 +513,14 @@ public:
                     bIn = std::max (bIn, p); bOut = std::max (bOut, p + gr);
                 }
             }
-            if (loud && bIn > -200.0) { pkIn.push_back (bIn); pkOut.push_back (bOut); }
+            if (loud && bIn > -200.0) { pkIn.push_back (bIn); pkOut.push_back (bOut); drop.push_back (bIn - bOut); }
         }
         if (n > 0) { o.in = 10.0 * std::log10 (eIn / (double) n); o.out = 10.0 * std::log10 (eOut / (double) n); }
+        if (! drop.empty())
+        {
+            std::nth_element (drop.begin(), drop.begin() + (long) (drop.size() / 2), drop.end());
+            o.grPk = drop[drop.size() / 2];
+        }
         o.inPk = p95 (pkIn); o.outPk = p95 (pkOut);
         return o;
     }
@@ -582,11 +628,14 @@ private:
 // ---- L'EQ de partida -------------------------------------------------------------------------------------------
 // Una recepta per instrument: on es busquen els talls i quins realços suaus s'hi fan. Cada moviment:
 //   'c' un tall on l'espectre sobresurt més, entre lo i hi Hz (fins a g dB, amb aquesta q). Només si sobresurt.
-//   'b' un realç a lo Hz (g dB, q). No si allà ja sobresurt, ni si hi ha un tall a prop.
-//   'h' una prestatgeria d'aguts a lo Hz (g dB). No si els aguts ja sobresurten.
+//   'b' una campana a lo Hz (g dB, q): un realç (g > 0) o un buidat de l'estil (g < 0). No si hi ha un tall a prop.
+//   'h' una prestatgeria d'aguts a lo Hz (g dB).
+//   'l' una prestatgeria de greus a lo Hz (g dB; per sobre del LO CUT).
 //   'x' un tall d'aguts (High Cut, 12 dB/oct) a lo Hz.
+// 'b', 'h' i 'l' s'adapten al que se sent (adaptGain): hi posen més si a la zona hi falta, menys si ja n'hi ha una mica,
+// i res si ja n'hi ha prou (un realç on ja sobresurt, un buidat on ja hi ha un clot).
 struct Move { char t; float lo, hi, g, q; };
-inline const std::vector<Move>& recipe (const std::string& key)
+inline const std::vector<Move>& baseRecipe (const std::string& key)
 {
     static const std::map<std::string, std::vector<Move>> r = {
         { "kick",      { { 'c', 250, 600, -6, 2 }, { 'b', 60, 0, 2, 1.4f }, { 'b', 4000, 0, 3, 1.4f } } },
@@ -645,9 +694,203 @@ inline const std::vector<Move>& recipe (const std::string& key)
     return it != r.end() ? it->second : none;
 }
 
-// Quant sobresurt l'espectre a cada banda (dB): la mitjana de mitja octava menys la de dues octaves, dins del que val
-// (per sobre del LO CUT i per sota de 16 kHz). Un bony (una ressonància, el fang) surt positiu; la inclinació general
-// de l'instrument, no.
+// ---- L'EQ de partida segons l'estil (el perfil de la mescla: mixProfiles) --------------------------------------------
+// Cada perfil té el seu so. Per als instruments que hi canvien, la recepta i el LO CUT propis (lc 0: el de
+// l'instrument; moves buit: la recepta de sempre); per a la resta, la de sempre amb els talls i els realços per cut i
+// boost, i air dB de més a les prestatgeries d'aguts que realcen. El primer perfil, "Per defecte (pop-rock)": les
+// receptes tal com són. (Més endavant: corbes objectiu calibrades amb multipistes de cada estil.)
+struct StyleRecipe { const char* key; int lc; std::vector<Move> moves; };
+struct EqStyle { const char* profile; const char* desc; float cut, boost, air; std::vector<StyleRecipe> r; };
+inline const std::vector<EqStyle>& eqStyles()
+{
+    static const std::vector<EqStyle> v = {
+        { "Per defecte (pop-rock)", "talls on sobra i realços suaus: el bombo amb cop i clic, la veu amb presència i aire.", 1, 1, 0, {} },
+        { "Rock", "bombo i caixa amb cop (clic a 3,5 kHz, cos a 220 Hz), guitarres amb mitjos i sense duresa, baix amb grunyit.", 1, 1, 0, {
+            { "kick", 0, { { 'c', 250, 600, -6, 2 }, { 'b', 65, 0, 2, 1.4f }, { 'b', 3500, 0, 3, 1.4f } } },
+            { "snare", 0, { { 'c', 400, 900, -5, 3 }, { 'b', 220, 0, 2.5f, 1.5f }, { 'b', 5000, 0, 2, 1 } } },
+            { "oh", 0, { { 'c', 250, 600, -4, 1.5f }, { 'c', 2000, 5000, -3, 3 }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "bass", 0, { { 'c', 180, 450, -5, 1.5f }, { 'b', 80, 0, 2, 1 }, { 'b', 900, 0, 2, 1.4f } } },
+            { "egtr", 0, { { 'c', 200, 500, -4, 1.5f }, { 'b', 1500, 0, 1.5f, 1 }, { 'c', 2500, 5000, -3, 3 }, { 'x', 9500, 0, 0, 1 } } },
+            { "vox", 0, { { 'c', 200, 500, -4, 1.5f }, { 'c', 800, 1500, -3, 3 }, { 'c', 2500, 6000, -3, 4 }, { 'b', 3000, 0, 2, 1 }, { 'h', 10000, 0, 1.5f, 1 } } } } },
+        { "Pop", "modern i net: bombo amb subgreus (55 Hz) i clic, buidat a 350 Hz; veus brillants i a prop; teclats i sintetitzadors oberts.", 1, 1, 1, {
+            { "kick", 35, { { 'c', 250, 600, -6, 2 }, { 'b', 55, 0, 2.5f, 1.6f }, { 'b', 350, 0, -2, 1.4f }, { 'b', 4500, 0, 3, 1.4f } } },
+            { "snare", 0, { { 'c', 400, 900, -5, 3 }, { 'b', 200, 0, 2, 1.5f }, { 'b', 5500, 0, 2.5f, 1 }, { 'h', 12000, 0, 1.5f, 1 } } },
+            { "bass", 0, { { 'c', 180, 450, -5, 1.5f }, { 'b', 70, 0, 2, 1.4f }, { 'b', 800, 0, 1.5f, 1.4f } } },
+            { "synthbass", 30, { { 'c', 180, 450, -4, 1.5f }, { 'b', 55, 0, 2, 1.4f } } },
+            { "agtr", 110, { { 'c', 150, 350, -5, 2 }, { 'c', 700, 1200, -3, 2 }, { 'h', 11000, 0, 2.5f, 1 } } },
+            { "piano", 0, { { 'c', 200, 500, -4, 1.5f }, { 'c', 2000, 5000, -3, 3 }, { 'h', 10000, 0, 2, 1 } } },
+            { "synth", 0, { { 'c', 200, 500, -3, 1.5f }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "keys", 0, { { 'c', 200, 500, -3.5f, 1.5f }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "vox", 110, { { 'c', 200, 500, -4, 1.5f }, { 'c', 800, 1500, -3, 3 }, { 'c', 2500, 6000, -3, 4 }, { 'b', 4000, 0, 2, 1 }, { 'h', 12000, 0, 2.5f, 1 } } },
+            { "choir", 130, { { 'c', 200, 500, -3.5f, 1.5f }, { 'c', 2500, 6000, -2.5f, 4 }, { 'h', 12000, 0, 2, 1 } } } } },
+        { "Metal", "bombo amb molt de clic (4,5 kHz) i buidat profund, caixa seca; guitarres sense greus de sobres ni crespor; baix amb grunyit.", 1.1f, 1, 0, {
+            { "kick", 40, { { 'c', 250, 600, -8, 1.5f }, { 'b', 60, 0, 2, 1.4f }, { 'b', 4500, 0, 4.5f, 1.4f } } },
+            { "snare", 0, { { 'c', 400, 900, -5, 3 }, { 'b', 200, 0, 2.5f, 1.5f }, { 'b', 5000, 0, 3, 1 } } },
+            { "tom", 0, { { 'c', 300, 700, -7, 2 }, { 'b', 4000, 0, 3, 1.4f } } },
+            { "oh", 200, { { 'c', 250, 600, -4, 1.5f }, { 'c', 2000, 5000, -3.5f, 3 }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "bass", 35, { { 'c', 180, 450, -5, 1.5f }, { 'b', 80, 0, 2, 1 }, { 'b', 1000, 0, 3, 1.4f } } },
+            { "egtr", 110, { { 'c', 200, 500, -4, 1.5f }, { 'b', 1200, 0, 1, 1 }, { 'c', 2500, 5000, -4, 3 }, { 'x', 9000, 0, 0, 1 } } },
+            { "vox", 110, { { 'c', 200, 500, -4, 1.5f }, { 'c', 800, 1500, -3, 3 }, { 'c', 2500, 6000, -3.5f, 4 }, { 'b', 3000, 0, 2, 1 }, { 'h', 10000, 0, 1.5f, 1 } } } } },
+        { "Jazz", "natural: bombo rodó (90 Hz) sense clic ni buidat, la bateria pels aeris (amb cos), contrabaix amb definició, piano i vents sense duresa.", 0.75f, 0.6f, 0, {
+            { "kick", 35, { { 'c', 250, 600, -3, 2 }, { 'b', 90, 0, 2, 1 } } },
+            { "snare", 0, { { 'c', 400, 900, -3, 3 }, { 'b', 200, 0, 1.5f, 1.5f } } },
+            { "tom", 0, { { 'c', 300, 700, -3, 2 } } },
+            { "hihat", 0, { { 'c', 400, 1200, -3, 2 }, { 'c', 2000, 5000, -2, 3 } } },
+            { "oh", 70, { { 'c', 250, 600, -2, 1.5f }, { 'c', 2000, 5000, -2.5f, 3 }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "bass", 0, { { 'c', 180, 450, -4, 1.5f }, { 'b', 80, 0, 1.5f, 1 } } },
+            { "dbass", 40, { { 'c', 150, 350, -4, 1.5f }, { 'b', 700, 0, 2, 1.4f } } },
+            { "egtr", 0, { { 'c', 200, 500, -3, 1.5f }, { 'h', 5000, 0, -2, 1 } } },
+            { "piano", 40, { { 'c', 200, 500, -3, 1.5f }, { 'c', 2000, 5000, -2.5f, 3 }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "vibes", 0, { { 'c', 300, 800, -3, 2 }, { 'h', 8000, 0, 1, 1 } } },
+            { "sax", 0, { { 'c', 400, 900, -3, 2 }, { 'c', 2000, 4000, -2.5f, 3 } } },
+            { "tpt", 0, { { 'c', 1500, 4000, -3, 3 } } },
+            { "vox", 90, { { 'c', 200, 500, -3, 1.5f }, { 'c', 2500, 6000, -2.5f, 4 }, { 'b', 3000, 0, 1.5f, 1 }, { 'h', 10000, 0, 1.5f, 1 } } } } },
+        { "Big band", "com el jazz però amb més cop: vents de secció sense duresa, bombo i caixa una mica més presents.", 0.85f, 0.75f, 0, {
+            { "kick", 35, { { 'c', 250, 600, -4, 2 }, { 'b', 80, 0, 2, 1.2f }, { 'b', 3000, 0, 1, 1.4f } } },
+            { "snare", 0, { { 'c', 400, 900, -3.5f, 3 }, { 'b', 200, 0, 2, 1.5f }, { 'b', 5000, 0, 1, 1 } } },
+            { "oh", 80, { { 'c', 250, 600, -2.5f, 1.5f }, { 'c', 2000, 5000, -2.5f, 3 }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "dbass", 40, { { 'c', 150, 350, -4, 1.5f }, { 'b', 700, 0, 2, 1.4f } } },
+            { "piano", 40, { { 'c', 200, 500, -3, 1.5f }, { 'c', 2000, 5000, -2.5f, 3 }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "tpt", 0, { { 'c', 1500, 4000, -3.5f, 3 }, { 'h', 10000, 0, 1, 1 } } },
+            { "tbn", 0, { { 'c', 200, 500, -3, 1.5f }, { 'b', 800, 0, 1, 1.4f }, { 'c', 1500, 3500, -3, 3 } } },
+            { "sax", 0, { { 'c', 400, 900, -3, 2 }, { 'c', 2000, 4000, -3, 3 } } },
+            { "brass", 0, { { 'c', 200, 500, -3, 1.5f }, { 'c', 1500, 4000, -3.5f, 3 } } },
+            { "vox", 90, { { 'c', 200, 500, -3, 1.5f }, { 'c', 2500, 6000, -2.5f, 4 }, { 'b', 3000, 0, 1.5f, 1 }, { 'h', 10000, 0, 1.5f, 1 } } } } },
+        { "Acústic / cantautor", "íntim i càlid: l'acústica sense ressonància de caixa i amb brillantor, la veu propera amb cos, la percussió suau.", 0.9f, 0.8f, 0, {
+            { "agtr", 90, { { 'c', 150, 350, -5, 2 }, { 'c', 700, 1200, -3.5f, 2 }, { 'b', 5000, 0, 1, 1 }, { 'h', 11000, 0, 2.5f, 1 } } },
+            { "ukulele", 0, { { 'c', 500, 1200, -3, 2 }, { 'h', 10000, 0, 2, 1 } } },
+            { "piano", 45, { { 'c', 200, 500, -3, 1.5f }, { 'c', 2000, 5000, -2.5f, 3 }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "perc", 50, { { 'b', 80, 0, 2, 1.4f }, { 'c', 300, 700, -4, 2 }, { 'b', 5000, 0, 2, 1.4f } } },
+            { "dbass", 40, { { 'c', 150, 350, -4, 1.5f }, { 'b', 700, 0, 1.5f, 1.4f } } },
+            { "cello", 50, { { 'c', 200, 400, -3, 1.5f }, { 'c', 2000, 4000, -3, 3 } } },
+            { "harmonica", 0, { { 'c', 1000, 3000, -4, 3 } } },
+            { "vox", 90, { { 'c', 200, 500, -3, 1.5f }, { 'c', 2500, 6000, -3, 4 }, { 'b', 3000, 0, 1.5f, 1 }, { 'h', 10000, 0, 2, 1 } } } } },
+        { "Folk / tradicional", "els melòdics sense estridència: el violí sense rasposa, l'acordió i el sac de gemecs sense nasalitat ni duresa, la flauta amb aire.", 0.9f, 0.8f, 0, {
+            { "violin", 180, { { 'c', 400, 900, -3, 2 }, { 'c', 2000, 5000, -3.5f, 3 }, { 'h', 10000, 0, 1, 1 } } },
+            { "accordion", 100, { { 'c', 300, 700, -3, 2 }, { 'c', 1500, 3500, -4, 3 } } },
+            { "bagpipes", 180, { { 'c', 1000, 3000, -5, 3 }, { 'c', 3500, 7000, -3, 3 } } },
+            { "flute", 250, { { 'c', 600, 1500, -3, 2 }, { 'c', 2000, 5000, -3, 3 }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "mandolin", 150, { { 'c', 500, 1200, -3, 2 }, { 'c', 2000, 4000, -2.5f, 3 }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "banjo", 130, { { 'c', 500, 1200, -3, 2 }, { 'c', 2000, 4000, -3, 3 }, { 'h', 10000, 0, 1, 1 } } },
+            { "agtr", 0, { { 'c', 150, 350, -5, 2 }, { 'c', 700, 1200, -3, 2 }, { 'h', 10000, 0, 2, 1 } } },
+            { "dbass", 40, { { 'c', 150, 350, -4, 1.5f }, { 'b', 700, 0, 1.5f, 1.4f } } },
+            { "perc", 60, { { 'b', 90, 0, 1.5f, 1.4f }, { 'c', 300, 700, -4, 2 }, { 'b', 5000, 0, 1.5f, 1.4f } } } } },
+        { "Funk / soul", "bombo i baix amb cop, caixa i charles molt nets; la guitarra rítmica prima i brillant; vents amb pegada.", 1, 1, 0, {
+            { "kick", 0, { { 'c', 250, 600, -6, 2 }, { 'b', 60, 0, 2.5f, 1.4f }, { 'b', 3000, 0, 2.5f, 1.4f } } },
+            { "snare", 0, { { 'c', 400, 900, -4.5f, 3 }, { 'b', 200, 0, 2, 1.5f }, { 'b', 5000, 0, 3, 1 }, { 'h', 10000, 0, 1, 1 } } },
+            { "hihat", 0, { { 'c', 400, 1200, -4, 2 }, { 'c', 2000, 5000, -2.5f, 3 }, { 'h', 10000, 0, 2.5f, 1 } } },
+            { "bass", 35, { { 'c', 180, 450, -4.5f, 1.5f }, { 'b', 80, 0, 2.5f, 1 }, { 'b', 800, 0, 2, 1.4f }, { 'b', 2500, 0, 2, 1.4f } } },
+            { "egtr", 130, { { 'l', 250, 0, -2, 1 }, { 'c', 2000, 4500, -2.5f, 3 }, { 'h', 8000, 0, 1.5f, 1 } } },
+            { "epiano", 0, { { 'c', 200, 500, -3, 1.5f }, { 'b', 1500, 0, 1, 1 } } },
+            { "organ", 0, { { 'c', 200, 500, -3, 1.5f }, { 'c', 2000, 4000, -2.5f, 3 } } },
+            { "brass", 0, { { 'c', 200, 500, -3, 1.5f }, { 'b', 1000, 0, 1, 1.4f }, { 'c', 1500, 4000, -3, 3 } } } } },
+        { "Llatí (salsa, cúmbia)", "percussió amb cos i pell (200 Hz i 5 kHz), el piano del montuno brillant i percussiu, metalls brillants però sense duresa.", 1, 1, 0, {
+            { "perc", 70, { { 'b', 200, 0, 1.5f, 1.5f }, { 'c', 400, 800, -3.5f, 2 }, { 'b', 5000, 0, 2.5f, 1.4f } } },
+            { "piano", 60, { { 'c', 200, 500, -4, 1.5f }, { 'b', 3000, 0, 2, 1.4f }, { 'h', 10000, 0, 2, 1 } } },
+            { "tpt", 150, { { 'c', 1500, 4000, -3, 3 }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "tbn", 0, { { 'c', 200, 500, -3, 1.5f }, { 'b', 1000, 0, 1, 1.4f }, { 'c', 1500, 3500, -3, 3 } } },
+            { "brass", 0, { { 'c', 200, 500, -3, 1.5f }, { 'c', 1500, 4000, -3, 3 }, { 'h', 10000, 0, 1, 1 } } },
+            { "bass", 0, { { 'c', 180, 450, -5, 1.5f }, { 'b', 80, 0, 2, 1 }, { 'b', 700, 0, 1.5f, 1.4f } } },
+            { "dbass", 35, { { 'c', 150, 350, -4, 1.5f }, { 'b', 80, 0, 1.5f, 1 }, { 'b', 700, 0, 1.5f, 1.4f } } },
+            { "choir", 140, { { 'c', 200, 500, -3.5f, 1.5f }, { 'c', 2500, 6000, -3, 4 }, { 'h', 10000, 0, 2, 1 } } } } },
+        { "Reggae", "baix rodó i fosc (molt de greu, sense grunyit), bombo profund sense clic, caixa de cèrcol seca, guitarra del contratemps prima.", 1, 1, 0, {
+            { "bass", 30, { { 'b', 70, 0, 3, 1 }, { 'c', 180, 450, -4, 1.5f }, { 'x', 3500, 0, 0, 1 } } },
+            { "synthbass", 25, { { 'b', 60, 0, 3, 1 }, { 'c', 180, 450, -4, 1.5f }, { 'x', 3500, 0, 0, 1 } } },
+            { "kick", 35, { { 'c', 250, 600, -6, 2 }, { 'b', 60, 0, 2.5f, 1.4f }, { 'b', 2500, 0, 1, 1.4f } } },
+            { "snare", 0, { { 'c', 400, 900, -4, 3 }, { 'b', 250, 0, 1, 1.5f }, { 'b', 5000, 0, 3, 1 } } },
+            { "hihat", 0, { { 'c', 400, 1200, -4, 2 }, { 'h', 10000, 0, 2, 1 } } },
+            { "egtr", 200, { { 'b', 1800, 0, 2, 1.4f }, { 'c', 2000, 4500, -2.5f, 3 } } },
+            { "organ", 150, { { 'c', 200, 500, -4, 1.5f }, { 'c', 2000, 4000, -3, 3 } } },
+            { "keys", 150, { { 'c', 200, 500, -3.5f, 1.5f } } } } },
+        { "Electrònica", "subgreus amples i nets (bombo i baix a 50 Hz, buidat a 300-400), sintetitzadors oberts, la veu moderna i brillant.", 1, 1, 1, {
+            { "kick", 30, { { 'c', 250, 600, -7, 2 }, { 'b', 50, 0, 3, 1.6f }, { 'b', 5000, 0, 2, 1.4f } } },
+            { "synthbass", 25, { { 'c', 180, 450, -5, 1.5f }, { 'b', 50, 0, 3, 1.4f } } },
+            { "bass", 30, { { 'c', 180, 450, -5, 1.5f }, { 'b', 60, 0, 2.5f, 1.4f }, { 'b', 800, 0, 1, 1.4f } } },
+            { "snare", 0, { { 'c', 400, 900, -4, 3 }, { 'b', 200, 0, 1.5f, 1.5f }, { 'b', 6000, 0, 2, 1 }, { 'h', 12000, 0, 1.5f, 1 } } },
+            { "hihat", 0, { { 'c', 400, 1200, -4, 2 }, { 'h', 12000, 0, 2.5f, 1 } } },
+            { "synth", 60, { { 'c', 200, 500, -4, 1.5f }, { 'h', 10000, 0, 2, 1 } } },
+            { "keys", 70, { { 'c', 200, 500, -4, 1.5f }, { 'h', 10000, 0, 2, 1 } } },
+            { "vox", 120, { { 'c', 200, 500, -4, 1.5f }, { 'c', 800, 1500, -3, 3 }, { 'c', 2500, 6000, -3, 4 }, { 'b', 4000, 0, 2, 1 }, { 'h', 12000, 0, 3, 1 } } } } },
+        { "Clàssica (cor i orquestra)", "transparent: només treure ressonàncies, amb talls suaus; els greus de l'orquestra es respecten (LO CUT baixos).", 0.6f, 0.4f, 0, {
+            { "choir", 80, { { 'c', 200, 500, -2.5f, 1.5f }, { 'c', 2500, 5000, -2, 4 }, { 'h', 10000, 0, 1, 1 } } },
+            { "vox", 80, { { 'c', 200, 500, -2.5f, 1.5f }, { 'c', 2500, 6000, -2, 4 }, { 'h', 10000, 0, 1, 1 } } },
+            { "strings", 50, { { 'c', 200, 500, -2, 1.5f }, { 'c', 2000, 5000, -2.5f, 3 } } },
+            { "violin", 150, { { 'c', 400, 900, -2, 2 }, { 'c', 2000, 5000, -2.5f, 3 } } },
+            { "cello", 40, { { 'c', 200, 400, -2.5f, 1.5f }, { 'c', 2000, 4000, -2, 3 } } },
+            { "dbass", 30, { { 'c', 150, 350, -3, 1.5f } } },
+            { "bassoon", 35, { { 'c', 200, 500, -2, 1.5f } } },
+            { "horn", 50, { { 'c', 200, 500, -2, 1.5f }, { 'c', 1500, 3500, -2, 3 } } },
+            { "timpani", 25, { { 'c', 200, 500, -3, 2 } } },
+            { "harp", 40, { { 'c', 200, 500, -2, 1.5f } } },
+            { "piano", 30, { { 'c', 200, 500, -2.5f, 1.5f }, { 'c', 2000, 5000, -2, 3 } } } } },
+        { "Gospel", "un cor gran i obert sense duresa, l'orgue amb cos, baix i bombo amb pes, el solista al davant.", 1, 1, 0, {
+            { "choir", 120, { { 'c', 200, 500, -3, 1.5f }, { 'c', 2500, 5000, -3, 4 }, { 'h', 10000, 0, 2.5f, 1 } } },
+            { "vox", 100, { { 'c', 200, 500, -4, 1.5f }, { 'c', 800, 1500, -3, 3 }, { 'c', 2500, 6000, -3, 4 }, { 'b', 3500, 0, 2.5f, 1 }, { 'h', 10000, 0, 2, 1 } } },
+            { "organ", 50, { { 'c', 200, 500, -3, 1.5f }, { 'c', 2000, 4000, -3, 3 } } },
+            { "bass", 0, { { 'c', 180, 450, -5, 1.5f }, { 'b', 70, 0, 2.5f, 1 }, { 'b', 800, 0, 1.5f, 1.4f } } },
+            { "kick", 0, { { 'c', 250, 600, -6, 2 }, { 'b', 60, 0, 2.5f, 1.4f }, { 'b', 3500, 0, 2, 1.4f } } },
+            { "piano", 0, { { 'c', 200, 500, -4, 1.5f }, { 'c', 2000, 5000, -3, 3 }, { 'h', 10000, 0, 2, 1 } } } } },
+        { "Orquestra de ball (festa major)", "per a l'aire lliure i molt volum: la veu molt intel·ligible, els vents sense estridència, bombo i caixa amb cop.", 1, 1, 0, {
+            { "vox", 120, { { 'c', 200, 500, -4, 1.5f }, { 'c', 800, 1500, -3, 3 }, { 'c', 2500, 6000, -3.5f, 4 }, { 'b', 3000, 0, 2.5f, 1 }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "choir", 130, { { 'c', 200, 500, -3.5f, 1.5f }, { 'c', 2500, 6000, -3, 4 }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "kick", 0, { { 'c', 250, 600, -6, 2 }, { 'b', 60, 0, 2, 1.4f }, { 'b', 3500, 0, 3, 1.4f } } },
+            { "snare", 0, { { 'c', 400, 900, -5, 3 }, { 'b', 200, 0, 2, 1.5f }, { 'b', 5000, 0, 2, 1 } } },
+            { "tpt", 150, { { 'c', 1500, 4000, -4, 3 } } },
+            { "tbn", 0, { { 'c', 200, 500, -3, 1.5f }, { 'c', 1500, 3500, -3.5f, 3 } } },
+            { "sax", 0, { { 'c', 400, 900, -4, 2 }, { 'c', 2000, 4000, -3.5f, 3 } } },
+            { "brass", 0, { { 'c', 200, 500, -3, 1.5f }, { 'c', 1500, 4000, -4, 3 } } },
+            { "synth", 0, { { 'c', 200, 500, -4, 1.5f } } },
+            { "keys", 0, { { 'c', 200, 500, -4, 1.5f } } } } },
+        { "Teatre / musical", "la veu de micro de diadema, sense el ressò del pit, amb claredat i aire; la banda li deixa lloc (un buidat suau a 2,5 kHz).", 1, 0.8f, 0, {
+            { "vox", 130, { { 'c', 200, 500, -4, 1.5f }, { 'c', 600, 1000, -3, 2 }, { 'c', 2500, 6000, -3, 4 }, { 'b', 3000, 0, 2, 1 }, { 'h', 10000, 0, 2, 1 } } },
+            { "speech", 130, { { 'c', 200, 500, -4, 1.5f }, { 'c', 600, 1000, -3, 2 }, { 'c', 2500, 6000, -3, 4 }, { 'b', 3000, 0, 2, 1 }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "choir", 130, { { 'c', 200, 500, -3, 1.5f }, { 'c', 2500, 6000, -3, 4 }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "piano", 0, { { 'c', 200, 500, -4, 1.5f }, { 'b', 2500, 0, -1.5f, 1 }, { 'h', 10000, 0, 1, 1 } } },
+            { "synth", 0, { { 'c', 200, 500, -3.5f, 1.5f }, { 'b', 2500, 0, -1.5f, 1 } } },
+            { "keys", 0, { { 'c', 200, 500, -3.5f, 1.5f }, { 'b', 2500, 0, -1.5f, 1 } } },
+            { "strings", 0, { { 'c', 200, 500, -3, 1.5f }, { 'c', 2000, 5000, -3, 3 } } },
+            { "egtr", 0, { { 'c', 200, 500, -4, 1.5f }, { 'c', 2000, 4500, -3.5f, 3 }, { 'x', 9000, 0, 0, 1 } } } } },
+        { "Xerrada / conferència", "la paraula intel·ligible i sense el ressò del pit (micros de solapa i de diadema), sense greus que s'acumulin a la sala.", 1, 1, 0, {
+            { "speech", 130, { { 'c', 200, 500, -4.5f, 1.5f }, { 'c', 600, 1000, -2.5f, 2 }, { 'c', 2500, 6000, -3, 4 }, { 'b', 3000, 0, 2.5f, 1 }, { 'h', 10000, 0, 1, 1 } } },
+            { "vox", 120, { { 'c', 200, 500, -4, 1.5f }, { 'c', 2500, 6000, -3, 4 }, { 'b', 3000, 0, 2, 1 }, { 'h', 10000, 0, 1, 1 } } },
+            { "crowd", 150, { { 'c', 200, 500, -3, 1 }, { 'b', 3000, 0, 2, 1 } } } } },
+        { "Missa / celebració", "sales que ressonen (esglésies): la paraula sense greus que s'acumulin i amb claredat; el cant i l'orgue, sense fang.", 1, 1, 0, {
+            { "speech", 150, { { 'c', 200, 500, -5, 1.5f }, { 'c', 2500, 6000, -3, 4 }, { 'b', 3000, 0, 2.5f, 1 }, { 'h', 10000, 0, 1, 1 } } },
+            { "vox", 120, { { 'c', 200, 500, -4.5f, 1.5f }, { 'c', 2500, 6000, -3, 4 }, { 'b', 3500, 0, 2, 1 }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "choir", 120, { { 'c', 200, 500, -4, 1.5f }, { 'c', 2500, 6000, -2.5f, 4 }, { 'h', 10000, 0, 1.5f, 1 } } },
+            { "organ", 40, { { 'c', 200, 500, -4, 1.5f }, { 'c', 2000, 4000, -2.5f, 3 } } },
+            { "agtr", 100, { { 'c', 150, 350, -5, 2 }, { 'c', 700, 1200, -3, 2 }, { 'h', 10000, 0, 2, 1 } } },
+            { "piano", 0, { { 'c', 200, 500, -4, 1.5f }, { 'c', 2000, 5000, -3, 3 }, { 'h', 10000, 0, 1.5f, 1 } } } } } };
+    return v;
+}
+// L'estil d'un perfil (un dels de fàbrica; si no, cap: les receptes tal com són)
+inline const EqStyle* eqStyle (const std::string& profile)
+{
+    for (const auto& s : eqStyles()) if (profile == s.profile) return &s;
+    return nullptr;
+}
+inline const StyleRecipe* styleRecipe (const std::string& key, const std::string& profile)
+{
+    if (const auto* st = eqStyle (profile)) for (const auto& r : st->r) if (key == r.key) return &r;
+    return nullptr;
+}
+// La recepta d'un instrument amb un estil, i si és la seva (si no, la de sempre: l'estil la fa més suau o més forta)
+inline const std::vector<Move>& recipe (const std::string& key, const std::string& profile = {})
+{
+    if (const auto* r = styleRecipe (key, profile); r != nullptr && ! r->moves.empty()) return r->moves;
+    return baseRecipe (key);
+}
+// El LO CUT de partida d'un instrument amb un estil (Hz; 0: no se sap què és)
+inline int lcFor (const std::string& key, const std::string& profile = {})
+{
+    if (const auto* r = styleRecipe (key, profile); r != nullptr && r->lc > 0) return r->lc;
+    const auto* s = source (key);
+    return s != nullptr ? s->lc : 0;
+}
+
+// Quant sobresurt l'espectre a cada banda (dB): la mitjana de mitja octava menys la de dues octaves (a les vores, la
+// recta), dins del que val (per sobre del LO CUT i per sota de 16 kHz). Un bony (una ressonància, el fang) surt
+// positiu; la inclinació general de l'instrument, no.
 inline std::vector<float> excess (const std::vector<float>& spec, float lcHz, std::vector<bool>& valid)
 {
     const int n = kSpecBands;
@@ -655,30 +898,56 @@ inline std::vector<float> excess (const std::vector<float>& spec, float lcHz, st
     std::vector<float> ex ((size_t) n, 0.0f);
     if ((int) spec.size() != n) return ex;
     for (int i = 0; i < n; ++i) valid[(size_t) i] = specFreq (i) >= 1.4 * lcHz && specFreq (i) <= 16000.0 && spec[(size_t) i] > -110.0f;
-    auto mean = [&] (int i, int w)
+    // (el valor a i de la recta que passa pel mig de les bandes del voltant: al mig, la mitjana; a les vores, on el
+    // voltant només és d'un costat, sense el biaix de la inclinació)
+    auto at = [&] (int i, int w)
     {
-        double s = 0.0; int k = 0;
-        for (int j = std::max (0, i - w); j <= std::min (n - 1, i + w); ++j) if (valid[(size_t) j]) { s += spec[(size_t) j]; ++k; }
-        return k > 0 ? s / k : 0.0;
+        double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0; int k = 0;
+        for (int j = std::max (0, i - w); j <= std::min (n - 1, i + w); ++j)
+            if (valid[(size_t) j]) { const double x = j - i, y = spec[(size_t) j]; sx += x; sy += y; sxx += x * x; sxy += x * y; ++k; }
+        if (k == 0) return 0.0;
+        const double den = k * sxx - sx * sx;
+        if (k < 2 || std::abs (den) < 1e-9) return sy / k;
+        return (sy - (k * sxy - sx * sy) / den * sx) / k;
     };
-    for (int i = 0; i < n; ++i) if (valid[(size_t) i]) ex[(size_t) i] = (float) (mean (i, 1) - mean (i, 6));
+    for (int i = 0; i < n; ++i) if (valid[(size_t) i]) ex[(size_t) i] = (float) (at (i, 1) - at (i, 6));
     return ex;
 }
 
 // Una freqüència arrodonida com la diria un tècnic: 418 -> 420, 3370 -> 3400
 inline float niceFreq (double f) { const double step = f < 100 ? 1 : f < 1000 ? 10 : 100; return (float) (std::round (f / step) * step); }
 
-// L'EQ de partida d'un instrument amb el que se n'ha sentit (spec buit: només els realços de la recepta). lcHz: el LO
-// CUT que es proposa (per sota, no es busca res). Bandes de la Pro-Q (ProEq.h), ordenades per freqüència.
-inline std::vector<pq::Band> eqFor (const std::string& key, const std::vector<float>& spec, float lcHz)
+// Com de fort és l'EQ de partida: els talls i els realços de les receptes, per kEqBite (1: els de les receptes tal
+// com són; 1,3: una mica més, el que es va triar a la prova de so). Un bony compta a partir de kMinExcess dB.
+constexpr float kEqBite = 1.3f, kMinExcess = 1.5f;
+inline float round05 (double v) { return (float) (std::round (2.0 * v) / 2.0); }
+
+// Una campana o una prestatgeria de la recepta (A dB, ja per kEqBite) amb el que sobresurt allà (e, dB; 0 si no s'ha
+// mesurat): si ja n'hi ha prou (un realç on ja sobresurt kMinExcess, un buidat on ja hi ha un clot), res; si no, la
+// meitat del que sobresurt menys (o del clot, més), fins a 1,5 vegades la recepta. A mig dB.
+inline float adaptGain (double a, double e)
 {
-    constexpr float kMinExcess = 2.0f;                // un bony, a partir d'aquí
+    if (a > 0.0 ? e >= kMinExcess : e <= -kMinExcess) return 0.0f;
+    const double v = a - 0.5 * e;
+    return round05 (a > 0.0 ? std::clamp (v, 0.0, 1.5 * a) : std::clamp (v, 1.5 * a, 0.0));
+}
+
+// L'EQ de partida d'un instrument amb el que se n'ha sentit (spec buit: només la recepta). lcHz: el LO CUT que es
+// proposa (per sota, no es busca res). profile: l'estil (el perfil de la mescla; "": les receptes tal com són). Bandes
+// de la Pro-Q (ProEq.h), ordenades per freqüència.
+inline std::vector<pq::Band> eqFor (const std::string& key, const std::vector<float>& spec, float lcHz, const std::string& profile = {})
+{
     std::vector<bool> valid;
     const auto ex = excess (spec, lcHz, valid);
     const bool measured = (int) spec.size() == kSpecBands;
     auto bandOf = [] (double f) { return std::clamp ((int) std::lround (6.0 * std::log2 (f / 25.0) - 0.5), 0, kSpecBands - 1); };
+    // (amb la recepta pròpia de l'estil, tal com és; amb la de sempre, la força i l'aire de l'estil)
+    const auto* st = eqStyle (profile);
+    const bool own = styleRecipe (key, profile) != nullptr && ! styleRecipe (key, profile)->moves.empty();
+    const float cutK = kEqBite * (st != nullptr && ! own ? st->cut : 1.0f), boostK = kEqBite * (st != nullptr && ! own ? st->boost : 1.0f);
+    const float air = st != nullptr && ! own ? st->air : 0.0f;
     std::vector<pq::Band> cuts, out;
-    for (const auto& m : recipe (key))
+    for (const auto& m : recipe (key, profile))
     {
         if (m.t != 'c' || ! measured) continue;
         int best = -1;
@@ -698,7 +967,8 @@ inline std::vector<pq::Band> eqFor (const std::string& key, const std::vector<fl
         pq::Band b;
         b.shape = pq::Bell;
         b.f = niceFreq (std::clamp (specFreq (best + d), (double) m.lo, (double) m.hi));
-        b.g = -std::clamp (std::round (2.5 * ex[(size_t) best]) / 2.0, 2.0, (double) -m.g);   // (1,25 vegades el bony, a mig dB)
+        // (1,25 vegades el bony, per kEqBite, fins al de la recepta per kEqBite; a mig dB)
+        b.g = -std::clamp ((double) round05 (1.25 * cutK * ex[(size_t) best]), 2.0, std::max (2.0, (double) round05 (-m.g * cutK)));
         b.q = m.q;
         // dos talls a menys d'un terç d'octava: el més fort
         bool merged = false;
@@ -707,27 +977,39 @@ inline std::vector<pq::Band> eqFor (const std::string& key, const std::vector<fl
         if (! merged) cuts.push_back (b);
     }
     out = cuts;
-    for (const auto& m : recipe (key))
+    auto mean = [&] (int from, int to)                     // el que sobresurt de mitjana entre dues bandes (0: no s'ha mesurat)
+    {
+        double s = 0.0; int k = 0;
+        for (int i = std::max (0, from); i <= std::min (kSpecBands - 1, to); ++i) if (measured && valid[(size_t) i]) { s += ex[(size_t) i]; ++k; }
+        return k > 0 ? s / k : 0.0;
+    };
+    for (const auto& m : recipe (key, profile))
     {
         pq::Band b;
+        auto amount = [&] (double g) { return g > 0.0 ? g * boostK : g * cutK; };
         if (m.t == 'b')
         {
             const int i = bandOf (m.lo);
-            if (measured && valid[(size_t) i] && ex[(size_t) i] >= kMinExcess) continue;          // (ja sobresurt)
             bool near = false;
             for (const auto& c : cuts) near |= std::abs (std::log2 (c.f / m.lo)) < 0.5;
             if (near) continue;
-            b.shape = pq::Bell; b.f = m.lo; b.g = m.g; b.q = m.q;
+            b.shape = pq::Bell; b.f = m.lo; b.q = m.q;
+            b.g = adaptGain (amount (m.g), measured && valid[(size_t) i] ? ex[(size_t) i] : 0.0);
         }
         else if (m.t == 'h')
         {
-            double s = 0.0; int k = 0;
-            for (int i = bandOf (m.lo); i < kSpecBands; ++i) if (measured && valid[(size_t) i]) { s += ex[(size_t) i]; ++k; }
-            if (k > 0 && s / k >= kMinExcess) continue;                                             // (ja n'hi ha prou)
-            b.shape = pq::HighShelf; b.f = m.lo; b.g = m.g; b.q = 1.0;
+            b.shape = pq::HighShelf; b.f = m.lo; b.q = 1.0;
+            b.g = adaptGain (amount (m.g) + (m.g > 0 ? air : 0.0f), mean (bandOf (m.lo), kSpecBands - 1));
+        }
+        else if (m.t == 'l')
+        {
+            if (m.lo <= 1.4f * lcHz) continue;                                                     // (el LO CUT ja hi és)
+            b.shape = pq::LowShelf; b.f = m.lo; b.q = 1.0;
+            b.g = adaptGain (amount (m.g), mean (0, bandOf (m.lo)));
         }
         else if (m.t == 'x') { b.shape = pq::HighCut; b.f = m.lo; b.g = 0.0; b.q = 1.0; b.slope = 12; }
         else continue;
+        if (b.shape != pq::HighCut && std::abs (b.g) < 0.5) continue;                              // (res a fer)
         out.push_back (b);
     }
     std::sort (out.begin(), out.end(), [] (const pq::Band& a, const pq::Band& b) { return a.f < b.f; });
@@ -766,8 +1048,22 @@ inline CompRecipe compRecipe (const std::string& key)
     return it != r.end() ? it->second : CompRecipe { 3, 20, 200, 2, 3 };       // (no se sap què és)
 }
 
-// Quant canvia el nivell (dB) l'espectre que s'ha sentit si hi passen el LO CUT (12 dB/oct) i l'EQ
-inline double filterChange (const std::vector<float>& spec, float lcHz, const std::vector<pq::Band>& eq, double fs = 48000.0)
+// La ponderació K (ITU-R BS.1770, la dels loudness meters: la prestatgeria de +4 dB d'aguts i el passa-alts de greus;
+// els coeficients de 48 kHz): quant hi pesa la freqüència f (dB)
+inline double kWeightDb (double f)
+{
+    static const double c[2][5] = { { 1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585 },
+                                     { 1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621 } };
+    const double w = 2.0 * 3.14159265358979323846 * std::min (f, 23900.0) / 48000.0;
+    const std::complex<double> z1 = std::polar (1.0, -w), z2 = std::polar (1.0, -2.0 * w);
+    double db = 0.0;
+    for (const auto& k : c) db += 20.0 * std::log10 (std::abs ((k[0] + k[1] * z1 + k[2] * z2) / (1.0 + k[3] * z1 + k[4] * z2)));
+    return db;
+}
+
+// Quant canvia el nivell (dB) l'espectre que s'ha sentit si hi passen el LO CUT (12 dB/oct) i l'EQ. kw: el del so
+// filtrat ponderat K respecte del filtrat sense ponderar (el que hi afegeix la ponderació: el volum que se sent)
+inline double filterChange (const std::vector<float>& spec, float lcHz, const std::vector<pq::Band>& eq, double fs = 48000.0, bool kw = false)
 {
     if ((int) spec.size() != kSpecBands) return 0.0;
     std::vector<std::pair<std::array<pq::Sos, pq::kMaxSos>, int>> sos;
@@ -779,7 +1075,9 @@ inline double filterChange (const std::vector<float>& spec, float lcHz, const st
         double g = 0.0;
         if (lcHz > 0.0f) { const double u = std::pow (f / lcHz, 4.0); g += 10.0 * std::log10 (u / (1.0 + u)); }
         for (const auto& [x, n] : sos) g += pq::magDb (x.data(), n, f, fs);                  // (20·log|H| = dB de potència)
-        before += p; after += p * std::pow (10.0, g / 10.0);
+        const double pf = p * std::pow (10.0, g / 10.0);
+        if (kw) { before += pf; after += pf * std::pow (10.0, kWeightDb (f) / 10.0); }
+        else    { before += p;  after += pf; }
     }
     return before > 0.0 ? 10.0 * std::log10 (after / before) : 0.0;
 }
@@ -792,6 +1090,11 @@ struct CompPlan
     float gr = 0;                 // la reducció mitjana dels moments forts (dB)
     float peak = -120;            // el pic dels moments forts a l'entrada del canal (dBFS; peakLevel)
     float gain = 0;               // el GAIN del compressor: els pics en surten com hi han entrat (-6..+24, a mig dB)
+    // (per a la mescla) el volum dels moments forts (dBFS RMS, la mitjana de l'energia dels últims kRecentSecs segons) amb
+    // el LO CUT i l'EQ, abans del compressor (in) i després (out, sense el GAIN), i el que hi canvien el LO CUT i l'EQ (shift)
+    float in = -120, out = -120, shift = 0;
+    // el mateix, de tota l'escolta (el que guarda el Listener: com a molt, els últims 5 minuts)
+    float inAll = -120, outAll = -120;
 };
 // Quin nivell té (dBFS, l'energia mitjana) un histograma del detector desplaçat 'shift' dB, i a la sortida del compressor
 inline double histLevel (const std::vector<double>& h, double shift, double t = 1e9, double r = 1.0, double w = 0.0)
@@ -807,7 +1110,10 @@ inline double histLevel (const std::vector<double>& h, double shift, double t = 
     return n > 0.0 ? 10.0 * std::log10 (e / n) : -120.0;
 }
 // lis: el que s'ha sentit (el compressor s'hi simula: Listener::simulate); shift: el que hi canvien el LO CUT i l'EQ
-inline CompPlan compFor (const std::string& key, const Listener& lis, double shift = 0.0)
+// (filterChange: una estimació, el nivell mitjà). in: si lis ja és el so que arriba al compressor (passat pel LO CUT i
+// l'EQ de debò: l'EQ també canvia la relació entre els pics i l'RMS, i això no ho diu cap desplaçament), el de l'entrada
+// del canal: els pics que n'han de sortir (GAIN)
+inline CompPlan compFor (const std::string& key, const Listener& lis, double shift = 0.0, const Listener* in = nullptr)
 {
     CompPlan p;
     if (! key.empty() && source (key) == nullptr) return p;               // ("": no se sap què és; la recepta genèrica)
@@ -817,7 +1123,7 @@ inline CompPlan compFor (const std::string& key, const Listener& lis, double shi
     const auto none = run (1e3);
     if (none.in <= -119.0) return p;
     p.ok = true; p.ratio = r.ratio; p.att = r.att; p.rel = r.rel; p.knee = r.knee;
-    p.peak = (float) lis.peakLevel();
+    p.peak = (float) (in != nullptr ? *in : lis).peakLevel();
     Listener::Sim at;
     if (r.gr <= 0.0f)
     {
@@ -839,7 +1145,17 @@ inline CompPlan compFor (const std::string& key, const Listener& lis, double shi
         at = run (p.thr);
     }
     p.gr = (float) (none.in - at.out);
-    p.gain = (float) (std::round (2.0 * std::clamp ((double) p.peak - at.outPk, -6.0, 24.0)) / 2.0);
+    p.in = (float) none.in; p.out = (float) at.out; p.shift = (float) shift;
+    // (la mescla, amb tota l'escolta: el mateix compressor sobre tot el que guarda; l'entrada no depèn del compressor)
+    if (lis.spanSecs() > Listener::kRecentSecs + Listener::kBlockSec)
+    {
+        const auto all = lis.simulate (shift, p.thr, r.ratio, w, r.att, r.rel, hold, 1e9);
+        p.inAll = (float) all.in; p.outAll = (float) all.out;
+    }
+    else { p.inAll = p.in; p.outAll = p.out; }
+    // els pics, com hi han entrat: el que hi canvien el LO CUT i l'EQ (inPk: el 95è percentil, a l'entrada del
+    // compressor) i el que en treu el compressor (grPk)
+    p.gain = (float) (std::round (2.0 * std::clamp ((double) p.peak - at.inPk + at.grPk, -6.0, 24.0)) / 2.0);
     return p;
 }
 
@@ -902,6 +1218,160 @@ inline CompApply compApply (const CompPlan& p, float targetPeak, float trimNow, 
     a.thr = (float) (std::round (2.0 * std::clamp ((double) p.thr + a.trimAdd, -60.0, 0.0)) / 2.0);
     a.gain = p.gain;
     return a;
+}
+
+// ---- La mescla de partida (els faders) ------------------------------------------------------------------------------
+// On va cada instrument respecte de la veu principal (LU: el volum que se sent, l'RMS ponderat K dels moments forts):
+// el bombo i el baix una mica per sota, les guitarres i els teclats més avall, el charles encara més. Un punt de partida
+// per a una banda; després, a l'orella.
+inline float mixTarget (const std::string& key)
+{
+    static const std::map<std::string, float> t = {
+        { "vox", 0 }, { "speech", 0 }, { "choir", -6 },
+        { "kick", -4 }, { "snare", -5 }, { "tom", -8 }, { "hihat", -14 }, { "oh", -10 }, { "perc", -10 }, { "tamb", -14 },
+        { "shaker", -15 }, { "timpani", -8 }, { "marimba", -8 }, { "vibes", -8 }, { "glock", -12 },
+        { "bass", -5 }, { "dbass", -5 }, { "synthbass", -5 },
+        { "gtr", -7 }, { "egtr", -6 }, { "agtr", -7 }, { "banjo", -8 }, { "mandolin", -8 }, { "ukulele", -8 }, { "sitar", -8 },
+        { "zither", -9 }, { "harp", -9 },
+        { "piano", -6 }, { "epiano", -7 }, { "organ", -8 }, { "synth", -8 }, { "harpsi", -8 }, { "keys", -7 }, { "accordion", -7 },
+        { "tpt", -7 }, { "tbn", -8 }, { "horn", -8 }, { "brass", -7 }, { "sax", -6 }, { "flute", -8 }, { "clar", -8 },
+        { "oboe", -8 }, { "bassoon", -9 }, { "wind", -8 }, { "harmonica", -7 }, { "bagpipes", -7 },
+        { "violin", -7 }, { "cello", -8 }, { "strings", -8 },
+        { "crowd", -18 } };
+    auto it = t.find (key);
+    return it != t.end() ? it->second : -10.0f;                          // (no se sap què és)
+}
+// La taula personalitzada (Canal → Prioritats de la mescla...): només els que s'han canviat (la clau de l'instrument;
+// "*": quan no se sap què és). Es desa com a text: "kick=-2;vox=0;*=-12".
+using MixTargets = std::map<std::string, float>;
+inline float mixTarget (const std::string& key, const MixTargets& custom)
+{
+    const auto it = custom.find (source (key) != nullptr ? key : std::string ("*"));
+    return it != custom.end() ? it->second : mixTarget (key);
+}
+inline std::string mixTargetsText (const MixTargets& m)
+{
+    std::string s;
+    for (const auto& [k, v] : m)
+    {
+        char num[32];
+        std::snprintf (num, sizeof num, "%g", (double) v);
+        s += (s.empty() ? "" : ";") + k + "=" + num;
+    }
+    return s;
+}
+inline MixTargets parseMixTargets (const std::string& s)
+{
+    MixTargets m;
+    size_t at = 0;
+    while (at < s.size())
+    {
+        const size_t end = std::min (s.find (';', at), s.size()), eq = s.find ('=', at);
+        if (eq != std::string::npos && eq < end)
+        {
+            const std::string k = s.substr (at, eq - at);
+            char* stop = nullptr;
+            const std::string num = s.substr (eq + 1, end - eq - 1);
+            const double v = std::strtod (num.c_str(), &stop);
+            if (stop != num.c_str() && (k == "*" || source (k) != nullptr) && std::isfinite (v)) m[k] = (float) std::clamp (v, -40.0, 20.0);
+        }
+        at = end + 1;
+    }
+    return m;
+}
+// Els perfils (estils de música i d'acte): la taula de mixTarget amb els canvis de cada un (com MixTargets, en text). Un
+// punt de partida per a cada estil; el control en pot desar més (userProfilesText). El primer, la taula tal com és.
+struct MixProfile { const char* name; const char* desc; const char* targets; };
+inline const std::vector<MixProfile>& mixProfiles()
+{
+    static const std::vector<MixProfile> v = {
+        { "Per defecte (pop-rock)", "La taula de Console Lab: la veu al davant, el bombo i el baix a prop, les guitarres i els teclats per sota.", "" },
+        { "Rock", "Bateria i guitarres elèctriques al davant; els teclats, de farciment.",
+          "kick=-3;snare=-3;tom=-6;oh=-9;hihat=-13;bass=-4;egtr=-4;agtr=-8;keys=-8;piano=-8;organ=-8;synth=-9;choir=-7" },
+        { "Pop", "La veu i els cors al davant; teclats i sintetitzadors amb pes, la bateria neta.",
+          "choir=-5;hihat=-13;synth=-6;keys=-6;synthbass=-4;egtr=-7" },
+        { "Metal", "Bombo i caixa molt presents, guitarres a dalt; els teclats, de fons.",
+          "kick=-2;snare=-3;tom=-5;oh=-10;bass=-4;egtr=-3;keys=-10;synth=-10;choir=-8" },
+        { "Jazz", "La bateria sona pels aeris (els micros de prop, fluixos); contrabaix, piano i vents solistes al davant.",
+          "kick=-10;snare=-9;tom=-11;hihat=-12;oh=-6;bass=-4;dbass=-3;piano=-3;epiano=-4;organ=-5;sax=-2;tpt=-3;tbn=-4;brass=-4;clar=-4;flute=-5;egtr=-5;gtr=-5;vibes=-5" },
+        { "Big band", "Les seccions de vent al davant; la bateria sosté, el contrabaix i el piano de base.",
+          "brass=-2;tpt=-2;tbn=-3;sax=-2;horn=-4;kick=-8;snare=-7;oh=-7;hihat=-12;tom=-9;dbass=-4;bass=-5;piano=-5;egtr=-8;gtr=-8" },
+        { "Acústic / cantautor", "La veu i l'instrument que l'acompanya; la percussió, discreta.",
+          "agtr=-3;gtr=-3;piano=-4;ukulele=-5;mandolin=-5;banjo=-5;dbass=-6;bass=-7;kick=-9;snare=-10;perc=-8;shaker=-14;cello=-6;violin=-5;harmonica=-5;accordion=-5;choir=-7" },
+        { "Folk / tradicional", "Els instruments melòdics al davant (violí, acordió, sac de gemecs, flauta); la percussió, de pols.",
+          "violin=-4;accordion=-4;bagpipes=-4;flute=-5;mandolin=-5;banjo=-5;agtr=-5;gtr=-6;dbass=-6;perc=-7;tamb=-10;kick=-8;snare=-9" },
+        { "Funk / soul", "Baix i bombo amb molt pes, caixa al davant; els cors i els vents responen.",
+          "choir=-4;kick=-3;snare=-3;hihat=-11;bass=-2;egtr=-5;epiano=-5;organ=-5;keys=-6;brass=-4;tpt=-4;tbn=-5;sax=-4;perc=-8" },
+        { "Llatí (salsa, cúmbia)", "La percussió i els metalls al davant, el piano i el baix fan el montuno; la bateria, menys.",
+          "choir=-4;perc=-4;tamb=-10;shaker=-11;brass=-3;tpt=-3;tbn=-4;sax=-4;piano=-4;bass=-3;dbass=-3;kick=-6;snare=-7;hihat=-14;egtr=-8;agtr=-7" },
+        { "Reggae", "Baix i bombo a dalt de tot, la caixa clara; guitarra i orgue fan el contratemps.",
+          "choir=-5;kick=-3;snare=-4;hihat=-12;bass=-1;synthbass=-1;organ=-7;keys=-7;egtr=-8;brass=-6;perc=-9" },
+        { "Electrònica", "El bombo i els sintetitzadors manen; el baix, sintetitzat i ample.",
+          "synth=-2;synthbass=-2;keys=-4;kick=-2;snare=-5;hihat=-10;perc=-8;bass=-3;egtr=-8;choir=-6" },
+        { "Clàssica (cor i orquestra)", "El cor i les cordes al davant, els vents per seccions; els solistes, una mica per sobre.",
+          "vox=-2;choir=0;strings=-2;violin=-2;cello=-3;dbass=-5;flute=-4;clar=-4;oboe=-4;bassoon=-5;horn=-4;tpt=-5;tbn=-6;brass=-5;timpani=-8;harp=-5;piano=-2;perc=-10" },
+        { "Gospel", "El cor gairebé tan amunt com el solista; l'orgue i el piano, de base.",
+          "choir=-2;organ=-4;piano=-4;keys=-5;bass=-4;kick=-5;snare=-5;hihat=-14;brass=-6" },
+        { "Orquestra de ball (festa major)", "La veu i els vents al davant; bombo i baix que facin ballar.",
+          "choir=-4;brass=-4;tpt=-4;tbn=-5;sax=-4;kick=-3;snare=-4;hihat=-13;bass=-4;synth=-5;keys=-5;egtr=-6;perc=-8" },
+        { "Teatre / musical", "La veu (cantada i parlada) mana; la banda acompanya, per sota.",
+          "choir=-3;piano=-6;strings=-7;keys=-8;synth=-9;brass=-8;kick=-10;snare=-11;oh=-12;hihat=-16;bass=-8;egtr=-10;agtr=-9" },
+        { "Xerrada / conferència", "La paraula a dalt; la música, de fons; el públic (les preguntes), audible.",
+          "speech=0;vox=-2;choir=-10;crowd=-12;piano=-12;keys=-12;agtr=-12;gtr=-12;synth=-14;egtr=-14;kick=-20;snare=-20;bass=-14;*=-12" },
+        { "Missa / celebració", "La paraula i el cant al davant; l'orgue, el piano i les guitarres acompanyen.",
+          "choir=-3;organ=-4;piano=-5;agtr=-5;gtr=-5;flute=-6;violin=-6;keys=-6" } };
+    return v;
+}
+inline const MixProfile* mixProfile (const std::string& name)
+{
+    for (const auto& p : mixProfiles()) if (name == p.name) return &p;
+    return nullptr;
+}
+// Sense els que són com a la taula de mixTarget (així dues taules iguals es comparen iguals)
+inline MixTargets withoutDefaults (MixTargets m)
+{
+    for (auto it = m.begin(); it != m.end();)
+        it = std::abs (it->second - mixTarget (it->first == "*" ? std::string() : it->first)) < 0.01f ? m.erase (it) : std::next (it);
+    return m;
+}
+// Els perfils desats al control: un per línia, el nom i la taula separats per un tabulador ("Banda X\tkick=-2;bass=-3")
+using UserProfiles = std::vector<std::pair<std::string, MixTargets>>;
+inline std::string userProfilesText (const UserProfiles& v)
+{
+    std::string s;
+    for (const auto& [name, m] : v) s += (s.empty() ? "" : "\n") + name + "\t" + mixTargetsText (m);
+    return s;
+}
+inline UserProfiles parseUserProfiles (const std::string& s)
+{
+    UserProfiles v;
+    size_t at = 0;
+    while (at < s.size())
+    {
+        const size_t end = std::min (s.find ('\n', at), s.size()), tab = s.find ('\t', at);
+        if (tab != std::string::npos && tab < end && tab > at) v.push_back ({ s.substr (at, tab - at), parseMixTargets (s.substr (tab + 1, end - tab - 1)) });
+        at = end + 1;
+    }
+    return v;
+}
+
+// El volum (LU relatius) d'un canal a la sortida de la tira, abans del fader, amb el que s'hi aplica: el TRIM (el que
+// canvia: trimAdd), el LO CUT i l'EQ (filters; si no, sense el seu canvi) i el COMP (amb el GAIN; si no, sense). kw: el
+// que hi afegeix la ponderació K (filterChange amb kw). all: la mitjana de tota l'escolta (si no, dels últims 60 s)
+inline double mixLevel (const CompPlan& p, double kw, double trimAdd, bool filters, bool comp, bool all = false)
+{
+    const double in = all ? p.inAll : p.in, out = all ? p.outAll : p.out;
+    return (comp ? out + p.gain : in) - (filters ? 0.0 : (double) p.shift) + trimAdd + kw;
+}
+// Els faders de la mescla: per a cada canal, el volum que tindrà (mixLevel) i on ha d'anar (mixTarget). El que n'ha de
+// pujar més, a 0 dB (cap per sobre: hi queda marge); la resta, a mig dB, fins a -60.
+inline std::vector<double> mixFaders (const std::vector<std::pair<double, double>>& levelTarget)
+{
+    std::vector<double> f;
+    double top = -1e9;
+    for (const auto& [l, t] : levelTarget) { f.push_back (t - l); top = std::max (top, t - l); }
+    for (double& x : f) x = round05 (std::clamp (x - top, -60.0, 0.0));
+    return f;
 }
 
 // Els noms proposats, numerats quan n'hi ha més d'un d'iguals (TOM 1, TOM 2...), en l'ordre que venen

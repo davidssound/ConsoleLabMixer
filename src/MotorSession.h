@@ -239,7 +239,7 @@ public:
         changed();
     }
 
-    // ---- Reconèixer què entra per cada canal (Canal → Reconeix les entrades...; Escolta.h, mixer/Recon.h) ------------
+    // ---- Reconèixer què entra per cada canal (Reconeix les entrades... i Processa i mescla...) -----
     // El motor escolta l'entrada de tots els canals (Engine::setListen: el fil d'àudio la deixa a un anell per tira) i el
     // temporitzador la passa al classificador (Escolta: en una cua a part). Els controls en veuen el resultat a l'estat
     // ("escolta"); el que s'hi aplica (nom, color, LO CUT) ho fa el control al xou, com qualsevol altre canvi.
@@ -266,13 +266,40 @@ public:
         publishNow();
         changed();
     }
+    // L'instrument d'un canal, triat a mà en un control (el desplegable de Reconeix les entrades; "": el que se sent).
+    // Val per a tot (les dues finestres i els AUTO) fins que es canvia o s'obre un altre xou (fresh)
+    void fixInstrument (int id, const std::string& key)
+    {
+        if (model.kind (id) != mixer::Kind::Channel || model.strip (id) == nullptr || ! Escolta::available()) return;
+        escolta.fix (id, key);
+        escolta.update (true);
+        heard = escolta.results();
+        changed();
+    }
+    // L'estil de l'EQ de partida (el perfil de la mescla del control que l'ha enviat l'últim: Recon.h, eqStyles)
+    std::string eqStyle;
+    void setEqStyle (const std::string& profile)
+    {
+        if (profile == eqStyle) return;
+        eqStyle = profile;
+        escolta.setStyle (profile);
+        if (! Escolta::available() || heard.empty()) { changed(); return; }
+        escolta.update (true);                                             // (el que ja s'ha sentit, amb l'estil nou)
+        heard = escolta.results();
+        changed();
+    }
+    void forgetInstruments()
+    {
+        escolta.forgetFixed();
+        heard.erase (std::remove_if (heard.begin(), heard.end(), [] (const Escolta::Result& r) { return r.guess.why == "triat"; }), heard.end());
+    }
     std::vector<int> channelIds() const
     {
         std::vector<int> v;
         for (int id : model.stripIds()) if (model.kind (id) == mixer::Kind::Channel) v.push_back (id);
         return v;
     }
-    // Els canals que s'escolten: tots (la finestra Reconeix les entrades) o els dels AUTO
+    // Els canals que s'escolten: tots (les finestres Reconeix les entrades i Processa i mescla) o els dels AUTO
     bool listenActive() const { return listening || ! autos.empty(); }
     std::vector<int> listenList() const
     {
@@ -288,24 +315,55 @@ public:
     // NIVELL); com que canvia el que entra, els altres tornen a escoltar. El GATE, l'EQ i el COMP, amb l'instrument que
     // s'ha reconegut (si no, les receptes genèriques), i el COMP amb el LO CUT i l'EQ que el canal té (o la que s'hi
     // acaba de posar). Tornar-lo a prémer abans, el cancel·la.
+    // No hi va de cop: cada paràmetre es mou fins al seu valor, d'un en un (kGlideMs; el TRIM, el doble), i als controls
+    // es veu com s'hi van posant (i se sent). Mentre es mou, tornar-lo a prémer l'acaba ja; si algú toca el paràmetre que
+    // s'està movent, mana ell. Tot plegat és un sol pas de desfer (els canvis van seguits).
     enum AutoMod { AutoTrim = 1, AutoGate = 2, AutoEq = 4, AutoComp = 8 };
-    static constexpr double kAutoSecs = 6.0;
+    static constexpr double kAutoSecs = 6.0, kGlideMs = 350.0;
     struct AutoJob { int mods = 0; float target = -12.0f; double fed = 0.0; };    // fed: segons de so passats des que comença
     std::map<int, AutoJob> autos;
     std::map<int, juce::String> autoMsg;             // el que ha fet l'últim AUTO de cada canal (els botons ho diuen)
+    // Un pas: en començar (start: el que canvia de cop; pot triar els camins, p. ex. la banda nova de l'EQ), els números
+    // de to es mouen alhora fins al seu valor en ms; en acabar, end
+    struct GlideStep
+    {
+        int mod = 0;
+        std::function<void (GlideStep&)> start;
+        std::function<void()> end;
+        std::vector<std::pair<std::string, double>> to;
+        double ms = 0.0;
+    };
+    struct Glide
+    {
+        std::vector<GlideStep> steps;
+        size_t at = 0;                                   // el pas d'ara
+        double t0 = -1.0;                                // quan ha començat (ms; -1: encara no)
+        struct Run { std::string path; double from = 0.0, to = 0.0, last = 0.0; bool log = false; };
+        std::vector<Run> run;                            // (els números del pas d'ara, i l'últim valor que s'hi ha posat)
+        int mods() const { int m = 0; for (size_t k = at; k < steps.size(); ++k) m |= steps[k].mod; return m; }
+        std::string path() const { return at < steps.size() && ! run.empty() && t0 >= 0.0 ? run.front().path : std::string(); }
+    };
+    std::map<int, Glide> glides;                     // els AUTO que s'estan posant
     void autoAdjust (int id, int mod, float targetPeak)
     {
         if (model.kind (id) != mixer::Kind::Channel || model.strip (id) == nullptr || ! Escolta::available()) return;
+        if (auto g = glides.find (id); g != glides.end() && (g->second.mods() & mod) != 0)
+        {
+            stepGlides (0.0, id);                                           // (s'està posant: s'acaba ja)
+            publishNow();
+            changed();
+            return;
+        }
         auto it = autos.find (id);
         if (it != autos.end() && (it->second.mods & mod) != 0)
         {
             it->second.mods &= ~mod;                                        // (cancel·lat)
-            if (it->second.mods == 0) autos.erase (it);
+            if (it->second.mods == 0) { autos.erase (it); escolta.keep (id, false); }
         }
         else
         {
             auto& j = autos[id];
-            if (j.mods == 0) { escolta.reset (id); j.fed = 0.0; autoMsg.erase (id); }    // (de nou: el que se sent des d'ara)
+            if (j.mods == 0) { escolta.reset (id); escolta.keep (id, true); j.fed = 0.0; autoMsg.erase (id); }   // (de nou: el que se sent des d'ara; i se'n guarda el so, per al COMP)
             j.mods |= mod;
             j.target = targetPeak;
         }
@@ -359,11 +417,69 @@ public:
         return std::to_string (model.getNum (id, "trim")) + (model.getFlag (id, "inv") ? "i" : "")
                + std::to_string (model.getNum (id, "in/l", -1)) + "/" + std::to_string (model.getNum (id, "in/r", -1));
     }
+    // (el temporitzador, 30 per segon; les proves) Els AUTO que s'estan posant, fins a nowMs (cada número, de l'un a
+    // l'altre amb una corba suau; les freqüències, els temps i la ràtio, en escala logarítmica). finish: aquest canal,
+    // s'acaba ja. Torna si ha canviat alguna cosa.
+    bool stepGlides (double nowMs, int finish = -1)
+    {
+        auto logish = [] (const std::string& p)
+        {
+            for (const char* e : { "/f", "/q", "/ratio", "/att", "/hld", "/rel" })
+                if (p.size() > std::strlen (e) && p.compare (p.size() - std::strlen (e), std::string::npos, e) == 0) return true;
+            return false;
+        };
+        auto there = [this] (int id, const std::string& p)                // (una banda de l'EQ que algú ha tret: ja no)
+        {
+            return p.rfind ("eq/bands/", 0) != 0 || std::atoi (p.c_str() + 9) < model.eqBandCount (id);
+        };
+        auto near = [] (double a, double b) { return std::abs (a - b) <= 1e-6 * std::max (1.0, std::abs (b)); };
+        bool any = false;
+        for (auto it = glides.begin(); it != glides.end();)
+        {
+            const int id = it->first;
+            auto& g = it->second;
+            if (model.strip (id) == nullptr) { it = glides.erase (it); continue; }
+            if (finish >= 0 && id != finish) { ++it; continue; }
+            while (g.at < g.steps.size())
+            {
+                auto& st = g.steps[g.at];
+                if (g.t0 < 0.0)                                             // un pas nou: el que va de cop, i d'on surt cada número
+                {
+                    if (st.start) st.start (st);
+                    g.run.clear();
+                    for (const auto& [p, v] : st.to)
+                        if (! p.empty() && there (id, p))
+                            if (const double from = model.getNum (id, p, v); ! near (from, v))
+                                g.run.push_back ({ p, from, v, from, logish (p) && from > 0.0 && v > 0.0 });
+                    g.t0 = nowMs;
+                    any = true;
+                }
+                const double u = finish >= 0 || g.run.empty() || st.ms <= 0.0 ? 1.0 : std::clamp ((nowMs - g.t0) / st.ms, 0.0, 1.0);
+                const double e = u * u * (3.0 - 2.0 * u);
+                for (auto& r : g.run)
+                {
+                    if (r.path.empty()) continue;
+                    if (! there (id, r.path) || ! near (model.getNum (id, r.path, r.last), r.last)) { r.path.clear(); continue; }   // (l'han tocat: mana qui l'ha tocat)
+                    r.last = u >= 1.0 ? r.to : r.log ? r.from * std::pow (r.to / r.from, e) : r.from + e * (r.to - r.from);
+                    model.setNumAlone (id, r.path, r.last);
+                    any = true;
+                }
+                if (u < 1.0) break;
+                if (st.end) { st.end(); any = true; }
+                ++g.at; g.t0 = -1.0; g.run.clear();
+            }
+            if (g.at < g.steps.size()) { ++it; continue; }
+            it = glides.erase (it);
+            if (autos.count (id) != 0) restartListen (id);                // (el TRIM ja hi és: la resta torna a escoltar, amb el nou)
+            changed();
+        }
+        return any;
+    }
     // Els AUTO que ja han sentit prou: s'apliquen
     void runAutos()
     {
         bool due = false;
-        for (const auto& [id, j] : autos) due |= j.fed >= kAutoSecs;
+        for (const auto& [id, j] : autos) due |= j.fed >= kAutoSecs && glides.count (id) == 0;
         if (! due) return;
         escolta.update (true);                                             // (el resultat d'ara: l'instrument)
         heard = escolta.results();
@@ -374,8 +490,8 @@ public:
         {
             const int id = it->first;
             auto& j = it->second;
-            if (m.strip (id) == nullptr) { it = autos.erase (it); relisten = true; continue; }
-            if (j.fed < kAutoSecs) { ++it; continue; }
+            if (m.strip (id) == nullptr) { escolta.keep (id, false); it = autos.erase (it); relisten = true; continue; }
+            if (j.fed < kAutoSecs || glides.count (id) != 0) { ++it; continue; }    // (el TRIM encara s'hi està posant)
             std::string key;
             for (const auto& r : heard) if (r.id == id) key = r.guess.key;
             std::vector<mixer::pq::Band> eqNow;
@@ -394,18 +510,25 @@ public:
             if (! p.ok || p.secs < kAutoSecs) { j.fed = kAutoSecs - 1.0; ++it; continue; }   // (encara no ha sonat prou: un segon més)
             juce::StringArray done;
             const auto* src = mixer::recon::source (key);
+            auto& gl = glides[id];                                         // (s'hi posa a poc a poc: stepGlides)
+            auto knob = [&gl] (int mod, std::string path, double to, std::function<void (GlideStep&)> start = {})
+            {
+                GlideStep s;
+                s.mod = mod; s.start = std::move (start); s.to = { { std::move (path), to } }; s.ms = kGlideMs;
+                gl.steps.push_back (std::move (s));
+            };
             if (j.mods & AutoTrim)
             {
                 const double now = m.getNum (id, "trim", 0), want = now + (j.target - p.peak);
                 const double t = std::round (2.0 * std::clamp (want, -24.0, 24.0)) / 2.0;
-                m.setNumAlone (id, "trim", t);
+                knob (AutoTrim, "trim", t);
+                gl.steps.back().ms = 2.0 * kGlideMs;
                 juce::String d = U ("TRIM ") + fmt (t - now) + U (" dB (queda a ") + juce::String (t, 1) + U ("): els pics, a ") + juce::String (j.target, 0) + " dBFS";
                 if (std::abs (want - t) >= 0.5) d << U (" (en falten ") << juce::String (std::abs (want - t), 1) << U (" dB: cal tocar el previ)");
                 done.add (d);
                 j.mods &= ~AutoTrim;
-                if (j.mods != 0)                                           // (la resta, amb el TRIM nou: torna a escoltar)
+                if (j.mods != 0)                                           // (la resta, amb el TRIM nou: torna a escoltar quan s'hi ha posat)
                 {
-                    restartListen (id);
                     autoMsg[id] = done.joinIntoString (U ("  ·  "));
                     any = true; ++it; continue;
                 }
@@ -413,10 +536,17 @@ public:
             if (j.mods & AutoGate)
             {
                 const auto& g = p.gate;
-                if (m.getText (id, "gate/mdl") != "GATE") m.dynModelOne (id, "gate", "GATE");
-                m.setNumAlone (id, "gate/thr", g.thr); m.setNumAlone (id, "gate/range", g.range); m.setTextAlone (id, "gate/ratio", g.ratio);
-                m.setNumAlone (id, "gate/att", g.att); m.setNumAlone (id, "gate/hld", g.hold); m.setNumAlone (id, "gate/rel", g.rel);
-                m.setFlagAlone (id, "gate/on", true);
+                // el model, la ràtio (és una opció) i ON, de cop; després els números, d'un en un
+                knob (AutoGate, "gate/thr", g.thr, [this, id, ratio = g.ratio] (GlideStep&)
+                {
+                    if (model.getText (id, "gate/mdl") != "GATE") model.dynModelOne (id, "gate", "GATE");
+                    model.setTextAlone (id, "gate/ratio", ratio);
+                    model.setFlagAlone (id, "gate/on", true);
+                });
+                knob (AutoGate, "gate/range", g.range);
+                knob (AutoGate, "gate/att", g.att);
+                knob (AutoGate, "gate/hld", g.hold);
+                knob (AutoGate, "gate/rel", g.rel);
                 juce::String d = U ("GATE (") + (g.ratio == "GATE" ? U ("porta") : U ("expansor ") + juce::String (g.ratio)) + U (", ") + juce::String (g.range, 0)
                                  + U (" dB): llindar ") + juce::String (g.thr, 1) + U (" dB (els cops a ") + juce::String (g.hits, 0);
                 d << (g.bleed > -119.0f ? U (", la sang a ") + juce::String (g.bleed, 0) : U (", sense prou moments fluixos per mesurar la sang")) << ")";
@@ -425,26 +555,55 @@ public:
             }
             if (j.mods & AutoEq)
             {
-                while (m.eqBandCount (id) > 0) m.removeEqBand (id, m.eqBandCount (id) - 1);
-                for (const auto& b : p.eq) m.addEqBand (id, b.shape, b.f, b.g, b.q, b.slope);
-                m.setFlagAlone (id, "eq/on", true);
+                // les bandes d'ara: si l'EQ sonava, baixen a 0 dB totes alhora i se'n van; si no, se'n van de cop
+                GlideStep clear;
+                clear.mod = AutoEq; clear.ms = kGlideMs;
+                if (m.getFlag (id, "eq/on"))
+                    for (int k = 0; k < m.eqBandCount (id); ++k)
+                        if (const std::string b = "eq/bands/" + std::to_string (k); m.getFlag (id, b + "/on") && mixer::pq::hasGain (mixer::pq::shapeOf (m.getText (id, b + "/shape"))))
+                            clear.to.emplace_back (b + "/g", 0.0);
+                clear.end = [this, id]
+                {
+                    while (model.eqBandCount (id) > 0) model.removeEqBand (id, model.eqBandCount (id) - 1);
+                    model.setFlagAlone (id, "eq/on", true);
+                };
+                gl.steps.push_back (std::move (clear));
+                // les noves, d'una en una: entra plana (0 dB; el HI CUT, a dalt de tot) i va cap al seu lloc
+                for (const auto& b : p.eq)
+                {
+                    const bool cut = b.shape == mixer::pq::HighCut;
+                    knob (AutoEq, {}, cut ? b.f : b.g, [this, id, b, cut] (GlideStep& s)
+                    {
+                        const int k = model.addEqBand (id, b.shape, cut ? 20000.0 : b.f, cut ? b.g : 0.0, b.q, b.slope);
+                        if (k < 0) { s.to.clear(); return; }
+                        s.to[0].first = "eq/bands/" + std::to_string (k) + (cut ? "/f" : "/g");
+                    });
+                }
                 done.add (U ("EQ (") + (src != nullptr ? U (src->label) : U ("genèrica")) + U ("): ") + (p.eq.empty() ? U ("plana") : juce::String (p.eq.size()) + U (" bandes")));
             }
             if ((j.mods & AutoComp) && p.comp.ok)
             {
                 const auto& c = p.comp;
-                if (m.getText (id, "dyn/mdl") != "COMP") m.dynModelOne (id, "dyn", "COMP");
                 const double thr = std::round (2.0 * std::clamp ((double) c.thr, -60.0, 0.0)) / 2.0;
-                m.setNumAlone (id, "dyn/thr", thr); m.setNumAlone (id, "dyn/ratio", c.ratio); m.setNumAlone (id, "dyn/knee", c.knee);
-                m.setNumAlone (id, "dyn/att", c.att); m.setNumAlone (id, "dyn/rel", c.rel); m.setNumAlone (id, "dyn/gain", c.gain);
-                m.setNumAlone (id, "dyn/mix", 100); m.setTextAlone (id, "dyn/det", "RMS"); m.setTextAlone (id, "dyn/env", "LOG");
-                m.setFlagAlone (id, "dyn/auto", false); m.setFlagAlone (id, "dyn/on", true);
+                // el model, el detector, l'envolupant, sense AUTO, MIX 100 i ON, de cop; després els números (el GAIN, l'últim)
+                knob (AutoComp, "dyn/thr", thr, [this, id] (GlideStep&)
+                {
+                    if (model.getText (id, "dyn/mdl") != "COMP") model.dynModelOne (id, "dyn", "COMP");
+                    model.setNumAlone (id, "dyn/mix", 100); model.setTextAlone (id, "dyn/det", "RMS"); model.setTextAlone (id, "dyn/env", "LOG");
+                    model.setFlagAlone (id, "dyn/auto", false); model.setFlagAlone (id, "dyn/on", true);
+                });
+                knob (AutoComp, "dyn/ratio", c.ratio);
+                knob (AutoComp, "dyn/knee", c.knee);
+                knob (AutoComp, "dyn/att", c.att);
+                knob (AutoComp, "dyn/rel", c.rel);
+                knob (AutoComp, "dyn/gain", c.gain);
                 done.add (U ("COMP (") + (src != nullptr ? U (src->label) : U ("genèric")) + U ("): llindar ") + juce::String (thr, 1) + " dB, "
                           + juce::String (c.ratio, 1) + U (":1, en treu ") + juce::String (c.gr, 1) + U (" dB, GAIN ") + fmt (c.gain));
             }
             const juce::String before = autoMsg.count (id) ? autoMsg[id] + U ("  ·  ") : juce::String();
             autoMsg[id] = before + done.joinIntoString (U ("  ·  "));
             any = true;
+            escolta.keep (id, false);
             it = autos.erase (it);
             relisten = true;
         }
@@ -1025,7 +1184,7 @@ private:
     std::pair<int, std::string> loadNext;
 
     // Després de canviar de xou: res seleccionat, cap canvi sense desar, desfer de nou
-    void fresh() { cueSong = cueSub = -1; savedVer = model.version(); unsaved = false; resetHistory(); changed(); }
+    void fresh() { cueSong = cueSub = -1; savedVer = model.version(); unsaved = false; resetHistory(); forgetInstruments(); changed(); }
 
     // ---- El MIDI i el timecode (fils: el de la targeta escriu l'LTC, el del MIDI l'MTC i la cua) ----------------
     struct MidiEvt { enum Kind { Program, Go } kind = Program; int n = 0; std::string cue; };
@@ -1099,6 +1258,7 @@ private:
         }
         if (load.on) stepLoad();                                       // (la pantalla de càrrega: el pla, en acabar)
         if (rack->latencyChanged()) published = 0;                    // un plugin ha canviat de latència: pla nou
+        if (! glides.empty()) stepGlides (juce::Time::getMillisecondCounterHiRes());   // (els AUTOAJUST que s'estan posant)
         if (! load.on && model.stateVersion() + monitorsVer != published) publishNow();   // (també els monitors)
         if (model.version() != seenVer)                                // l'escena ha canviat (els solos no hi compten)
         {
