@@ -490,6 +490,8 @@ public:
     mixer::Engine engine;
     juce::AudioDeviceManager dm;
     AudioBlockLoad blockLoad;
+    juce::AudioIODevice* xrunDev = nullptr;           // (la targeta oberta i els avisos que ja hem vist: la xarxa CLM)
+    int xrunsSeen = 0;
     TallsLog tallsLog;                               // el registre de talls (talls.log)
     juce::File tallsFile() const { return settings->getFile().getSiblingFile ("talls.log"); }
     std::unique_ptr<juce::PropertiesFile> settings;
@@ -666,6 +668,11 @@ public:
         newRate = dev->getCurrentSampleRate() > 0 ? dev->getCurrentSampleRate() : 48000.0;
         ltc.prepare (newRate.load());
         blockLoad.restart();                          // (l'hora dels blocs torna a començar)
+        // la xarxa CLM a Windows compta ella mateixa els talls (algú ha llegit un bloc nostre abans que hi fos) i n'avisa
+        // (kAsioOverload): els talls són els seus avisos. (Un CLM vell no n'avisa: -1, i valen els blocs tard)
+        xrunDev = dev;
+        xrunsSeen = juce::jmax (0, dev->getXRunCount());
+        blockLoad.driver = dev->getTypeName() == "ASIO" && dev->getName() == "CLM" && dev->getXRunCount() >= 0;
         needPrepare = true;                           // (el pla nou es fa al fil de missatges)
         // els fils de les tires: el període d'aquesta targeta, el seu workgroup, i quanta estona giren (un 35 % del
         // període, fins a 300 us: si giren més, se'ls acaba el temps de temps real i el sistema els fa esperar)
@@ -710,8 +717,12 @@ public:
         if (periodUs - (double) (t1 - t0) * usPerTick > pool->spin()) pool->rest();
         if (numSamples > 0)
             blockLoad.report ((float) (juce::Time::highResolutionTicksToSeconds (t1 - t0) * newRate.load() / numSamples));
-        // sense l'hora de la targeta (Windows): un bloc que ha trigat més del que dura és un tall
+        // sense l'hora de la targeta (Windows): un bloc que ha trigat més del que dura és un tall (amb la xarxa CLM, no)
         if (const int over = blockLoad.overrun ((double) (t1 - t0) * usPerTick > periodUs, numSamples); over > 0) lost = over;
+        // la xarxa CLM: els seus avisos (els talls d'uns blocs abans: el registre ho mira)
+        int warned = 0;
+        if (blockLoad.driver.load (std::memory_order_relaxed) && xrunDev != nullptr)
+            if (const int x = xrunDev->getXRunCount(); x > xrunsSeen) { warned = blockLoad.warned (x - xrunsSeen); xrunsSeen = x; }
         // el registre de talls (TallsLog.h): com ha anat aquest bloc
         static const double nsPerTick = 1.0e9 / (double) juce::Time::getHighResolutionTicksPerSecond();
         TallsLog::Block b;
@@ -723,9 +734,10 @@ public:
         b.waitUs = (int) (pool->takeWaitNs() / 1000);
         std::tie (b.slowId, b.slowUs) = engine.takeSlowest();
         b.lost = lost;
+        b.warned = warned;
         b.threads = pool->active();
         b.samples = numSamples;
-        tallsLog.block (b, std::abs (lost) >= AudioBlockLoad::kAudible, b.durUs > periodUs);
+        tallsLog.block (b, std::abs (lost) >= AudioBlockLoad::kAudible || warned > 0, b.durUs > periodUs);
     }
 
     // El pla nou ara mateix (també per a les captures)

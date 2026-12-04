@@ -13,6 +13,10 @@
 // Així, entre dos programes la latència és la d'un cable (el buffer de sortida d'un i el d'entrada de l'altre), com al
 // Mac, i qui escriu té un buffer sencer de marge abans que ningú hi llegeixi.
 //
+// Els talls: si el programa fa tard i algú llegeix les seves sortides abans que hi siguin (XarxaComu.h: lose), se li
+// diu (kAsioOverload, abans del bloc següent): així el programa sap quan s'ha perdut so de debò, i no un bloc que
+// només ha trigat una mica més del que dura (la xarxa hi té marge).
+//
 // La freqüència és la de tota la xarxa: si un programa la canvia (setSampleRate), canvia per a tots, i els altres ASIO
 // ho diuen al seu programa (sampleRateDidChange i kAsioResetRequest), que torna a obrir CLM.
 //
@@ -132,6 +136,8 @@ public:
     {
         running = false;
         if (io.joinable()) io.join();
+        if (liveSlot >= 0 && liveSlot == slot.load()) comu::end (net.shared(), liveSlot);   // (ja no sona: cap tall a comptar)
+        liveSlot = -1;
         return ASE_OK;
     }
     ASIOError getChannels (long* ins, long* outs) override
@@ -233,6 +239,7 @@ public:
         timeInfo = cb->asioMessage != nullptr && cb->asioMessage (kAsioSelectorSupported, kAsioSupportsTimeInfo, nullptr, nullptr) == 1
                 && cb->asioMessage (kAsioSupportsTimeInfo, 0, nullptr, nullptr) == 1;
         resetSupported = cb->asioMessage != nullptr && cb->asioMessage (kAsioSelectorSupported, kAsioResetRequest, nullptr, nullptr) == 1;
+        overloadSupported = cb->asioMessage != nullptr && cb->asioMessage (kAsioSelectorSupported, kAsioOverload, nullptr, nullptr) == 1;
         return ASE_OK;
     }
     ASIOError disposeBuffers() override
@@ -257,6 +264,8 @@ public:
         switch (selector)
         {
             case kAsioCanTimeInfo: return ASE_SUCCESS;
+            // (avisa dels talls: kAsioOverload. JUCE hi vol ASE_OK, no ASE_SUCCESS: si no, no els compta)
+            case kAsioCanReportOverload: return ASE_OK;
             case win::kAsioTimesSelector:
                 if (opt == nullptr) return ASE_InvalidParameter;
                 *(win::CycleTimes*) opt = { cycleIn.load(), cycleOut.load() };
@@ -279,12 +288,14 @@ private:
     std::vector<float> inMem, outMem;
     bool inActive[kInputs] = {}, outActive[kChannels] = {};
     std::atomic<ASIOCallbacks*> callbacks { nullptr };
-    bool timeInfo = false, resetSupported = false;
+    bool timeInfo = false, resetSupported = false, overloadSupported = false;
     std::atomic<double> hostRate { 48000 };                 // la que sap el programa
     // L'àudio
     std::atomic<bool> running { false };
     std::thread io;
     int64_t position = 0;
+    int liveSlot = -1;                                      // (el fil d'àudio) el lloc on sonem (comu::begin)
+    uint32_t seenTalls = 0;                                 // (el fil d'àudio) els talls ja avisats
     std::atomic<int64_t> lastPos { 0 }, cycleIn { 0 }, cycleOut { 0 };
     std::atomic<uint64_t> lastSys { 0 };
     // El manteniment
@@ -308,6 +319,7 @@ private:
             if (c.seed != seed)                                 // (la primera vegada, o una línia de temps nova)
             {
                 seed = c.seed;
+                liveSlot = -1;                                  // (l'anell, de nou: comu::begin)
                 next = ((int64_t) std::floor (c.sampleAt ((double) win::ticks()) / (double) B) + 1) * B;
             }
             if (! ticker.waitUntil (c.hostAt ((double) next), running)) break;
@@ -322,6 +334,12 @@ private:
     void cycle (comu::Shared& s, int64_t N, int index, int64_t B)
     {
         const int sl = slot.load (std::memory_order_relaxed);
+        if (sl != liveSlot)                                 // (engega, una línia de temps nova o un lloc nou: el vell,
+        {                                                   // si algú ens l'ha tret, ja no és nostre ni sona)
+            comu::begin (s, sl);
+            liveSlot = sl;
+            seenTalls = s.slots[sl].talls.load (std::memory_order_acquire);
+        }
         const int base = comu::inputBase (s, s.slots[sl].program.load (std::memory_order_relaxed));
         float* in = inMem.data() + (size_t) index * (size_t) B;
         comu::fill (s, base, kInputs, N - B, (int) B, [&] (int d) { return comu::Out { in + (size_t) d * 2 * (size_t) B, 1 }; });
@@ -331,6 +349,13 @@ private:
         lastPos.store (position, std::memory_order_relaxed);
         lastSys.store (sys, std::memory_order_relaxed);
         ASIOCallbacks* cb = callbacks.load (std::memory_order_relaxed);
+        // els talls nous (algú ha llegit les nostres sortides abans que hi fossin): un avís per tall (com a molt 8)
+        if (const uint32_t t = s.slots[sl].talls.load (std::memory_order_acquire); t != seenTalls)
+        {
+            if (overloadSupported)
+                for (uint32_t k = 0; k < t - seenTalls && k < 8; ++k) cb->asioMessage (kAsioOverload, 0, nullptr, nullptr);
+            seenTalls = t;
+        }
         if (timeInfo)
         {
             ASIOTime t {};

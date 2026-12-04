@@ -3718,6 +3718,7 @@ inline CpuSource cpuSource (Session& s)
     c.maxLost = [&s] { return s.cpu.maxLost; };
     c.small = [&s] { return s.cpu.small; };
     c.timed = [&s] { return s.cpu.timed; };
+    c.driver = [&s] { return s.cpu.driver; };
     c.xruns = [&s] { return s.cpu.xruns; };
     c.combined = [&s] { return s.cpu.combined; };
     c.clear = [&s] { s.clearTalls(); };

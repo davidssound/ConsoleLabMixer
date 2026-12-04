@@ -2338,6 +2338,9 @@ int main()
                "sense l'hora de la targeta: un bloc tard és un tall d'un bloc");
         w.restart();
         CHECK (! w.timed, "en tornar a començar, l'hora es torna a mirar");
+        w.driver = true;                                                  // (la xarxa CLM: compta ella els talls)
+        CHECK (w.overrun (true, 128) == 0 && w.warned (2) == 2 && w.audible == 3 && w.lastLost == 128,
+               "si el controlador compta els talls (la xarxa CLM), un bloc tard no ho és: ho són els seus avisos");
     }
 
     std::printf ("--- Un motor, diversos controls (Sync.h) ---\n");

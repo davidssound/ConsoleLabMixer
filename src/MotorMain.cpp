@@ -36,6 +36,7 @@ CpuSource statusCpu (motor::Server& sv)
     c.maxLost = [num] { return (int) num ("maxLost"); };
     c.small = [num] { return (int) num ("small"); };
     c.timed = [&sv] { const auto* c2 = sv.status().child ("cpu"); return c2 != nullptr && mixer::Model::flag (c2, "timed"); };
+    c.driver = [&sv] { const auto* c2 = sv.status().child ("cpu"); return c2 != nullptr && mixer::Model::flag (c2, "driver"); };
     c.xruns = [num] { return (int) num ("xruns"); };
     c.combined = [&sv] { const auto* c2 = sv.status().child ("cpu"); return c2 != nullptr && mixer::Model::flag (c2, "combined"); };
     c.clear = [] {};

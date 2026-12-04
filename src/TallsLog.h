@@ -11,12 +11,19 @@
 // blocs a una cua (sense memòria nova ni bloquejos; si la cua és plena, es compten i prou). El fil de missatges hi
 // apunta el que fa (note: ordres dels controls, plans nous, plugins que s'obren, desats, els fils...) i, unes quantes
 // vegades per segon (drain), escriu al fitxer els talls nous amb el que ha passat abans.
+//
+// Amb la xarxa CLM a Windows, el tall és un avís del controlador (algú ha llegit un bloc nostre abans que hi fos), uns
+// blocs després: el registre busca quin ha fet tard (cada bloc comença un buffer després de l'anterior: el que ha
+// acabat més tard respecte al seu lloc), i si és perquè ha començat tard (el sistema ha aturat el fil del controlador)
+// o perquè ha trigat.
 #pragma once
 #include <juce_core/juce_core.h>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <algorithm>
 #include <climits>
+#include <cstdint>
 #include <deque>
 #include <functional>
 
@@ -37,6 +44,7 @@ public:
         int durUs = 0, waitUs = 0;                    // el que ha trigat; el que ha esperat els altres fils
         int slowId = -1, slowUs = 0;                  // la tira més lenta
         int lost = 0;                                 // mostres perdudes abans d'aquest bloc (AudioBlockLoad::timeline)
+        int warned = 0;                               // avisos de tall del controlador (la xarxa CLM) abans d'aquest bloc
         int threads = 0;                              // fils de les tires (a més del de la targeta)
         int samples = 0;
     };
@@ -129,7 +137,9 @@ private:
         const int periodUs = rate > 0 ? (int) std::lround (last.samples * 1.0e6 / rate) : 0;
         juce::String s;
         s << clock (last.at) << "  ";
-        if (r.tall) s << "TALL: " << last.lost << juce::String::fromUTF8 (" mostres (") << ms ((int) std::lround (last.lost * 1.0e6 / std::max (1.0, rate))) << " ms)";
+        if (r.tall && last.lost == 0 && last.warned > 0)
+            s << juce::String::fromUTF8 ("TALL a la xarxa CLM") << (last.warned > 1 ? juce::String::fromUTF8 (" ×") + juce::String (last.warned) : juce::String());
+        else if (r.tall) s << "TALL: " << last.lost << juce::String::fromUTF8 (" mostres (") << ms ((int) std::lround (last.lost * 1.0e6 / std::max (1.0, rate))) << " ms)";
         else s << juce::String::fromUTF8 ("BLOC LENT: ") << ms (last.durUs) << " ms";
         if (full)
         {
@@ -141,6 +151,28 @@ private:
         double nSlack = 0, nDur = 0; int nn = 0, nd = 0, withLoss = 0;
         // (sense l'hora de la targeta, Windows: el tall és el mateix bloc, que ha trigat més del que dura)
         auto lateOne = [periodUs] (const Block& b) { return b.slackUs == kNoSlack && b.lost != 0 && b.durUs > periodUs; };
+        // (la xarxa CLM: qui ha fet tard. Cada bloc, al seu lloc: un buffer després de l'anterior, des del que ha
+        // començat més d'hora. El retard d'un bloc és quant ha acabat després del seu lloc; el de l'últim, quant ha
+        // començat tard: el que ha trigat no hi compta, perquè l'avís ha arribat abans. Començar tard és el retard
+        // propi: després d'un bloc llarg, el següent comença tard perquè l'esperava, i la culpa és del llarg)
+        int culprit = -1;
+        int64_t lateNs = 0, startLateNs = 0;
+        if (last.warned > 0 && rate > 0)
+        {
+            const int64_t per = (int64_t) std::llround (last.samples * 1.0e9 / rate);
+            auto startOf = [] (const Block& b) { return b.at - (int64_t) b.durUs * 1000; };
+            int64_t anchor = INT64_MAX, prevEnd = INT64_MIN;
+            for (int i = 0; i < r.n; ++i) anchor = std::min (anchor, startOf (r.blocks[(size_t) i]) - i * per);
+            for (int i = 0; i < r.n; ++i)
+            {
+                const Block& b = r.blocks[(size_t) i];
+                const int64_t place = anchor + i * per;
+                const int64_t own = startOf (b) - std::max (place, prevEnd);
+                const int64_t late = i == r.n - 1 ? own : b.at - (place + per);
+                if (culprit < 0 || late > lateNs) { culprit = i; lateNs = late; startLateNs = own; }
+                prevEnd = b.at;
+            }
+        }
         for (int i = 0; i < r.n; ++i)
         {
             const Block& b = r.blocks[(size_t) i];
@@ -150,9 +182,11 @@ private:
                   << "   " << ms (b.waitUs).paddedLeft (' ', 6) << "   "
                   << (b.slowId >= 0 ? name (b.slowId) + " " + ms (b.slowUs) : juce::String ("-"))
                   << (lateOne (b) ? juce::String::fromUTF8 ("   <- tard: un tall de ") + juce::String (b.lost) + " mostres"
-                      : b.lost != 0 ? juce::String::fromUTF8 ("   <- abans d'aquest bloc s'han perdut ") + juce::String (b.lost) + " mostres" : juce::String())
+                      : b.lost != 0 ? juce::String::fromUTF8 ("   <- abans d'aquest bloc s'han perdut ") + juce::String (b.lost) + " mostres"
+                      : i == culprit && lateNs > 0 ? juce::String::fromUTF8 ("   <- ha fet tard (") + ms ((int) (lateNs / 1000)) + " ms)"
+                      : b.warned > 0 ? juce::String::fromUTF8 ("   <- l'avís de la xarxa CLM") : juce::String())
                   << "\n";
-            if (b.lost != 0) ++withLoss;
+            if (b.lost != 0 || b.warned > 0) ++withLoss;
             else if (i < r.n - 1)
             {
                 nDur += b.durUs; ++nd;
@@ -164,15 +198,50 @@ private:
         // Si ha començat tard, o ha trigat més del normal, es diu; si ha acabat amb marge, el salt no és del motor.
         s << (full ? juce::String::fromUTF8 ("    => ") : juce::String::fromUTF8 ("  => "));
         const Block* prev = r.n >= 2 ? &r.blocks[(size_t) (r.n - 2)] : nullptr;
-        const int tight = std::max (150, periodUs * 3 / 10);
-        if (lateOne (last))
+        // un bloc llarg: quant ha trigat i per què (ha esperat un altre fil, o la tira més lenta; si aquesta tira sol
+        // trigar molt menys, és que el sistema ha aturat el fil enmig)
+        auto whyLong = [&] (const Block& c)
         {
-            // (sense l'hora de la targeta: aquest bloc ha trigat més del que dura, i per què)
-            s << juce::String::fromUTF8 ("aquest bloc ha trigat ") << ms (last.durUs) << juce::String::fromUTF8 (" ms (el buffer en dona ")
-              << ms (periodUs) << (nd > 0 ? juce::String::fromUTF8 (", el normal ") + ms ((int) (nDur / nd)) : juce::String()) << ")";
-            if (last.waitUs > periodUs / 3) s << juce::String::fromUTF8 (": ha esperat un altre fil ") << ms (last.waitUs);
-            else if (last.slowId >= 0 && last.slowUs > periodUs / 3) s << juce::String::fromUTF8 (": la tira més lenta, ") << name (last.slowId) << " " << ms (last.slowUs);
+            juce::String t = juce::String::fromUTF8 ("ha trigat ") + ms (c.durUs) + juce::String::fromUTF8 (" ms (el buffer en dona ") + ms (periodUs)
+                           + (nd > 0 ? juce::String::fromUTF8 (", el normal ") + ms ((int) (nDur / nd)) : juce::String()) + ")";
+            if (c.waitUs > periodUs / 3) t << juce::String::fromUTF8 (": ha esperat un altre fil ") << ms (c.waitUs);
+            else if (c.slowId >= 0 && c.slowUs > periodUs / 3)
+            {
+                t << juce::String::fromUTF8 (": la tira més lenta, ") << name (c.slowId) << " " << ms (c.slowUs);
+                double same = 0; int ns = 0, other = 0;
+                for (int i = 0; i < r.n; ++i)
+                    if (const Block& b = r.blocks[(size_t) i]; &b != &c && b.slowId >= 0)
+                    {
+                        if (b.slowId == c.slowId) { same += b.slowUs; ++ns; }
+                        other = std::max (other, b.slowUs);
+                    }
+                const int normal = ns > 0 ? (int) (same / ns) : other;
+                if (normal > 0 && c.slowUs > 3 * normal)
+                    t << (ns > 0 ? juce::String::fromUTF8 (" (sol trigar-ne ") : juce::String::fromUTF8 (" (sol trigar-ne menys de "))
+                      << ms (normal) << juce::String::fromUTF8 (": el sistema ha aturat el fil enmig)");
+            }
+            return t;
+        };
+        const int tight = std::max (150, periodUs * 3 / 10);
+        if (last.warned > 0 && last.lost == 0)
+        {
+            // (la xarxa CLM: el bloc que ha fet tard, i per què)
+            const int lateUs = (int) (lateNs / 1000), startUs = (int) (startLateNs / 1000);
+            if (culprit < 0 || lateUs < periodUs / 4)
+                s << juce::String::fromUTF8 ("els blocs del motor han anat a l'hora: el tall ve de la xarxa (el servei o la targeta)");
+            else
+            {
+                const Block& c = r.blocks[(size_t) culprit];
+                s << juce::String::fromUTF8 ("ha fet tard el bloc de les ") << clock (c.at) << " (" << ms (lateUs) << " ms)";
+                juce::StringArray why;
+                if (startUs > periodUs / 3)
+                    why.add (juce::String::fromUTF8 ("ha començat ") + ms (startUs) + juce::String::fromUTF8 (" ms tard (el sistema ha despertat tard el fil del controlador)"));
+                if (culprit < r.n - 1 && (nd == 0 || c.durUs > nDur / nd + 100)) why.add (whyLong (c));
+                if (! why.isEmpty()) s << ": " << why.joinIntoString ("; ");
+            }
         }
+        else if (last.slackUs == kNoSlack && last.durUs > periodUs)
+            s << juce::String::fromUTF8 ("aquest bloc ") << whyLong (last);       // (sense l'hora de la targeta: el tall, o un bloc lent)
         else if (prev == nullptr || prev->slackUs == kNoSlack)
             s << juce::String::fromUTF8 ("no se sap (la targeta no diu l'hora dels blocs)");
         else if (endOf (*prev) < tight)

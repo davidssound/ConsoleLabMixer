@@ -18,8 +18,9 @@
 //   INTERF. el temps de CPU que fa servir el fil de la interfície (dibuixar, mesuradors...), mesurat amb el
 //           rellotge de CPU del mateix fil. Si va al 100 %, la interfície no dona l'abast i pot treure CPU a l'àudio.
 // Els talls: els que se senten (AudioBlockLoad::timeline) o, si la targeta no diu l'hora dels blocs (l'ASIO de JUCE),
-// els blocs que no han arribat a temps (AudioBlockLoad::overrun); o els avisos del controlador si l'entrada i la
-// sortida són targetes diferents. Clic = posa a zero.
+// els que compta el controlador (la xarxa CLM: AudioBlockLoad::warned) o, si no, els blocs que no han arribat a temps
+// (AudioBlockLoad::overrun); o els avisos del controlador si l'entrada i la sortida són targetes diferents. Clic = posa
+// a zero.
 // D'on surten ÀUDIO, BUFFER i els talls: CpuSource. Amb la targeta aquí (AudioDeviceManager i AudioBlockLoad), o les
 // que arriben d'un altre lloc (el Console Lab Mixer: el motor és una altra app). INTERF. sempre és la d'aquí.
 // ------------------------------------------------------------------------------------------------------------
@@ -66,6 +67,7 @@ struct CpuSource
     std::function<float()> worst;                    // el bloc més lent des de l'última vegada (0..1; el posa a zero)
     std::function<int()> talls, lastLost, maxLost, small;   // els que se senten (AudioBlockLoad)
     std::function<bool()> timed;                     // la targeta diu l'hora dels blocs (si no, els talls són els blocs tard)
+    std::function<bool()> driver;                    // els talls els compta el controlador (la xarxa CLM a Windows)
     std::function<int()> xruns;                      // els avisos del controlador (-1: no se sap)
     std::function<bool()> combined;                  // entrada i sortida, targetes diferents
     std::function<void()> clear;                     // clic: els talls a zero
@@ -89,6 +91,7 @@ public:
         c.maxLost = [&blocks] { return blocks.maxLost.load(); };
         c.small = [&blocks] { return blocks.small.load(); };
         c.timed = [&blocks] { return blocks.timed.load(); };
+        c.driver = [&blocks] { return blocks.driver.load(); };
         c.xruns = [&dm] { return dm.getXRunCount(); };
         c.combined = [&dm]
         {
@@ -117,9 +120,14 @@ public:
                 "SORTIDES i APLICAR (en fa un agregat, amb una de rellotge i l'altra corregint la deriva).");
         else
         {
+            const bool byDriver = src.driver != nullptr && src.driver();
             if (src.timed == nullptr || src.timed())
                 t << juce::String::fromUTF8 ("\nTALLS: els que se senten (")
                   << juce::String (AudioBlockLoad::kAudible) << juce::String::fromUTF8 (" mostres o més que no han sonat).");
+            else if (byDriver)
+                t << juce::String::fromUTF8 ("\nTALLS: els que compta la xarxa CLM: els blocs del motor que algú (la targeta, un "
+                                             "altre programa) ha hagut de llegir abans que hi fossin (no han sonat). Un bloc "
+                                             "que triga una mica més del que dura no ho és: la xarxa hi té marge.");
             else
                 t << juce::String::fromUTF8 ("\nTALLS: els blocs que no han arribat a temps (BUFFER per sobre del 100 %: amb "
                                              "l'ASIO, un tall). La targeta no diu l'hora dels blocs (amb JUCE, a Windows cap "
@@ -130,7 +138,7 @@ public:
             const int sm = src.small(), drv = driverXruns();
             if (sm > 0) t << "\n" << juce::String::fromUTF8 ("Salts d'una o dues mostres a l'hora de la targeta: ") << sm
                           << juce::String::fromUTF8 (" (no se senten; sovint és la targeta que ajusta el rellotge).");
-            if (drv > 0) t << juce::String::fromUTF8 ("\nAvisos del controlador (xruns): ") << drv << ".";
+            if (drv > 0 && ! byDriver) t << juce::String::fromUTF8 ("\nAvisos del controlador (xruns): ") << drv << ".";
         }
         t << juce::String::fromUTF8 ("\nClic: posa a zero.");
         return t;

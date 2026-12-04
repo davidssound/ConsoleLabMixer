@@ -426,10 +426,17 @@ xarxa (vegeu "Motor i controls").
   se senten i no compten. Deixant-hi el ratolí a sobre: l'últim tall i el més llarg (en mostres), els salts petits i
   els avisos del controlador (xruns). Clic: a zero (`ui/AudioBlockLoad.h`). A Windows, cap targeta no diu l'hora dels
   blocs (l'ASIO de JUCE no la passa): els talls són els blocs que han trigat més del que duren (BUFFER per sobre del
-  100 %; amb l'ASIO, un tall), i un tall que no sigui culpa del motor no es veu.
+  100 %; amb l'ASIO, un tall), i un tall que no sigui culpa del motor no es veu. Si la targeta té un buffer de
+  seguretat (RME, Focusrite "Safe mode", MOTU), en compta de més. Amb l'**ASIO CLM** (la xarxa), els talls els compta
+  la xarxa: els blocs del motor que algú ha llegit abans que hi fossin (vegeu "A Windows: l'ASIO CLM"); un bloc que
+  triga una mica més del que dura no ho és (la xarxa hi té marge: un bloc més si la targeta va pel pont amb correcció
+  de deriva, 128 mostres; si és la mestra, el seu buffer i uns 3 ms).
   - **Registre de talls** (`talls.log`, al costat de la configuració: `~/Library/Application Support/Console Lab
     Mixer/`; a Windows, `%APPDATA%\Console Lab Mixer\`): el motor hi apunta cada tall que se sent (i, un per segon, els
-    blocs que triguen més del que duren; a Windows, aquests ja són talls, i diu quant ha trigat el bloc i per què). De
+    blocs que triguen més del que duren; a Windows, amb una ASIO que no és la CLM, aquests ja són talls, i diu quant
+    ha trigat el bloc i per què; amb la CLM, el tall és l'avís de la xarxa, uns blocs després, i diu quin bloc ha fet
+    tard: si ha començat tard, el sistema n'ha despertat tard el fil; si ha trigat, un fil o una tira, i si la tira
+    sol trigar molt menys, el sistema ha aturat el fil enmig). De
     cada un: els últims blocs (el marge que quedava en començar, el que ha trigat, el marge en acabar, l'estona que ha
     esperat els altres fils, la tira més lenta), què en diu (el bloc d'abans ha acabat massa just, i per què: ha
     començat tard, ha trigat més del normal, un fil, una tira; o el motor ha anat bé i el salt és de la targeta o del
@@ -587,6 +594,12 @@ matriu del gestor, el servei de les targetes, `clmxarxa`), però **CLM és un co
 - La freqüència és la de tota la xarxa: si un programa la canvia, canvia per a tots, i els altres tornen a obrir
   l'ASIO sols (l'ASIO els ho demana).
 - El rellotge: el del sistema (QueryPerformanceCounter) o el de la targeta mestra, que hi posa el servei.
+- **Els talls:** cada programa escriu un buffer per endavant i tothom llegeix mostres d'abans d'ara. Si quan algú
+  llegeix les sortides d'un programa encara no hi són, el programa ha fet tard i s'han perdut: ho compta qui llegeix
+  (el servei, un altre ASIO), i el programa mateix si salta cicles; mentre sona, i un cop encara que el llegeixin
+  diversos. L'ASIO CLM n'avisa el seu programa (`kAsioOverload`): el mesclador ho mostra com a talls, i REAPER o
+  Cubase, com els seus avisos. (La memòria compartida és la versió 2: cal tancar tots els programes amb CLM i el
+  servei, i instal·lar-ho tot de nou.)
 - La configuració la desa qui la canvia, a `%APPDATA%\Console Lab\Xarxa\xarxa.json`. La memòria compartida només hi és
   mentre algun programa de la xarxa és obert; el primer que l'obre la torna a fer amb la configuració desada.
 - **El servei de les targetes** (`Console Lab Xarxa Servei.exe`, sense finestra; Windows l'engega en entrar) obre les
@@ -696,7 +709,8 @@ El plugin LTC no es copia sol a la carpeta de VST3.
   targeta que s'atura), la configuració com a text (accents, cometes, un locale de coma decimal, textos dolents) i la
   xarxa de Windows (`XarxaComu.h`, en un bloc de memòria normal, com el que comparteixen els ASIO): preparar-la amb la
   configuració desada, cada procés el seu programa ("reaper #2"), dos clients del mateix procés sumats, el so a la
-  mostra amb buffers diferents, el silenci quan la font s'atura, les entrades pròpies, una targeta (entrades i
+  mostra amb buffers diferents, el silenci quan la font s'atura, els talls (cap sonant bé ni abans de sonar; un que
+  fa tard, un tall amb les mostres del forat; aturat, cap), les entrades pròpies, una targeta (entrades i
   sortides; un pont vell no escriu al lloc d'una altra), la freqüència, la mestra, els processos que han petat, 300
   programes al llarg del temps i l'estat del servei. Ha de dir TOT CORRECTE.
 - `clmxarxa prova` (amb el driver instal·lat; a Windows, l'ASIO CLM): dos programes de prova (aquest procés i una còpia seva) obren CLM amb

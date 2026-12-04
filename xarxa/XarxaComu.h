@@ -30,7 +30,7 @@
 namespace xarxa::comu {
 
 inline constexpr uint32_t kMagic = 0x584D4C43;          // "CLMX"
-inline constexpr uint32_t kVersion = 1;                 // (si canvia la disposició del bloc; un altre nom: win/XarxaWin.cpp)
+inline constexpr uint32_t kVersion = 2;                 // (si canvia la disposició del bloc; un altre nom: win/XarxaWin.cpp)
 inline constexpr int kClients = 32;                     // els processos que tenen CLM obert alhora
 inline constexpr int64_t kRing = 16384, kGuard = 4096;  // l'anell: mostres per canal; el buffer més gran (ASIO: 2048)
 using Ops = RingOps<kRing, kGuard>;
@@ -98,6 +98,11 @@ struct Slot                                             // un client: un procés
     uint64_t created = 0;                               // (Locked) quan va començar el procés (un pid es pot repetir)
     char programId[kIdSize] = {};                       // (Locked)
     RingMarks marks;
+    // Els talls (vegeu lose): mentre sona (live), qui llegeix les seves sortides compta les mostres que encara no hi
+    // són. lateEnd: fins on s'ha comptat; lost: les mostres perdudes; talls: els trossos (un de seguit és un tall)
+    std::atomic<int32_t> live { 0 };
+    mutable std::atomic<int64_t> lateEnd { RingMarks::kNever }, lost { 0 };
+    mutable std::atomic<uint32_t> talls { 0 };
     float data[kChannels * kRing];                      // les seves sortides, canal per canal
 };
 struct CardSource                                       // una targeta com a font: les seves entrades (des de base)
@@ -346,6 +351,7 @@ inline int open (Shared& s, uint32_t pid, uint64_t created, const std::string& e
         sl.created = created;
         copyId (sl.programId, id);
         Ops::clear (sl.marks);
+        sl.live.store (0);
         sl.lastOut.store (0);
         sl.program.store (programIndex (s, id, config (s)), std::memory_order_relaxed);
         gen = sl.gen.fetch_add (1) + 1;
@@ -359,6 +365,7 @@ inline void close (Shared& s, int slot, uint64_t gen)
     if (slot < 0 || slot >= kClients) return;
     auto& sl = s.slots[slot];
     if (sl.busy.load() == 0 || sl.gen.load() != gen) return;
+    sl.live.store (0, std::memory_order_release);
     sl.busy.store (0, std::memory_order_release);
     sl.program.store (-1, std::memory_order_release);
 }
@@ -369,6 +376,7 @@ template <typename Alive> int reap (Shared& s, Alive alive)
     for (auto& sl : s.slots)
         if (sl.busy.load() != 0 && ! alive (sl.pid, sl.created))
         {
+            sl.live.store (0, std::memory_order_release);
             sl.busy.store (0, std::memory_order_release);
             sl.program.store (-1, std::memory_order_release);
             ++n;
@@ -403,10 +411,48 @@ inline int inputBase (const Shared& s, int program)
     return 0;
 }
 
+// Els talls d'un client. Tothom llegeix mostres d'abans d'ara (l'ASIO, el servei: a now - buffer) i el client les
+// escriu un buffer per endavant (a now + buffer): si quan algú les llegeix encara no hi són, el client ha fet tard i
+// s'han perdut (es llegeixen com a silenci). Ho compta qui llegeix (fill), i el client mateix quan salta cicles (write:
+// el forat no hi serà mai). Només mentre sona (begin/end: ni abans de començar, ni aturat, ni en una línia de temps
+// nova) i si el forat és a prop del que ha escrit (un salt del rellotge no és un tall). Els d'un mateix client
+// s'avisen (win/XarxaAsio.cpp: kAsioOverload).
+
+// (fil d'àudio) Les mostres [from, to) d'aquest client s'han perdut. Si diversos les llegeixen, es compten un cop; un
+// tros que comença on acabava l'anterior és el mateix tall
+inline void lose (const Slot& sl, int64_t from, int64_t to)
+{
+    int64_t le = sl.lateEnd.load (std::memory_order_acquire);
+    for (;;)
+    {
+        const int64_t a = std::max (from, le);
+        if (a >= to) return;
+        if (sl.lateEnd.compare_exchange_weak (le, to, std::memory_order_acq_rel, std::memory_order_acquire))
+        {
+            sl.lost.fetch_add (to - a, std::memory_order_relaxed);
+            if (from > le) sl.talls.fetch_add (1, std::memory_order_release);
+            return;
+        }
+    }
+}
+// (el fil d'àudio del client) Comença a sonar, o torna a començar (una línia de temps nova): l'anell, de nou (fins que
+// hi escrigui, no hi ha res a comptar). end: s'atura
+inline void begin (Shared& s, int slot)
+{
+    auto& sl = s.slots[slot];
+    Ops::clear (sl.marks);
+    sl.lateEnd.store (RingMarks::kNever, std::memory_order_relaxed);
+    sl.live.store (1, std::memory_order_release);
+}
+inline void end (Shared& s, int slot) { s.slots[slot].live.store (0, std::memory_order_release); }
+
 // Les sortides d'un client: n mostres des de l'hora t0; get (c, i), la mostra i del canal c. host: l'hora d'ara
 template <typename Get> void write (Shared& s, int slot, int64_t t0, int n, uint64_t host, Get&& get)
 {
     auto& sl = s.slots[slot];
+    if (sl.live.load (std::memory_order_relaxed) != 0)                      // (ha saltat cicles: el forat, perdut)
+        if (const int64_t e = sl.marks.end.load (std::memory_order_relaxed); e != RingMarks::kNever && t0 > e && t0 - e < kRing - kGuard)
+            lose (sl, e, t0);
     Ops::write (sl.marks, sl.data, kChannels, t0, n, get);
     sl.lastOut.store (host == 0 ? 1 : host, std::memory_order_relaxed);
 }
@@ -435,17 +481,21 @@ template <typename Dest> void fill (const Shared& s, int first, int count, int64
 {
     const RingMarks* marks[kClients + kMaxCards];
     const float* data[kClients + kMaxCards];
+    const Slot* client[kClients + kMaxCards];           // (els clients que sonen: se'n compten els talls; si no, nul)
+    bool used[kClients + kMaxCards];
     int programs[kClients + kMaxCards], chans[kClients + kMaxCards];
     int n = 0;
     for (const auto& sl : s.slots)
         if (sl.busy.load (std::memory_order_acquire) != 0)
             if (const int p = sl.program.load (std::memory_order_relaxed); p >= 0)
             {
+                client[n] = sl.live.load (std::memory_order_acquire) != 0 ? &sl : nullptr; used[n] = false;
                 marks[n] = &sl.marks; data[n] = sl.data; programs[n] = p; chans[n++] = kChannels;
             }
     for (const auto& cs : s.cards)
         if (const int ch = cs.channels.load (std::memory_order_acquire); ch > 0)
         {
+            client[n] = nullptr; used[n] = false;
             marks[n] = &cs.marks; data[n] = s.cardData + (size_t) cs.base.load (std::memory_order_relaxed) * (size_t) kRing;
             programs[n] = cs.program.load (std::memory_order_relaxed); chans[n++] = ch;
         }
@@ -459,10 +509,15 @@ template <typename Dest> void fill (const Shared& s, int first, int count, int64
         {
             const int tp = (int) (code >> 8) - 1, tc = (int) (code & 0xFF);
             for (int k = 0; k < n; ++k)
-                if (programs[k] == tp && tc < chans[k]) { Ops::read (*marks[k], data[k], tc, t0, frames, o.p, o.stride, any); any = true; }
+                if (programs[k] == tp && tc < chans[k]) { Ops::read (*marks[k], data[k], tc, t0, frames, o.p, o.stride, any); any = true; used[k] = true; }
         }
         if (! any) for (int i = 0; i < frames; ++i) o.p[(size_t) i * (size_t) o.stride] = 0.0f;
     }
+    // els talls: el que hem llegit dels clients que sonen i encara no hi era (vegeu lose)
+    for (int k = 0; k < n; ++k)
+        if (client[k] != nullptr && used[k])
+            if (const int64_t e = marks[k]->end.load (std::memory_order_acquire); e != RingMarks::kNever && t0 + frames > e && t0 + frames - e < kRing - kGuard)
+                lose (*client[k], std::max (t0, e), t0 + frames);
 }
 
 } // namespace xarxa::comu

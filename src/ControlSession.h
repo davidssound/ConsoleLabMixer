@@ -343,7 +343,7 @@ public:
     struct Load { bool on = false; int done = 0, total = 0; juce::String what; };
     Load load;
     // la CPU i els talls del motor (CpuMeter)
-    struct Cpu { float audio = 0, buffer = 0; int talls = 0, lastLost = 0, maxLost = 0, small = 0, xruns = -1; bool combined = false, timed = true; };
+    struct Cpu { float audio = 0, buffer = 0; int talls = 0, lastLost = 0, maxLost = 0, small = 0, xruns = -1; bool combined = false, timed = true, driver = false; };
     Cpu cpu;
     // la targeta (LatencyBar): -1 sense targeta
     double cardInMs = -1.0, cardOutMs = -1.0, cardBufMs = 0.0;
@@ -878,6 +878,7 @@ private:
         cpu.maxLost = (int) statusNum ("cpu", "maxLost", 0); cpu.small = (int) statusNum ("cpu", "small", 0);
         cpu.xruns = (int) statusNum ("cpu", "xruns", -1); cpu.combined = statusFlag ("cpu", "combined");
         cpu.timed = statusFlag ("cpu", "timed");
+        cpu.driver = statusFlag ("cpu", "driver");
         controlsConnected = (int) mixer::Model::num (&t, "controls", 0);
         if (const JValue* n = t.child ("name")) motorTitle = S (n->str());
         if (load.on != was.on || load.done != was.done || load.what != was.what) if (onLoad) onLoad();

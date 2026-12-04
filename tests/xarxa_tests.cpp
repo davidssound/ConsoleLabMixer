@@ -1094,6 +1094,30 @@ static void comuTests()
     nb = 0;
     CHECK (sim.check (0, { { &wB, 0 } }, nb) == 0 && nb > 18000, "i quan torna, torna a sonar (el forat, silenci)");
 
+    // Els talls (lose): només mentre el client sona (begin, com l'ASIO en engegar). Només el motor (els altres, a la
+    // seva hora: les proves de després tornen a 180000)
+    const bool none = s.slots[b].talls.load() == 0 && s.slots[b].lost.load() == 0;
+    ComuSim late { s };
+    late.writers = { &wB };
+    begin (s, b);
+    late.run (180000, 200000);
+    const bool clean = s.slots[b].talls.load() == 0;
+    wB.writing = false;                                     // fa tard: salta dos cicles (com l'ASIO quan va massa tard)
+    late.run (200000, 201024);
+    wB.writing = true;
+    late.run (201024, 210016);
+    const uint32_t t1 = s.slots[b].talls.load();
+    const int64_t l1 = s.slots[b].lost.load();
+    CHECK (none && clean && t1 == 1 && l1 == 1024,
+           "talls: abans de sonar i sonant bé, cap; si el motor fa tard, un tall amb les mostres del forat (%u, %lld; qui llegeix i ell, sense repetir-les)",
+           t1, (long long) l1);
+    end (s, b);
+    wB.writing = false;
+    late.run (210016, 220000);
+    CHECK (s.slots[b].talls.load() == 1, "aturat (end), ja no es compta");
+    wB.writing = true;
+    wB.first = -1;
+
     // Entrades pròpies: el motor en té; REAPER OUT 2 → les entrades 1 del motor. Els altres segueixen amb les de CLM
     cfg = config (s);
     cfg.setDevice ("Console Lab Mixer Motor", true);

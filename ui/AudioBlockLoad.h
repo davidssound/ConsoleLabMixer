@@ -19,6 +19,9 @@
 // Sense l'hora de la targeta (l'ASIO de JUCE, i a Windows els altres tampoc no la donen: timed queda a false), els talls
 // són els blocs que han trigat més del que duren (overrun): l'ASIO té dos buffers, i mentre se n'omple un sona l'altre;
 // si no s'ha acabat d'omplir quan li toca sonar, és un tall. Un tall que no sigui culpa del motor no es veu.
+//
+// Si el controlador compta ell mateix els talls (driver: la xarxa CLM a Windows, que sap quan algú ha llegit un bloc
+// abans que hi fos), els talls són els seus avisos (warned), i un bloc lent no ho és: la xarxa hi té marge.
 struct AudioBlockLoad
 {
     static constexpr int kAudible = 3;               // mostres: un tall més curt no se sent
@@ -27,6 +30,7 @@ struct AudioBlockLoad
     std::atomic<int> lastLost { 0 }, maxLost { 0 };  // (mostres) l'últim tall que se sent i el més llarg
     std::atomic<bool> fresh { true };                // (la targeta torna a començar: el primer bloc no es compara)
     std::atomic<bool> timed { false };               // la targeta diu l'hora dels blocs (des que ha començat)
+    std::atomic<bool> driver { false };              // el controlador compta els talls (els seus avisos: warned)
 
     // (fil de missatges) la targeta torna a començar
     void restart() { fresh = true; timed = false; }
@@ -60,8 +64,15 @@ struct AudioBlockLoad
     // la targeta no diu l'hora, és un tall d'un bloc (torna n); si la diu, ja ho ha vist timeline (torna 0)
     int overrun (bool late, int n)
     {
-        if (! late || n <= 0 || timed.load (std::memory_order_relaxed)) return 0;
+        if (! late || n <= 0 || timed.load (std::memory_order_relaxed) || driver.load (std::memory_order_relaxed)) return 0;
         tall (n);
+        return n;
+    }
+    // (fil d'àudio) n avisos nous del controlador que compta els talls (driver): n talls (no se sap de quantes mostres)
+    int warned (int n)
+    {
+        if (n <= 0) return 0;
+        audible.fetch_add (n, std::memory_order_relaxed);
         return n;
     }
     // (fil de missatges) torna a comptar des de zero
