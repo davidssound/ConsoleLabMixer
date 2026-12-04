@@ -1445,10 +1445,10 @@ private:
             else
             {
                 drawFaderScale (g, fader);
-                // la MESCLA AUTOMÀTICA: una A verda si el mescla (amb la fletxa cap on el mou) i, a la dreta, el retoc a mà
-                // (llavors el valor, sense "dB", perquè hi càpiga)
+                // la MESCLA AUTOMÀTICA: una A verda si el mescla (amb la fletxa cap on el mou; A×, apagada: no arriba al main)
+                // i, a la dreta, el retoc a mà (llavors el valor, sense "dB", perquè hi càpiga)
                 const auto a = k == Kind::Channel && ses.autoMixOn() ? ses.autoMixCh (id) : Session::AutoMixCh {};
-                const bool marks = a.state == 1 || (a.state >= 0 && std::abs (a.offset) >= 0.5);
+                const bool marks = a.state == 1 || a.state == 3 || (a.state >= 0 && std::abs (a.offset) >= 0.5);
                 juce::String v = dbText (posToDb (fader.getValue()));
                 if (marks && v.endsWith (" dB")) v = v.dropLastCharacters (3);
                 g.setColour (text); g.setFont (font (10.0f));
@@ -1463,6 +1463,7 @@ private:
                             g.setColour (green);
                             g.drawText (std::abs (d) >= 0.5 ? (d > 0 ? U ("A▲") : U ("A▼")) : U ("A"), dbArea.withTrimmedLeft (4), juce::Justification::centredLeft);
                         }
+                        if (a.state == 3) { g.setColour (dimText); g.drawText (U ("A×"), dbArea.withTrimmedLeft (4), juce::Justification::centredLeft); }
                         if (std::abs (a.offset) >= 0.5)
                         {
                             g.setColour (a.state == 1 ? green : dimText);
@@ -4765,7 +4766,7 @@ public:
     }
     void mouseDown (const juce::MouseEvent& e) override { if (e.mods.isPopupMenu()) { menu(); return; } juce::TextButton::mouseDown (e); }
     // Quants canals hi ha en cada estat, i quants no se sap què són (es mesclen amb el genèric)
-    struct Count { int mixing = 0, waiting = 0, closed = 0, generic = 0; };
+    struct Count { int mixing = 0, waiting = 0, closed = 0, away = 0, generic = 0; };
     Count count() const
     {
         Count c;
@@ -4773,7 +4774,7 @@ public:
         {
             if (ses.model.kind (id) != Kind::Channel) continue;
             const auto a = ses.autoMixCh (id);
-            if (a.state == 1) ++c.mixing; else if (a.state == 2) ++c.closed; else ++c.waiting;
+            if (a.state == 1) ++c.mixing; else if (a.state == 2) ++c.closed; else if (a.state == 3) ++c.away; else ++c.waiting;
             if (a.state == 1 && a.key.empty()) ++c.generic;
         }
         return c;
@@ -4791,14 +4792,16 @@ public:
         juce::String tip = U ("Mescla automàtica: mentre sona, el motor mou els faders dels canals a poc a poc (com a molt 1 dB cada ")
                            + juce::String (ses.autoMixSpeed(), 0) + U (" s, cada ") + juce::String (ses.autoMixStepSecs(), 0)
                            + U (" s, i com a molt ±") + juce::String (ses.autoMixRange(), 0) + U (" dB) perquè cada instrument quedi al seu volum "
-                           "respecte de la veu (Canal → Prioritats de la mescla...). Un fader que toqueu es queda on el deixeu, i el "
-                           "retoc es guarda (surt sota el fader). Un canal sona quan la seva porta obriria (el llindar de la porta, "
-                           "encara que sigui apagada): poseu-lo per sobre de la sang. No toca els canals en mute, tancats o que no "
-                           "sonen. Clic: ") + (on ? U ("l'apaga") : U ("l'engega"))
+                           "respecte de la veu (Canal → Prioritats de la mescla...), tal com sona al main: escolta el main i hi busca "
+                           "cada canal (amb el pan, els envios, els busos i el que hi facin). Un fader que toqueu es queda on el "
+                           "deixeu, i el retoc es guarda (surt sota el fader); el fader d'un bus o un envio, també. Un canal sona quan "
+                           "la seva porta obriria (el llindar de la porta, encara que sigui apagada): poseu-lo per sobre de la sang. "
+                           "No toca els canals en mute, tancats, que no sonen o que no arriben al main (A×). Clic: ") + (on ? U ("l'apaga") : U ("l'engega"))
                            + U (". Clic dret: les opcions.");
         if (on)
         {
             tip << "\n" << c.mixing << U (" canals es mesclen, ") << c.waiting << U (" no sonen prou, ") << c.closed << U (" en mute o tancats.");
+            if (c.away > 0) tip << "\n" << c.away << U (" no arriben al main.");
             if (c.generic > 0) tip << "\n" << c.generic << U (" sense instrument (genèric): Canal → Reconeix les entrades...");
         }
         setTooltip (tip);
@@ -4822,7 +4825,8 @@ private:
         {
             const auto c = count();
             m.addSeparator();
-            m.addItem (juce::String (c.mixing) + U (" es mesclen · ") + juce::String (c.waiting) + U (" no sonen prou · ") + juce::String (c.closed) + U (" en mute o tancats"), false, false, [] {});
+            m.addItem (juce::String (c.mixing) + U (" es mesclen · ") + juce::String (c.waiting) + U (" no sonen prou · ") + juce::String (c.closed) + U (" en mute o tancats")
+                           + (c.away > 0 ? U (" · ") + juce::String (c.away) + U (" no arriben al main") : juce::String()), false, false, [] {});
             if (c.generic > 0) m.addItem (juce::String (c.generic) + U (" sense instrument (genèric): Canal → Reconeix les entrades..."), false, false, [] {});
         }
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this));
@@ -6236,11 +6240,13 @@ private:
             m.setGangStrips (gt, { ids[6], ids[7] });
         }
         v.setPage (0); v.setBank (0); snap ("mixer_canals");
-        {   // la MESCLA AUTOMÀTICA engegada: el Kick i el 3 es mesclen (el Kick baixa; el 3, on toca), el 4 no sona prou
+        {   // la MESCLA AUTOMÀTICA engegada: el Kick i el 3 es mesclen (el Kick baixa; el 3, on toca), el 4 no sona prou i
+            // el 8 no arriba al main
             auto& mo = lm.motor;
             mo.autoMixOn = true;
             auto put = [&mo] (int id, int st, double want, const char* key) { auto& c = mo.autoCh[id]; c.state = st; c.want = want; c.key = key; };
             put (ids[1], 1, -3.0, "kick"); put (ids[2], 1, 0.2, "snare"); put (ids[3], 1, -12.0, ""); put (ids[4], 0, std::nan (""), "vox");
+            put (ids[8], 3, std::nan (""), ""); mo.autoCh[ids[8]].path = -150.0;
             mo.autoCh[ids[3]].offset = -4.5;                                 // (el 3, retocat a mà)
             lm.publish(); v.step();
             snap ("mixer_canals_automix");

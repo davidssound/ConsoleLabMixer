@@ -519,9 +519,10 @@ public:
     }
     void autoMixForget() { call ("automixForget"); }
     bool autoMixMine() const { return ! sentAutoMix.empty(); }      // (l'ha engegada aquest control)
-    // Com va cada canal: l'estat (-1 no se'n sap res; 0 no sona prou, 1 es mescla, 2 en mute o tancat), on hauria d'anar
-    // el fader (NaN: no se sap), el retoc a mà, l'instrument ("": el genèric) i el volum (LUFS, abans del fader)
-    struct AutoMixCh { int state = -1; double want = std::nan (""), offset = 0.0, lufs = -120.0; std::string key; };
+    // Com va cada canal: l'estat (-1 no se'n sap res; 0 no sona prou, 1 es mescla, 2 en mute o tancat, 3 no arriba al
+    // main), on hauria d'anar el fader (NaN: no se sap), el retoc a mà, l'instrument ("": el genèric), el volum (LUFS,
+    // abans del fader) i el camí fins al main (dB, sense el fader: el pan, l'envio, els busos; NaN: encara no se sap)
+    struct AutoMixCh { int state = -1; double want = std::nan (""), offset = 0.0, lufs = -120.0, path = std::nan (""); std::string key; };
     AutoMixCh autoMixCh (int id) const
     {
         AutoMixCh c;
@@ -531,6 +532,7 @@ public:
         c.state = (int) Model::num (o, "s", 0);
         if (o->child ("w") != nullptr) c.want = Model::num (o, "w", 0);
         c.offset = Model::num (o, "o", 0); c.lufs = Model::num (o, "l", -120); c.key = Model::text (o, "k");
+        if (o->child ("p") != nullptr) c.path = Model::num (o, "p", 0);
         return c;
     }
     void autoAdjust (int id, int mod)

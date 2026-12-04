@@ -388,6 +388,15 @@ xarxa (vegeu "Motor i controls").
   de l'entrada arriba al **llindar de la porta**, encara que la porta sigui apagada): un micro de veu que només sent la
   banda, mentre el cantant no canta, no sona i no es toca. Poseu el llindar per sobre de la sang (Processa i mescla o
   l'AUTO del GATE ho fan).
+  **Escolta també el main** i hi busca cada canal (el motor té el so de cada un i sap quan arriba al main): el volum
+  de cada canal és **el que té al main**, amb el pan, els envios, els busos i el que hi facin (el fader del bus, un
+  compressor de bus). Un bombo que va per un bus de bateria a -6 es mescla com sona al main, no com surt del canal. Un
+  canal que **no arriba al main** (un CLICK, un micro només per als monitors) no es toca: sota el fader, **A×**
+  apagada. **Si toqueu per on arriba un canal al main** (el fader o el mute d'un bus, un envio, un pan), el canal es
+  queda on és i el canvi queda com un retoc, igual que si toquéssiu el seu fader: abaixar el bus de la bateria 3 dB
+  és voler menys bateria, i la mescla automàtica no la torna a pujar. (El processat d'un bus, l'EQ o el compressor,
+  sí que el segueix, com el del canal.) El que mesura és el canal: la caixa que també entra pels ambients es mescla
+  amb el canal de la caixa al seu lloc, però al main se sent una mica més forta.
   Els canvis són petits i progressius: **cada 3 s** (o 5), **com a molt 1 dB cada 20 s** (o 10, 40, 60), res si hi
   falta menys de mig dB, i cap fader a més de **±6 dB** (o 3, 10) d'on era quan es va engegar (o d'on l'heu deixat): un
   canal que no sona com toca no s'apuja sense fi. **Un fader que toqueu es queda on el deixeu** (para la correcció que
@@ -398,8 +407,8 @@ xarxa (vegeu "Motor i controls").
   cada canal: el reconegut o triat a Reconeix les entrades o, si no, el nom de la tira (BOMBO, TOM 2, GTR ACÚS...); si
   no se sap, el genèric. Els seus moviments no fan passos de desfer. Engegada, el botó diu quants canals es mesclen, i
   sota el fader de cada un surt una **A** verda (amb ▲ o ▼ si l'està movent) i, a la dreta, el retoc a mà. Clic dret: la velocitat, cada quan, el
-  marge, **Oblida els retocs a mà**, les prioritats i com va (quants es mesclen, quants no sonen prou, quants no se sap
-  què són). La velocitat, el pas i el marge es desen al control; obrir un xou l'apaga.
+  marge, **Oblida els retocs a mà**, les prioritats i com va (quants es mesclen, quants no sonen prou, quants no
+  arriben al main, quants no se sap què són). La velocitat, el pas i el marge es desen al control; obrir un xou l'apaga.
 
   **APLICA** posa als canals marcats el que es vulgui (LO CUT, GATE, EQ, TRIM, COMP i FADER: substitueixen l'EQ i els
   models del GATE i del COMP que hi hagi). **MESCLA SENCERA**: tot, a tots els canals que sonen. Es pot desfer. Si es
@@ -865,11 +874,14 @@ El plugin LTC no es copia sol a la carpeta de VST3.
 - `"Console Lab Mixer" --shot carpeta`: captures de les pàgines (CANAL també sense gràfics) i dels diàlegs de targetes, de gravació i d'escenes, i
   la finestra d'un plugin amb la barra, la pantalla de càrrega (i la de sense motor, per triar-ne un altre), el de GANGS, el de reconèixer les entrades, el de processar i mesclar i el de les prioritats de la mescla (amb un motor a dins, sense targeta: no desa res).
 - `"Console Lab Mixer Motor" --automix-test`: la MESCLA AUTO, sense targeta: tres canals (VEU, BOMBO i GTR ACÚS, pel
-  nom) amb un sinus d'1 kHz a -29, -17 i -29 LUFS, un en silenci i una VEU 2 que només sent la banda (-40 dBFS de pic,
-  la porta a -30); en 60 s la veu puja +2,7 i el bombo baixa -2,7 (cap a ±6, el marge), com a molt 0,15 dB per pas de
-  3 s, sense passos de desfer; el canal en silenci i la VEU 2 no es toquen; la veu, moguda a mà, s'hi queda, i el
-  retoc es guarda (cantant 3 dB més fort, va cap a 3 dB per sota d'on l'han deixada); el bombo en mute, no es toca;
-  apagada, ja no s'escolta.
+  nom) amb un sinus (1 kHz, 1 kHz desfasat 90° i 1,25 kHz: dins el main es distingeixen) a -29, -17 i -28,6 LUFS, un
+  en silenci i una VEU 2 que només sent la banda (-40 dBFS de pic, la porta a -30); en 60 s la veu puja +2,7 i el
+  bombo baixa -2,7 (cap a ±6, el marge), com a molt 0,15 dB per pas de 3 s, sense passos de desfer; dins el main, el
+  camí de cada un és 0 dB (directes); el canal en silenci i la VEU 2 no es toquen; la veu, moguda a mà, s'hi queda, i
+  el retoc es guarda (cantant 3 dB més fort, va cap a 3 dB per sota d'on l'han deixada); el bombo en mute, no es toca;
+  apagada, ja no s'escolta. I un xou amb un bus BATERIA a -6: el BOMBO (tan fort com la VEU, però pel bus) puja 1 dB i
+  la veu en baixa 1 (4 dB per sota al main); un CLICK que no va al main no es toca; el bus 3 dB avall: el bombo es
+  queda on era i el canvi és un retoc.
 - `"Console Lab Mixer Motor" --recon-test`: reconèixer què entra, pel motor i el classificador d'Apple: veu (la fa
   `say`), un charles i una guitarra acústica (Apple Loops, si hi són) i un canal en silenci; i la proposta (nom, color,
   LO CUT, EQ, TRIM i COMP de partida), i després el mateix so amb tot això aplicat: els pics, a l'entrada (després del

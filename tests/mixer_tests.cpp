@@ -1161,6 +1161,76 @@ int main()
         CHECK (e.preRing (ch1) == nullptr && e.preInRing (ch1) == nullptr, "parar: sense anells");
     }
 
+    std::printf ("--- La mescla automàtica dins el main (Engine::setPreListen amb el main, MixFit) ---\n");
+    {
+        // El canal 1, amb un insert de 100 mostres de latència; el 2, per un bus a -6 (sense anar directe al main) i amb
+        // el fader a -3; el 3, enlloc. Els anells (abans del fader, i l'entrada del main) es llegeixen junts i, amb el
+        // retard de cadascun fins al main, MixFit troba el camí de cada canal
+        Model m; m.newScene (3);
+        const auto ids = mainFirst (m);
+        const int main = ids[0], ch1 = ids[1], ch2 = ids[2], ch3 = ids[3];
+        auto& ins = *Model::node (m.strip (ch1), "ins");
+        wing::JValue slot; slot.type = wing::JValue::Object; slot.make ("type")->setString ("test");
+        ins.items.push_back (slot);
+        auto fake = std::make_shared<FakeInsert> (100, 1.0f);
+        InsertResolver res = [&] (int id, int k, const wing::JValue&) -> std::shared_ptr<InsertProcessor> { return id == ch1 && k == 0 ? fake : nullptr; };
+        const int bus = m.addStrip (Kind::Bus, true);
+        m.addSend (ch2, bus); m.removeSend (ch2, main); m.removeSend (ch3, main);
+        m.setNum (bus, "fdr", -6); m.setNum (ch2, "fdr", -3);
+        Engine e; e.prepare (48000);
+        e.setPreListen ({ ch3, ch1, ch2 }, main);
+        e.publish (m.state (res));
+        const auto mix = e.mixRing();
+        CHECK (mix != nullptr && e.preDelay (ch1) == 0 && e.preDelay (ch2) == 100 && e.preDelay (ch3) == 100,
+               "l'entrada del main també s'escolta; el retard fins al main: el canal 1 (amb la latència) %d, el 2 %d, el 3 %d",
+               e.preDelay (ch1), e.preDelay (ch2), e.preDelay (ch3));
+        Card c (256, 3, 2);
+        uint32_t seed = 7;
+        auto noise = [&seed] { seed = seed * 1664525u + 1013904223u; return (float) ((double) (seed >> 8) / 8388608.0 - 1.0); };
+        mixer::automix::MixFit fit;
+        std::vector<float> buf (2 * 8192), L[4], R[4];
+        for (auto* v : { L, R }) for (int k = 0; k < 4; ++k) v[k].resize (8192);
+        bool together = true;
+        for (int b = 0; b < 48000 * 3 / 256; ++b)
+        {
+            for (auto& v : c.in) for (auto& x : v) x = 0.2f * noise();
+            c.run (e);
+            if (b % 16 != 15) continue;
+            const int chs[3] = { ch1, ch2, ch3 };
+            int n = mix->available();
+            for (int id : chs) n = std::min (n, e.preRing (id)->available());
+            uint64_t f0 = 0, f = 0;
+            std::vector<mixer::automix::MixFit::Src> src;
+            for (int k = 0; k < 3; ++k)
+            {
+                e.preRing (chs[k])->read (buf.data(), n, f);
+                if (k == 0) f0 = f;
+                together = together && f == f0;
+                for (int i = 0; i < n; ++i) L[k][(size_t) i] = buf[(size_t) (2 * i)];
+                src.push_back ({ chs[k], L[k].data(), nullptr, e.preDelay (chs[k]), m.getNum (chs[k], "fdr", 0) });
+            }
+            mix->read (buf.data(), n, f);
+            together = together && f == f0;
+            for (int i = 0; i < n; ++i) { L[3][(size_t) i] = buf[(size_t) (2 * i)]; R[3][(size_t) i] = buf[(size_t) (2 * i + 1)]; }
+            fit.feed (src, L[3].data(), R[3].data(), n, 48000.0);
+        }
+        const auto p1 = fit.path (ch1), p2 = fit.path (ch2), p3 = fit.path (ch3);
+        CHECK (together && p1.n >= 10 && near (p1.db, 0.0, 0.05) && near (p2.db, -6.0, 0.05) && p3.db < -60.0,
+               "el camí fins al main: el canal 1, directe (%.2f dB), el 2, pel bus a -6 (%.2f; el seu fader, -3, no hi compta), el 3, enlloc (%.0f)",
+               p1.db, p2.db, p3.db);
+        // un canal més: tots els anells es tornen a fer, junts
+        e.setPreListen ({ ch1, ch2, ch3 }, main);
+        e.publish (m.state (res));
+        const bool same = e.mixRing() == mix;
+        e.setPreListen ({ ch1, ch2 }, main);
+        e.publish (m.state (res));
+        const bool fresh = e.mixRing() != mix && e.preRing (ch3) == nullptr;
+        e.setPreListen ({});
+        e.publish (m.state (res));
+        CHECK (same && fresh && e.mixRing() == nullptr && e.preDelay (ch1) < 0,
+               "les mateixes tires (en un altre ordre): els mateixos anells; unes altres: tots de nou; parar: cap");
+    }
+
     std::printf ("--- La mescla automàtica (AutoMix.h) ---\n");
     {
         using namespace mixer::automix;
@@ -1227,6 +1297,36 @@ int main()
         st = step (c, 100.0, 6.0, 0.5, -15.0);
         CHECK (near (st.want[0], -2, 1e-6) && near (st.want[1], -5, 1e-6) && st.k0 == -15.0,
                "amb la referència fixada, la veu 3 dB més forta: només baixa ella (%.1f); el bombo es queda (%.1f)", st.want[0], st.want[1]);
+        // MixFit: cada canal dins el main. El canal 1 hi arriba 50 mostres més tard, al mig (0,5 a cada costat: -3 dB) i
+        // amb el fader a -1 (el camí, -2 dB); el 2 té sang de l'1 (hi comparteixen el 60 %) i hi arriba a 0,25 a cada costat
+        // (-9 dB); el 3, estèreo, a 0,7 per L i 0,35 per R (-5,1 dB); el 4 no hi arriba. I al main, a més, una reverb (un
+        // soroll que no és de cap canal, a -30 dB)
+        {
+            uint32_t seed = 1;
+            auto noise = [&seed] { seed = seed * 1664525u + 1013904223u; return (float) ((double) (seed >> 8) / 8388608.0 - 1.0); };
+            const int N = 48000 * 4, kD1 = 50, kD = 20;
+            std::vector<float> x1 (N), x2 (N), x3l (N), x3r (N), x4 (N), mL (N), mR (N);
+            for (int i = 0; i < N; ++i) { x1[i] = 0.3f * noise(); x2[i] = 0.6f * x1[i] + 0.24f * noise(); x3l[i] = 0.3f * noise(); x3r[i] = 0.3f * noise(); x4[i] = 0.3f * noise(); }
+            for (int i = 0; i < N; ++i)
+            {
+                const float a = i >= kD1 ? x1[i - kD1] : 0.0f, b = i >= kD ? x2[i - kD] : 0.0f, l = i >= kD ? x3l[i - kD] : 0.0f, r = i >= kD ? x3r[i - kD] : 0.0f;
+                const float rev = 0.0095f * noise();
+                mL[i] = 0.5f * a + 0.25f * b + 0.7f * l + rev; mR[i] = 0.5f * a + 0.25f * b + 0.35f * r + rev;
+            }
+            MixFit fit;
+            for (int o = 0; o < N; o += 4800)
+            {
+                const std::vector<MixFit::Src> src { { 1, x1.data() + o, nullptr, kD1, -1.0 }, { 2, x2.data() + o, nullptr, kD, 0.0 },
+                                                     { 3, x3l.data() + o, x3r.data() + o, kD, 0.0 }, { 4, x4.data() + o, nullptr, 0, 0.0 } };
+                fit.feed (src, mL.data() + o, mR.data() + o, 4800, 48000.0);
+            }
+            const auto p1 = fit.path (1), p2 = fit.path (2), p3 = fit.path (3), p4 = fit.path (4);
+            CHECK (p1.n == MixFit::kKeep && near (p1.db, -2.01, 0.05) && near (p2.db, -9.03, 0.05) && near (p3.db, -5.14, 0.1) && p4.db < -60.0,
+                   "cada canal dins el main: el camí de l'1 %.2f dB (amb el fader a -1), el 2 (amb sang de l'1) %.2f, el 3 (estèreo) %.2f, "
+                   "el 4 (no hi arriba) %.0f", p1.db, p2.db, p3.db, p4.db);
+            fit.forget (2);
+            CHECK (fit.path (2).n == 0 && fit.path (1).n == MixFit::kKeep, "oblidar-ne un (l'han canviat): es torna a mesurar");
+        }
         // L'instrument pel nom de la tira
         CHECK (mixer::recon::keyFromName ("TOM 2") == "tom" && mixer::recon::keyFromName ("Caixa") == "snare" && mixer::recon::keyFromName ("violí") == "violin"
                && mixer::recon::keyFromName ("GTR ACÚS") == "agtr" && mixer::recon::keyFromName ("VEU 1") == "vox" && mixer::recon::keyFromName ("CH 3").empty(),

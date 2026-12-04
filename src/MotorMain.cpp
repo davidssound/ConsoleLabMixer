@@ -580,11 +580,13 @@ private:
         s.model.setNum (ch[4], "gate/thr", -30);                           // (la porta, per sobre de la sang: -40 dBFS de pic)
         s.resetHistory();
         s.setAutoMix (true, 20.0, 3.0, 6.0, "");
-        check (s.autoMixOn && s.engine.preRing (ch[0]) != nullptr && s.engine.preInRing (ch[4]) != nullptr && s.engine.listenRing (ch[0]) == nullptr,
-               U ("engegada: escolta els 5 canals abans del fader (i l'entrada)"));
-        // sinus d'1 kHz: la veu a -29 LUFS, el bombo a -17 i la guitarra a -29 (el canal 4, res); la VEU 2 només sent la
-        // banda, a -40 dBFS de pic
+        check (s.autoMixOn && s.engine.preRing (ch[0]) != nullptr && s.engine.preInRing (ch[4]) != nullptr && s.engine.listenRing (ch[0]) == nullptr
+                   && s.engine.mixRing() != nullptr, U ("engegada: escolta els 5 canals abans del fader (i l'entrada) i el main"));
+        // sinus: la veu (1 kHz) a -29 LUFS, el bombo (1 kHz, desfasat 90°) a -17 i la guitarra (1,25 kHz) a -28,6 (el canal
+        // 4, res); la VEU 2 (800 Hz) només sent la banda, a -40 dBFS de pic. (Cada un, un so diferent: dins el main es
+        // distingeixen; a la vida, la sang no és mai el mateix so que el canal d'on ve)
         float amp[5] = { 0.05f, 0.2f, 0.05f, 0.0f, 0.01f };
+        const double hz[5] = { 1000.0, 1000.0, 1250.0, 1000.0, 800.0 }, ph[5] = { 0.0, 1.5707963267949, 0.0, 0.0, 0.0 };
         std::vector<float> in[5], o0 (256), o1 (256);
         for (auto& v : in) v.assign (256, 0.0f);
         const float* ins[5] = { in[0].data(), in[1].data(), in[2].data(), in[3].data(), in[4].data() };
@@ -597,13 +599,14 @@ private:
             for (size_t b = 0; b < (size_t) (secs * 48000) / 256; ++b, pos += 256)
             {
                 for (int k = 0; k < 5; ++k)
-                    for (size_t i = 0; i < 256; ++i) in[k][i] = amp[k] * (float) std::sin (2.0 * 3.14159265358979 * 1000.0 * (double) (pos + (int64_t) i) / 48000.0);
+                    for (size_t i = 0; i < 256; ++i) in[k][i] = amp[k] * (float) std::sin (2.0 * 3.14159265358979 * hz[k] * (double) (pos + (int64_t) i) / 48000.0 + ph[k]);
                 s.engine.process (ins, 5, outs, 2, 256);
                 if (b % 20 == 0)
                 {
                     double before[5];
                     for (int k = 0; k < 5; ++k) before[k] = fdr (k);
                     s.pumpAutoMix();
+                    s.publishIfChanged();                                           // (com el temporitzador: el motor sent els faders nous)
                     for (int k = 0; k < 5; ++k) worst = std::max (worst, std::abs (fdr (k) - before[k]));
                 }
             }
@@ -615,8 +618,11 @@ private:
                U ("l'instrument pel nom (veu, bombo, acústica) i el canal 4, que no sona, no es toca"));
         check (s.autoCh[ch[4]].key == "vox" && s.autoCh[ch[4]].state == 0 && fdr (4) == 0.0,
                U ("la VEU 2, que només sent la banda (-40 dBFS de pic, la porta a -30): no sona, i no es toca (") + juce::String (fdr (4), 2) + ")");
-        check (near (a0.want, 6.0, 0.05) && near (a1.want, -6.0, 0.05) && near (a2.want, 0.7, 0.2) && near (a1.lufs, -17.0, 0.3),
+        check (near (a0.want, 6.0, 0.05) && near (a1.want, -6.0, 0.05) && near (a2.want, 0.3, 0.2) && near (a1.lufs, -17.0, 0.3),
                U ("on van: ") + show (0) + "  " + show (1) + "  " + show (2));
+        check (near (a0.path, 0.0, 0.1) && near (a1.path, 0.0, 0.1) && near (a2.path, 0.0, 0.1),
+               U ("dins el main, cada canal hi és amb el seu fader (el camí, directe: ") + juce::String (a0.path, 2) + ", " + juce::String (a1.path, 2) + ", "
+                   + juce::String (a2.path, 2) + " dB)");
         check (fdr (0) > 2.0 && fdr (0) < 3.0 && fdr (1) < -2.0 && fdr (1) > -3.0 && worst <= 0.15 + 1e-9,
                U ("a poc a poc: en 60 s, la veu +") + juce::String (fdr (0), 2) + U (" i el bombo ") + juce::String (fdr (1), 2) + U (" (com a molt 1 dB cada 20 s: ")
                    + juce::String (worst, 2) + U (" dB per pas de 3 s)"));
@@ -639,7 +645,56 @@ private:
         const double v = fdr (0);
         s.setAutoMix (false, 20.0, 3.0, 6.0, "");
         run (3.0);
-        check (! s.autoMixOn && s.engine.preRing (ch[0]) == nullptr && fdr (0) == v, U ("apagada: ja no s'escolta i els faders es queden"));
+        check (! s.autoMixOn && s.engine.preRing (ch[0]) == nullptr && s.engine.mixRing() == nullptr && fdr (0) == v,
+               U ("apagada: ja no s'escolta i els faders es queden"));
+
+        // Com sona cada canal al main: la veu, directa; el bombo, tan fort com la veu però per un bus (BATERIA) a -6; el
+        // CLICK, enlloc (no va al main). El bombo ha d'anar 4 dB per sota de la veu al main: puja 1 dB i la veu en baixa 1
+        // (sense el main, el bombo hauria baixat). El CLICK no es toca
+        Session t (true);
+        t.model.newScene (4);
+        std::vector<int> tc;
+        for (int id : t.model.stripIds()) if (t.model.kind (id) == Kind::Channel) tc.push_back (id);
+        const int main = t.firstMain(), bus = t.model.addStrip (Kind::Bus, true);
+        t.model.setText (tc[0], "name", "VEU"); t.model.setText (tc[1], "name", "BOMBO"); t.model.setText (tc[2], "name", "CLICK");
+        t.model.setText (bus, "name", "BATERIA");
+        t.model.addSend (tc[1], bus); t.model.removeSend (tc[1], main); t.model.removeSend (tc[2], main);
+        t.model.setNum (bus, "fdr", -6);
+        t.resetHistory();
+        t.setAutoMix (true, 20.0, 3.0, 6.0, "");
+        float tamp[4] = { 0.05f, 0.05f, 0.05f, 0.0f };
+        const double thz[4] = { 1000.0, 1000.0, 1250.0, 1000.0 }, tph[4] = { 0.0, 1.5707963267949, 0.0, 0.0 };
+        std::vector<float> tin[4];
+        for (auto& x : tin) x.assign (256, 0.0f);
+        const float* tins[4] = { tin[0].data(), tin[1].data(), tin[2].data(), tin[3].data() };
+        int64_t tpos = 0;
+        auto tf = [&] (int k) { return t.model.getNum (tc[(size_t) k], "fdr", 0); };
+        auto trun = [&] (double secs)
+        {
+            for (size_t b = 0; b < (size_t) (secs * 48000) / 256; ++b, tpos += 256)
+            {
+                for (int k = 0; k < 4; ++k)
+                    for (size_t i = 0; i < 256; ++i) tin[k][i] = tamp[k] * (float) std::sin (2.0 * 3.14159265358979 * thz[k] * (double) (tpos + (int64_t) i) / 48000.0 + tph[k]);
+                t.engine.process (tins, 4, outs, 2, 256);
+                if (b % 20 == 0) { t.pumpAutoMix(); t.publishIfChanged(); }
+            }
+        };
+        trun (60.0);
+        const auto& tv = t.autoCh[tc[0]];
+        const auto& tk = t.autoCh[tc[1]];
+        const auto& tl = t.autoCh[tc[2]];
+        check (near (tk.path, -6.0, 0.1) && near (tv.path, 0.0, 0.1) && near (tk.want, 1.0, 0.2) && near (tv.want, -1.0, 0.2) && tf (1) > 0.5 && tf (0) < -0.5,
+               U ("el bombo, pel bus a -6 (el camí, ") + juce::String (tk.path, 2) + U (" dB): puja cap a ") + juce::String (tk.want, 1) + U (" (ara ")
+                   + juce::String (tf (1), 2) + U ("), i la veu baixa cap a ") + juce::String (tv.want, 1) + U (": 4 dB per sota de la veu, al main"));
+        check (tl.state == 3 && tf (2) == 0.0, U ("el CLICK, que no va al main (") + juce::String (tl.path, 0) + U (" dB): no es toca"));
+        // algú abaixa el bus de la bateria 3 dB (vol menys bateria): el bombo no torna a pujar; el canvi és un retoc
+        // (el retoc nou: 3 dB menys, més el que encara li faltava, dins el mig dB on ja no es mou)
+        const double kick0 = tf (1), off0 = tk.offset, want0 = tk.want;
+        t.model.setNum (bus, "fdr", -9);
+        trun (30.0);
+        check (near (tf (1), kick0, 0.01) && near (tk.path, -9.0, 0.1) && near (tk.offset, off0 + (kick0 - want0) - 3.0, 0.1) && tk.state == 1,
+               U ("el bus de la bateria 3 dB avall: el bombo es queda on era (") + juce::String (tf (1), 2) + U ("; el camí, ") + juce::String (tk.path, 2)
+                   + U (", i el retoc, ") + juce::String (tk.offset, 1) + ")");
         std::printf (fails == 0 ? "TOT CORRECTE\n" : "%d FALLADES\n", fails);
         return fails == 0;
     }

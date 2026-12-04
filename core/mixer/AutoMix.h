@@ -16,10 +16,20 @@
 // l'han deixat (home): canvis petits, i un micro que només sent sang (el cantant encara no canta) no s'apuja sense fi.
 // Un fader que algú ha mogut (rebase) es queda on l'han deixat: el seu retoc passa a ser el que el deixa allà, i després
 // només es mou si canvia com sona.
+//
+// MixFit: com és cada canal dins la mescla. L'entrada del main és la suma del que hi arriba: el so d'abans del fader de
+// cada canal, amb el seu guany (el fader, el pan, l'envio, els busos i el que hi facin, p. ex. un compressor de bus).
+// Amb el so de cada canal alineat amb el main (el retard que el motor hi posa: Engine::preDelay), es troba el guany de
+// tots alhora (mínims quadrats, ponderat K, en blocs de 0,2 s): el que dos canals comparteixen (la sang, dos micros d'un
+// mateix bombo) no els confon. Sense el fader, és el camí del canal fins al main (path: 0 dB, directe; -6, per un bus a
+// -6; molt avall, no hi arriba). La mescla hi compta el volum de cada canal com sona al main (el seu més el camí).
 #pragma once
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <map>
 #include <vector>
 
 namespace mixer::automix
@@ -159,5 +169,203 @@ inline Step step (const std::vector<Chan>& c, double maxMove, double range = 6.0
     }
     return s;
 }
+
+class MixFit
+{
+public:
+    static constexpr int kHist = 1 << 15;               // (mostres) el so de cada canal que es guarda (el retard fins al main)
+    static constexpr int kSub = 1024;                    // (mostres) de cada vegada
+    static constexpr double kBlockSec = 0.2;            // un bloc (una estimació)
+    static constexpr int kKeep = 15;                    // les últimes estimacions de cada canal (la mediana)
+    static constexpr double kFloorDb = -70.0;           // (LUFS del bloc) per sota, el canal no hi dona res
+
+    // Un canal: el so d'abans del fader (R nullptr: mono), quantes mostres després arriba al main (delay; -1: no se
+    // sap) i el fader d'ara (dB; NaN: en mute o tancat, no se'n treu el camí)
+    struct Src { int id = 0; const float* L = nullptr; const float* R = nullptr; int delay = -1; double fader = 0.0; };
+    void reset() { ch.clear(); rate = 0.0; t = 0; bN = 0; }
+    // Oblida el camí d'un canal (l'han canviat: un bus, un envio): es torna a mesurar
+    void forget (int id) { if (auto it = ch.find (id); it != ch.end()) it->second.est.clear(); }
+    // (un fil) n mostres de cada canal i del main (mL, mR: la seva entrada), totes del mateix moment. Els canals que no
+    // hi són, fora
+    void feed (const std::vector<Src>& src, const float* mL, const float* mR, int n, double fs)
+    {
+        if (fs != rate)
+        {
+            reset(); rate = fs;
+            blockN = std::max (64, (int) std::lround (kBlockSec * fs));
+            mkL.design (fs); mkR.design (fs);
+            bL.assign ((size_t) blockN, 0.0f); bR.assign ((size_t) blockN, 0.0f);
+        }
+        for (auto it = ch.begin(); it != ch.end();)
+            it = std::none_of (src.begin(), src.end(), [&] (const Src& x) { return x.id == it->first; }) ? ch.erase (it) : std::next (it);
+        for (const auto& x : src)
+        {
+            auto [it, fresh] = ch.try_emplace (x.id);
+            Ch& c = it->second;
+            if (fresh || c.stereo != (x.R != nullptr))
+            {
+                c.kL.design (fs); c.kR.design (fs);
+                c.hL.assign ((size_t) kHist, 0.0f);
+                c.hR.assign (x.R != nullptr ? (size_t) kHist : 0, 0.0f);
+                c.since = t; c.stereo = x.R != nullptr; c.est.clear();
+            }
+            c.delay = x.delay; c.fader = x.fader;
+        }
+        for (int o = 0; o < n; o += kSub)
+        {
+            const int m = std::min (kSub, n - o);
+            for (const auto& x : src)
+            {
+                Ch& c = ch[x.id];
+                for (int i = 0; i < m; ++i)
+                {
+                    const size_t k = (size_t) ((t + (uint64_t) i) & (uint64_t) (kHist - 1));
+                    c.hL[k] = (float) c.kL.tick (x.L[o + i]);
+                    if (c.stereo) c.hR[k] = (float) c.kR.tick (x.R[o + i]);
+                }
+            }
+            for (int i = 0; i < m; ++i)
+            {
+                bL[(size_t) bN] = (float) mkL.tick (mL[o + i]);
+                bR[(size_t) bN] = (float) mkR.tick (mR[o + i]);
+                ++t;
+                if (++bN == blockN) { block (t, (uint64_t) (m - i - 1)); bN = 0; }
+            }
+        }
+    }
+    // El camí d'un canal fins al main (dB, sense el fader: la mediana de les últimes estimacions) i de quantes
+    struct Path { double db = 0.0; int n = 0; };
+    Path path (int id) const
+    {
+        Path p;
+        auto it = ch.find (id);
+        if (it == ch.end() || it->second.est.empty()) return p;
+        std::vector<float> v (it->second.est.begin(), it->second.est.end());
+        std::nth_element (v.begin(), v.begin() + (long) (v.size() / 2), v.end());
+        p.db = v[v.size() / 2]; p.n = (int) v.size();
+        return p;
+    }
+
+    // (les proves) Resol G a = c (G simètrica, n x n): Cholesky amb un pèl de cresta (els canals gairebé iguals). false: no
+    static bool solve (std::vector<double> G, std::vector<double> c, std::vector<double>& a, int n)
+    {
+        for (int i = 0; i < n; ++i) G[(size_t) (i * n + i)] *= 1.0 + 1e-6;
+        for (int j = 0; j < n; ++j)
+        {
+            double d = G[(size_t) (j * n + j)];
+            for (int k = 0; k < j; ++k) d -= G[(size_t) (j * n + k)] * G[(size_t) (j * n + k)];
+            if (! (d > 0.0)) return false;
+            d = std::sqrt (d);
+            G[(size_t) (j * n + j)] = d;
+            for (int i = j + 1; i < n; ++i)
+            {
+                double s = G[(size_t) (i * n + j)];
+                for (int k = 0; k < j; ++k) s -= G[(size_t) (i * n + k)] * G[(size_t) (j * n + k)];
+                G[(size_t) (i * n + j)] = s / d;
+            }
+        }
+        for (int i = 0; i < n; ++i) { double s = c[(size_t) i]; for (int k = 0; k < i; ++k) s -= G[(size_t) (i * n + k)] * c[(size_t) k]; c[(size_t) i] = s / G[(size_t) (i * n + i)]; }
+        for (int i = n - 1; i >= 0; --i) { double s = c[(size_t) i]; for (int k = i + 1; k < n; ++k) s -= G[(size_t) (k * n + i)] * c[(size_t) k]; c[(size_t) i] = s / G[(size_t) (i * n + i)]; }
+        a = std::move (c);
+        return true;
+    }
+
+private:
+    struct Ch
+    {
+        KFilter kL, kR;
+        std::vector<float> hL, hR;                      // el so (ponderat K), kHist mostres en anell
+        uint64_t since = 0;                             // la primera mostra que s'hi ha guardat
+        bool stereo = false;
+        int delay = -1;
+        double fader = 0.0;
+        std::deque<float> est;                          // les últimes estimacions del camí (dB)
+    };
+    std::map<int, Ch> ch;
+    double rate = 0.0;
+    int blockN = 9600, bN = 0;
+    uint64_t t = 0;                                     // les mostres del main que s'han donat
+    KFilter mkL, mkR;
+    std::vector<float> bL, bR;                          // el bloc del main (ponderat K)
+    std::vector<float> rows;                            // (block) el so de cada canal, alineat
+    std::vector<double> G, c, a;
+
+    static double dot (const float* x, const float* y, int n)
+    {
+        float s[8] = {};
+        int i = 0;
+        for (; i + 8 <= n; i += 8) for (int k = 0; k < 8; ++k) s[k] += x[i + k] * y[i + k];
+        double r = 0.0;
+        for (float v : s) r += v;
+        for (; i < n; ++i) r += (double) x[i] * y[i];
+        return r;
+    }
+    // Un bloc acabat (el main fins a la mostra end; de cada canal, ja n'hi ha ahead més): el guany de tots
+    void block (uint64_t end, uint64_t ahead)
+    {
+        const uint64_t start = end - (uint64_t) blockN;
+        struct Row { Ch* c; int l, r; double eL, eR; };    // (r: la fila del costat dret; mono, la mateixa)
+        std::vector<Row> rs;
+        rows.resize ((size_t) blockN * 2 * ch.size());
+        int nr = 0;
+        for (auto& [id, cc] : ch)
+        {
+            Ch& c = cc;
+            const int d = c.delay;
+            if (d < 0 || (uint64_t) d > start || start - (uint64_t) d < c.since || (uint64_t) d + (uint64_t) blockN + ahead > (uint64_t) kHist) continue;
+            Row w { &c, nr, nr, 0.0, 0.0 };
+            for (int side = 0; side < (c.stereo ? 2 : 1); ++side)
+            {
+                const auto& h = side == 0 ? c.hL : c.hR;
+                float* dst = rows.data() + (size_t) nr * (size_t) blockN;
+                for (int k = 0; k < blockN; ++k) dst[k] = h[(size_t) ((start - (uint64_t) d + (uint64_t) k) & (uint64_t) (kHist - 1))];
+                (side == 0 ? w.eL : w.eR) = dot (dst, dst, blockN);
+                if (side == 1) w.r = nr;
+                ++nr;
+            }
+            if (! c.stereo) w.eR = w.eL;
+            if (w.eL + (c.stereo ? w.eR : 0.0) <= 1e-12 * blockN) continue;                 // (no hi ha res: fora)
+            rs.push_back (w);
+        }
+        if (rs.empty()) return;
+        const int n = (int) rs.size();
+        std::vector<double> gain2 ((size_t) n, 0.0);    // la suma dels dos costats: el guany al quadrat de cada canal
+        std::vector<double> eSide ((size_t) n * 2, 0.0);
+        for (int side = 0; side < 2; ++side)
+        {
+            const float* m = side == 0 ? bL.data() : bR.data();
+            auto row = [&] (int i) { return rows.data() + (size_t) (side == 0 ? rs[(size_t) i].l : rs[(size_t) i].r) * (size_t) blockN; };
+            if (side == 0) G.assign ((size_t) (n * n), 0.0);   // (a la dreta, el que és de dos canals mono ja hi és: la mateixa fila)
+            c.assign ((size_t) n, 0.0);
+            for (int i = 0; i < n; ++i)
+            {
+                c[(size_t) i] = dot (row (i), m, blockN);
+                for (int j = 0; j <= i; ++j)
+                {
+                    const bool same = side == 1 && rs[(size_t) i].l == rs[(size_t) i].r && rs[(size_t) j].l == rs[(size_t) j].r;
+                    if (! same)
+                        G[(size_t) (i * n + j)] = G[(size_t) (j * n + i)] = i == j ? (side == 0 ? rs[(size_t) i].eL : rs[(size_t) i].eR) : dot (row (i), row (j), blockN);
+                }
+            }
+            if (! solve (G, c, a, n)) return;
+            for (int i = 0; i < n; ++i)
+            {
+                gain2[(size_t) i] += a[(size_t) i] * a[(size_t) i] * (side == 0 ? rs[(size_t) i].eL : rs[(size_t) i].eR);
+                eSide[(size_t) (2 * i + side)] = side == 0 ? rs[(size_t) i].eL : rs[(size_t) i].eR;
+            }
+        }
+        const double floorE = std::pow (10.0, (kFloorDb + 0.691) / 10.0) * blockN;
+        for (int i = 0; i < n; ++i)
+        {
+            Ch& cc = *rs[(size_t) i].c;
+            if (std::isnan (cc.fader)) continue;
+            const double pre = cc.stereo ? eSide[(size_t) (2 * i)] + eSide[(size_t) (2 * i + 1)] : eSide[(size_t) (2 * i)];
+            if (pre < floorE) continue;
+            const double db = 10.0 * std::log10 (std::max (gain2[(size_t) i], 1e-30) / pre) - cc.fader;
+            cc.est.push_back ((float) std::clamp (db, -150.0, 40.0));
+            if ((int) cc.est.size() > kKeep) cc.est.pop_front();
+        }
+    }
+};
 
 } // namespace mixer::automix

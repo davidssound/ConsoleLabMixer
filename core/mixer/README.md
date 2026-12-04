@@ -370,12 +370,17 @@ com a expansor; les receptes genèriques). Amb el classificador de debò: `"Cons
 
 ## La mescla automàtica (AutoMix.h)
 
-**Al motor:** `Engine::setPreListen (ids)`, com `setListen` però en uns altres anells, dos per tira: el so d'abans del
-fader (`TapPre`: després del processat i els inserts, abans del mute i el fader; `reg.pre`, `preRing (id)`) i,
-al costat, l'entrada (`TapInput`, el que veu la porta; `reg.preIn`, `preInRing (id)`), de 32 K mostres. Els dos
-s'escriuen alhora i amb les mateixes mostres: llegint-ne tantes de l'un com de l'altre (`available`), van junts. Poden
-anar a la vegada que els de l'escolta. L'app (`src/MotorSession.h`, `pumpAutoMix`, ~10 per segon) els passa a un
-`automix::Meter` per canal.
+**Al motor:** `Engine::setPreListen (ids, mixId)`, com `setListen` però en uns altres anells, dos per tira: el so
+d'abans del fader (`TapPre`: després del processat i els inserts, abans del mute i el fader; `reg.pre`, `preRing (id)`)
+i, al costat, l'entrada (`TapInput`, el que veu la porta; `reg.preIn`, `preInRing (id)`), de 32 K mostres; i un per a
+l'entrada del main `mixId` (`TapInput`: la suma del que hi arriba, abans del seu processat; `reg.mix`, `mixRing()`).
+Tots es fan alhora: quan canvien les tires (l'ordre no hi compta) o el main, o amb `restartPreListen()`, el registre els
+oblida i el pla següent els fa tots de nou. Així la mostra k de qualsevol és del mateix moment que la k de qualsevol
+altre, mentre no se'n perdi cap (`dropped`: llavors l'app els torna a fer). `preDelay (id)`: quantes mostres després
+arriba al main el so d'abans del fader de la tira (`arr[main] - tapT (tira, TapPre)`, el mateix per tots els camins:
+la latència es compensa; -1: no se sap). Poden anar a la vegada que els de l'escolta. L'app (`src/MotorSession.h`,
+`pumpAutoMix`, ~10 per segon) els llegeix tots junts (tantes mostres de cadascun: el mínim de `available`), els d'abans
+del fader i l'entrada a un `automix::Meter` per canal, i tots plegats amb el main a `automix::MixFit`.
 
 **`Meter`:** el volum ponderat K (BS.1770: `KFilter`, la prestatgeria d'aguts i el passa-alt, a qualsevol fs; en
 estèreo, la suma de l'energia dels dos) del so d'abans del fader, en blocs de 100 ms i moments de 400 ms (LUFS), amb
@@ -397,11 +402,31 @@ aquell); un canal que s'obre torna a començar. L'instrument: el reconegut o tri
 de la tira, sense el número ni majúscules). Els moviments no fan passos de desfer (si no n'hi ha cap a mig fer, la
 base del desfer passa a ser l'escena amb el moviment).
 
+**`MixFit`:** com és cada canal dins la mescla. L'entrada del main és la suma del so d'abans del fader de cada canal,
+cadascun amb el seu guany (el fader, el pan, els envios, els busos i el que hi facin): amb el so de cada canal alineat
+(`preDelay`), es troba el de tots alhora per mínims quadrats (les equacions normals de cada costat, L i R, amb Cholesky
+i un pèl de cresta, 1e-6 de la diagonal), ponderat K, en blocs de 0,2 s. Tots alhora: el que dos canals comparteixen
+(la sang, dos micros del mateix bombo) no els confon (amb un de sol, la sang d'un altre canal li sumaria). Un canal
+mono fa la mateixa fila als dos costats (el que és de dos canals mono, es calcula una vegada); un d'estèreo, L a L i R
+a R. El guany d'un canal: la suma dels dos costats (`a² · energia`) entre la seva energia (dB); sense el fader, el camí
+(`path`: 0 dB, directe amb el pan al centre, llei de potència constant; -6, per un bus a -6; molt avall, no hi arriba).
+Per canal, les últimes 15 estimacions (`kKeep`; només dels blocs on el canal passa de -70 LUFS i no és en mute ni
+tancat) i la mediana. El que no és de cap canal (la cua d'una reverb, el que fa un compressor de bus que no és un
+guany) es queda fora (el residu). Costa ~2 % d'un nucli amb 32 canals (al fil de missatges). `forget (id)`: el torna a
+mesurar. A l'app: el volum de cada canal per a `step` és el seu més el camí (si encara no se sap, 0); un camí per
+sota de -40 dB (`kAutoAwayDb`): no arriba al main, no es mescla (estat 3). `autoRoute`: per on arriba cada canal al main
+(el seu pan i els seus envios, i el fader, el mute, el pan, el TRIM, el mode i els envios de les tires per on passa; i
+el TRIM del main; el processat no); si canvia, `forget`, s'espera que se'n tornin a tenir 3 estimacions sense moure'l i
+llavors `rebase`: el canvi és un retoc (com moure el fader del canal).
+
 Proves: "Escoltar l'entrada dels canals" (també els de la mescla automàtica: el d'abans del fader, sense el fader ni el
 mute, i l'entrada al costat, amb les mateixes mostres) i "La mescla automàtica" (1 kHz a 0 dBFS, -3,0 LUFS; estèreo,
 +3; el cant i la sang amb la porta per sobre i per sota de la sang; una veu que només sent la banda, no sona; l'entrada
 decideix i el volum és el d'abans del fader; el pas: on van, de 0,15 en 0,15, el marge, el mig dB, els retocs, la
-referència fixada; l'instrument pel nom). Al motor: `"Console Lab Mixer Motor" --automix-test`.
+referència fixada; l'instrument pel nom; MixFit: el camí de cada canal amb retards, sang compartida, un d'estèreo,
+un que no hi arriba i una reverb al main) i "La mescla automàtica dins el main" (el motor: el retard de cada canal fins
+al main amb un insert de 100 mostres, els anells llegits junts, un canal per un bus a -6 amb el fader a -3: camí -6;
+un que no va al main; els anells es tornen a fer tots alhora). Al motor: `"Console Lab Mixer Motor" --automix-test`.
 
 ## Fils
 

@@ -720,7 +720,8 @@ private:
         set (esc, "need", number (Session::kAutoSecs));
         set (t, "escolta", std::move (esc));
         // la mescla automàtica: engegada, la velocitat (segons per dB), el pas (s), el marge (dB) i, per canal, l'estat (0 no
-        // sona prou, 1 es mescla, 2 en mute o tancat), on hauria d'anar el fader, el retoc a mà, l'instrument i el volum
+        // sona prou, 1 es mescla, 2 en mute o tancat, 3 no arriba al main), on hauria d'anar el fader, el retoc a mà,
+        // l'instrument, el volum i el camí fins al main (si se sap)
         JValue amx = object();
         set (amx, "on", boolean (ses.autoMixOn));
         set (amx, "spd", number (ses.autoSecsPerDb));
@@ -735,6 +736,7 @@ private:
             set (o, "o", number (std::round (c.offset * 10.0) / 10.0));
             set (o, "k", text (c.key));
             set (o, "l", number (std::round (c.lufs * 10.0f) / 10.0));
+            if (! std::isnan (c.path)) set (o, "p", number (std::round (std::max (c.path, -99.0) * 10.0) / 10.0));
             amc.members.emplace_back (std::to_string (id), std::move (o));
         }
         set (amx, "ch", std::move (amc));

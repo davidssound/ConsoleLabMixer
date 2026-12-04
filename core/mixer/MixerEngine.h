@@ -309,10 +309,11 @@ public:
         }
 
         // Escoltar: l'anell de cada tira es queda mentre s'escolti (l'entrada; i, a part, els de la mescla automàtica: el
-        // d'abans del fader i el de l'entrada)
+        // d'abans del fader, el de l'entrada i el de l'entrada del main)
         struct Set { int tap; const std::vector<int>& ids; std::map<int, std::shared_ptr<MonRing>>& rings; int frames; };
+        const std::vector<int> mixIds = preMixId >= 0 && ! preListenIds.empty() ? std::vector<int> { preMixId } : std::vector<int> {};
         for (const Set& set : { Set { TapInput, listenIds, reg.listen, 1 << 16 }, Set { TapPre, preListenIds, reg.pre, 1 << 15 },
-                                Set { TapInput, preListenIds, reg.preIn, 1 << 15 } })
+                                Set { TapInput, preListenIds, reg.preIn, 1 << 15 }, Set { TapInput, mixIds, reg.mix, 1 << 15 } })
         {
             std::map<int, std::shared_ptr<MonRing>> keep;
             for (int id : set.ids)
@@ -325,6 +326,12 @@ public:
                 }
             set.rings.swap (keep);
         }
+        // (la mescla automàtica) quan arriba al main el so d'abans del fader de cada tira
+        preAlign.clear();
+        if (auto m = index.find (preMixId); m != index.end() && placed[(size_t) m->second])
+            for (int id : preListenIds)
+                if (auto it = index.find (id); it != index.end() && placed[(size_t) it->second])
+                    preAlign[id] = arr[(size_t) m->second] - tapT (it->second, TapPre);
 
         // El que ja no hi és surt del registre (el pla vell en guarda una còpia fins que es retira)
         for (auto it = reg.strips.begin(); it != reg.strips.end();)
@@ -470,9 +477,22 @@ public:
     // el so d'abans del fader (preRing: TapPre, després del processat i els inserts, abans del mute i el fader) i, al
     // costat, l'entrada (preInRing: TapInput, el que veu la porta). Els dos d'una tira s'escriuen alhora i amb les
     // mateixes mostres: llegint-ne tantes de l'un com de l'altre, van junts
-    void setPreListen (std::vector<int> ids) { preListenIds = std::move (ids); }
+    // A més, l'entrada del main (mixRing: TapInput de mixId, la suma del que hi arriba, abans del seu processat), i quantes
+    // mostres després hi arriba el so d'abans del fader de cada tira (preDelay; -1: no se sap). Tots aquests anells es
+    // fan alhora (quan canvien les tires o el main, o amb restartPreListen: tots de nou al pla següent), i així la mostra
+    // k de l'un és del mateix moment que la k de qualsevol altre (mentre no se'n perdi cap: dropped)
+    void setPreListen (std::vector<int> ids, int mixId = -1)
+    {
+        std::sort (ids.begin(), ids.end());
+        if (ids != preListenIds || mixId != preMixId) restartPreListen();
+        preListenIds = std::move (ids);
+        preMixId = mixId;
+    }
+    void restartPreListen() { reg.pre.clear(); reg.preIn.clear(); reg.mix.clear(); }
     std::shared_ptr<MonRing> preRing (int id) const { auto it = reg.pre.find (id); return it != reg.pre.end() ? it->second : nullptr; }
     std::shared_ptr<MonRing> preInRing (int id) const { auto it = reg.preIn.find (id); return it != reg.preIn.end() ? it->second : nullptr; }
+    std::shared_ptr<MonRing> mixRing() const { return reg.mix.empty() ? nullptr : reg.mix.begin()->second; }
+    int preDelay (int id) const { auto it = preAlign.find (id); return it != preAlign.end() ? it->second : -1; }
 
     // Fil d'àudio. in[k] / out[k]: canals de la targeta (nullptr = no n'hi ha)
     void process (const float* const* in, int numIn, float* const* out, int numOut, int n)
@@ -1057,13 +1077,16 @@ private:
         std::map<int, std::shared_ptr<MonRing>> listen;  // id -> l'anell d'una tira que s'escolta
         std::map<int, std::shared_ptr<MonRing>> pre;     // id -> el d'abans del fader (la mescla automàtica)
         std::map<int, std::shared_ptr<MonRing>> preIn;   // id -> el de l'entrada, al costat (la mescla automàtica)
-        void clear() { strips.clear(); edges.clear(); outs.clear(); mon.clear(); rec.clear(); listen.clear(); pre.clear(); preIn.clear(); }
+        std::map<int, std::shared_ptr<MonRing>> mix;     // el main -> el de la seva entrada (la mescla automàtica)
+        void clear() { strips.clear(); edges.clear(); outs.clear(); mon.clear(); rec.clear(); listen.clear(); pre.clear(); preIn.clear(); mix.clear(); }
     };
     Registry reg;
     std::vector<RecSrc> recSrc;                        // (fil de missatges) el que es grava
     std::vector<bool> recMono;                         // (fil de missatges) de l'últim pla: quines fonts són mono
     std::vector<int> listenIds;                        // (fil de missatges) les tires que s'escolten
     std::vector<int> preListenIds;                     // (fil de missatges) les d'abans del fader (setPreListen)
+    int preMixId = -1;                                 // (fil de missatges) i el main
+    std::map<int, int> preAlign;                       // (fil de missatges) id -> preDelay, de l'últim pla
     std::atomic<RecordSink*> sink { nullptr };
     std::atomic<bool> sinkBusy { false };              // (el fil d'àudio hi escriu ara)
     int work = 0;                                      // (fil de missatges)
