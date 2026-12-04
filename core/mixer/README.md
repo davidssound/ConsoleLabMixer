@@ -368,6 +368,41 @@ que no hi arriba, i la simulació contra el compressor de debò del motor amb un
 bombo, els pics entren al NIVELL i en surten igual, ±0,5 dB; el GATE: cops i sang, sense moments fluixos, la veu
 com a expansor; les receptes genèriques). Amb el classificador de debò: `"Console Lab Mixer Motor" --recon-test`.
 
+## La mescla automàtica (AutoMix.h)
+
+**Al motor:** `Engine::setPreListen (ids)`, com `setListen` però en uns altres anells, dos per tira: el so d'abans del
+fader (`TapPre`: després del processat i els inserts, abans del mute i el fader; `reg.pre`, `preRing (id)`) i,
+al costat, l'entrada (`TapInput`, el que veu la porta; `reg.preIn`, `preInRing (id)`), de 32 K mostres. Els dos
+s'escriuen alhora i amb les mateixes mostres: llegint-ne tantes de l'un com de l'altre (`available`), van junts. Poden
+anar a la vegada que els de l'escolta. L'app (`src/MotorSession.h`, `pumpAutoMix`, ~10 per segon) els passa a un
+`automix::Meter` per canal.
+
+**`Meter`:** el volum ponderat K (BS.1770: `KFilter`, la prestatgeria d'aguts i el passa-alt, a qualsevol fs; en
+estèreo, la suma de l'energia dels dos) del so d'abans del fader, en blocs de 100 ms i moments de 400 ms (LUFS), amb
+el pic de l'entrada de cada moment (dBFS). Guarda els dels últims 20 s. `level (gateThr)`: un moment compta si el pic
+de l'entrada arriba al llindar de la porta del canal (`gate/thr`, encara que sigui apagada: com la porta, que compara
+el seu envolupant de pic amb el llindar) i passa de -60 LUFS; el volum, la mitjana en energia dels que compten, i quina
+part dels últims 20 s ha sonat (`playing`). Un micro que només sent la sang (per sota del llindar) no sona.
+
+**`step`:** amb cada canal (`Chan`: si es mescla, el volum, el fader, el `mixTarget` del seu instrument, el retoc a mà
+i on era: `home`), on hauria d'anar cada fader: `target - lufs + k0 + offset`, amb `k0` la referència: la que es dona
+(`fixedK`) o, si no, la mitjana de `(fader - offset) - (target - lufs)` (així la mitjana dels canvis és zero: el volum
+de la mescla no canvia). L'app la calcula així els primers 30 s (`kAutoWarmSecs`) i després la fixa (`autoK`): cada
+canal només es mou pels seus canvis (un que sona 3 dB més fort baixa 3 dB, i els altres no es mouen). Dins de
+±`range` de `home` i de -60..+10 dB. Cada pas, com a molt `maxMove` (el pas entre la velocitat: 3 s / 20 s = 0,15 dB),
+i res a menys de `deadDb` (0,5). Un canal mogut a mà (`rebase`) no compta per a `k0`, para la correcció que feia i el
+seu retoc passa a ser el que el deixa on és (es guarda: després es mou mantenint-lo). A l'app: es mesclen els canals que no són en mute ni tancats (≤ -60 dB) i han sonat `kMinPlaying` (una
+quarta part) dels últims 20 s; un fader que no és on el va deixar és que l'han mogut (`rebase`, i `home` passa a ser
+aquell); un canal que s'obre torna a començar. L'instrument: el reconegut o triat; si no, `recon::keyFromName` (el nom
+de la tira, sense el número ni majúscules). Els moviments no fan passos de desfer (si no n'hi ha cap a mig fer, la
+base del desfer passa a ser l'escena amb el moviment).
+
+Proves: "Escoltar l'entrada dels canals" (també els de la mescla automàtica: el d'abans del fader, sense el fader ni el
+mute, i l'entrada al costat, amb les mateixes mostres) i "La mescla automàtica" (1 kHz a 0 dBFS, -3,0 LUFS; estèreo,
++3; el cant i la sang amb la porta per sobre i per sota de la sang; una veu que només sent la banda, no sona; l'entrada
+decideix i el volum és el d'abans del fader; el pas: on van, de 0,15 en 0,15, el marge, el mig dB, els retocs, la
+referència fixada; l'instrument pel nom). Al motor: `"Console Lab Mixer Motor" --automix-test`.
+
 ## Fils
 
 - **Fil de missatges:** `Model` → `state()` → `Engine::publish()` fa un pla nou (ordre, nivells, retards, objectes de

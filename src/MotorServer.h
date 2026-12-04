@@ -452,6 +452,13 @@ private:
         else if (fn == "viewClose") { sharer.remove (&p, a.str()); closeShared (a.str()); }
         else if (fn == "clearTalls") ses.blockLoad.clearTalls();
         else if (fn == "listen") { if (a.boolean()) ses.startListening(); else ses.stopListening(); }
+        else if (fn == "automix")                 // [ engegada, segons per dB, segons per pas, marge (dB), la taula de prioritats ]
+        {
+            auto n = [&a] (int k, double d) { return k < (int) a.items.size() ? a.items[(size_t) k].number (d) : d; };
+            ses.setAutoMix (n (0, 0) > 0.5, n (1, 20), n (2, 3), n (3, 6), a.items.size() > 4 ? a.items[4].str() : std::string());
+            force = true;
+        }
+        else if (fn == "automixForget") { ses.autoMixForget(); force = true; }
         else if (fn == "eqStyle") { ses.setEqStyle (a.str()); force = true; }
         else if (fn == "instrument") { ses.fixInstrument (num (a, 0), a.items.size() > 1 ? a.items[1].str() : std::string()); force = true; }
         else if (fn == "auto") ses.autoAdjust (num (a, 0), num (a, 1, 0), (float) (a.items.size() > 2 ? a.items[2].number (-12) : -12.0));
@@ -712,6 +719,26 @@ private:
         set (esc, "msg", std::move (am));
         set (esc, "need", number (Session::kAutoSecs));
         set (t, "escolta", std::move (esc));
+        // la mescla automàtica: engegada, la velocitat (segons per dB), el pas (s), el marge (dB) i, per canal, l'estat (0 no
+        // sona prou, 1 es mescla, 2 en mute o tancat), on hauria d'anar el fader, el retoc a mà, l'instrument i el volum
+        JValue amx = object();
+        set (amx, "on", boolean (ses.autoMixOn));
+        set (amx, "spd", number (ses.autoSecsPerDb));
+        set (amx, "step", number (ses.autoStepSecs));
+        set (amx, "range", number (ses.autoRange));
+        JValue amc = object();
+        for (const auto& [id, c] : ses.autoCh)
+        {
+            JValue o = object();
+            set (o, "s", number (c.state));
+            if (! std::isnan (c.want)) set (o, "w", number (std::round (c.want * 10.0) / 10.0));
+            set (o, "o", number (std::round (c.offset * 10.0) / 10.0));
+            set (o, "k", text (c.key));
+            set (o, "l", number (std::round (c.lufs * 10.0f) / 10.0));
+            amc.members.emplace_back (std::to_string (id), std::move (o));
+        }
+        set (amx, "ch", std::move (amc));
+        set (t, "automix", std::move (amx));
         // desfer, els fils i la càrrega
         JValue undo = array();
         undo.items.push_back (boolean (ses.canUndo())); undo.items.push_back (boolean (ses.canRedo()));

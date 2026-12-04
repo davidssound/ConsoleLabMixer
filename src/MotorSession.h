@@ -8,6 +8,7 @@
 #include "mixer/MixerEngine.h"
 #include "mixer/FxInsert.h"
 #include "mixer/Scenes.h"
+#include "mixer/AutoMix.h"
 #include "AudioBlockLoad.h"
 #include "TallsLog.h"
 #include "PluginRack.h"
@@ -307,6 +308,134 @@ public:
         std::vector<int> v;
         for (const auto& [id, j] : autos) v.push_back (id);
         return v;
+    }
+
+    // ---- La MESCLA AUTOMÀTICA (el botó de dalt de la finestra principal; core/mixer/AutoMix.h) -----------------------
+    // Mentre és engegada, el motor escolta tots els canals abans del fader (Engine::setPreListen) i, cada autoStepSecs
+    // segons, mou una mica els faders perquè cada instrument quedi al seu volum respecte de la veu (la taula de les
+    // prioritats del control que l'ha engegada: mixTarget). La referència (el volum de la mescla) es pren durant els
+    // primers kAutoWarmSecs (sense canviar-lo: la mitjana dels canvis, zero) i després es queda: cada canal només es
+    // mou pels seus canvis (si el cantant canta més fort, baixa la veu, i no puja la resta). Com a molt 1 dB cada
+    // autoSecsPerDb segons, res si hi falta menys de mig dB, i cap fader a més de ±autoRange dB d'on era quan es va
+    // engegar. Un fader que algú mou es queda on l'ha deixat (el retoc: offset; autoMixForget els oblida). Els canals en
+    // mute, tancats (-60 dB o menys) o que no sonen no es toquen: un canal sona quan la seva porta obriria (el pic de
+    // l'entrada arriba al llindar de la porta, gate/thr, encara que sigui apagada). L'instrument: el reconegut o triat (Reconeix les
+    // entrades) o, si no, el nom de la tira (BOMBO, TOM 2...); si no se sap, el genèric. Els seus moviments no fan passos
+    // de desfer. Obrir un xou l'apaga.
+    struct AutoMixCh
+    {
+        mixer::automix::Meter meter;
+        std::string sig;                             // (inputSig: si canvia, el volum es torna a mesurar)
+        double lastSet = std::nan (""), home0 = std::nan (""), home = 0.0, offset = 0.0, want = std::nan ("");
+        bool rebase = false;                         // l'han mogut a mà: es queda on l'han deixat (AutoMix.h, step)
+        int state = 0;                               // 0: no sona prou, 1: es mescla, 2: en mute o tancat
+        std::string key;
+        float lufs = -120.0f;
+    };
+    bool autoMixOn = false;
+    double autoSecsPerDb = 20.0, autoStepSecs = 3.0, autoRange = 6.0;
+    mixer::recon::MixTargets autoTargets;
+    std::map<int, AutoMixCh> autoCh;
+    double autoClock = 0.0, autoNext = 0.0;
+    double autoK = std::nan ("");                    // la referència (AutoMix.h, step: k0), un cop presa
+    static constexpr double kAutoWarmSecs = 30.0;
+    void setAutoMix (bool on, double secsPerDb, double stepSecs, double range, const std::string& targets)
+    {
+        autoSecsPerDb = std::clamp (secsPerDb, 2.0, 600.0);
+        autoStepSecs = std::clamp (stepSecs, 1.0, 30.0);
+        autoRange = std::clamp (range, 1.0, 30.0);
+        autoTargets = mixer::recon::parseMixTargets (targets);
+        if (on != autoMixOn)
+        {
+            autoMixOn = on;
+            autoCh.clear(); autoClock = 0.0; autoNext = autoStepSecs; autoK = std::nan ("");
+            publishNow();
+        }
+        changed();
+    }
+    void autoMixForget() { for (auto& [id, c] : autoCh) { c.offset = 0.0; c.home = c.home0; c.rebase = false; } changed(); }
+    // L'instrument d'un canal: el reconegut o triat; si no, pel nom de la tira
+    std::string instrumentKey (int id) const
+    {
+        for (const auto& r : heard) if (r.id == id && ! r.guess.key.empty()) return r.guess.key;
+        return mixer::recon::keyFromName (model.name (id));
+    }
+    // (el temporitzador, ~10 per segon; les proves) El so de cada canal, als mesuradors; i, quan toca, un pas
+    void pumpAutoMix()
+    {
+        constexpr int kMax = 8192;
+        autoBuf.resize (2 * kMax); autoInBuf.resize (2 * kMax);
+        for (auto* v : { &autoL, &autoR, &autoInL, &autoInR }) v->resize (kMax);
+        int most = 0;
+        for (int id : channelIds())
+        {
+            auto ring = engine.preRing (id), in = engine.preInRing (id);
+            if (ring == nullptr || in == nullptr) continue;
+            auto& c = autoCh[id];
+            if (const auto sg = inputSig (id); sg != c.sig) { c.meter.reset(); c.sig = sg; }   // (un altre TRIM o una altra entrada: de nou)
+            const bool st = model.stereo (id);
+            int got = 0;
+            // (el d'abans del fader i l'entrada, tantes mostres de l'un com de l'altre: van junts)
+            for (int want; (want = std::min ({ kMax, ring->available(), in->available() })) > 0;)
+            {
+                const int n = ring->read (autoBuf.data(), want, autoFirst);
+                const int m = in->read (autoInBuf.data(), n, autoFirst);
+                for (int i = 0; i < m; ++i)
+                {
+                    autoL[(size_t) i] = autoBuf[(size_t) (2 * i)]; autoR[(size_t) i] = autoBuf[(size_t) (2 * i + 1)];
+                    autoInL[(size_t) i] = autoInBuf[(size_t) (2 * i)]; autoInR[(size_t) i] = autoInBuf[(size_t) (2 * i + 1)];
+                }
+                c.meter.feed (autoL.data(), st ? autoR.data() : nullptr, autoInL.data(), st ? autoInR.data() : nullptr, m, rate);
+                got += m;
+                if (m < n) break;
+            }
+            most = std::max (most, got);
+        }
+        for (auto it = autoCh.begin(); it != autoCh.end();)
+            it = model.strip (it->first) == nullptr || model.kind (it->first) != mixer::Kind::Channel ? autoCh.erase (it) : std::next (it);
+        autoClock += most / rate;
+        if (autoClock >= autoNext) { autoNext = autoClock + autoStepSecs; autoMixStep(); }
+    }
+    void autoMixStep()
+    {
+        using namespace mixer::automix;
+        std::vector<int> ids;
+        std::vector<Chan> v;
+        for (auto& [id, c] : autoCh)
+        {
+            const double f = model.getNum (id, "fdr", 0);
+            const bool open = f > kFaderLo, wasOpen = ! std::isnan (c.lastSet) && c.lastSet > kFaderLo;
+            if (std::isnan (c.home0) || (open && ! wasOpen)) { c.home0 = c.home = f; c.offset = 0.0; c.rebase = false; }   // (en engegar, o un canal que s'obre)
+            else if (open && std::abs (f - c.lastSet) > 0.01) { c.home = f; c.rebase = true; }                         // l'han mogut: es queda on l'han deixat
+            c.lastSet = f;
+            const auto lv = c.meter.level ((float) model.getNum (id, "gate/thr", -40));
+            c.lufs = lv.lufs;
+            c.key = instrumentKey (id);
+            Chan x;
+            x.fader = f; x.offset = c.offset; x.home = c.home; x.rebase = c.rebase; x.lufs = lv.lufs;
+            x.target = mixer::recon::mixTarget (c.key, autoTargets);
+            const bool closed = ! open || model.getFlag (id, "mute");
+            x.use = ! closed && lv.playing >= kMinPlaying;
+            c.state = closed ? 2 : x.use ? 1 : 0;
+            ids.push_back (id); v.push_back (x);
+        }
+        const bool warming = autoClock < kAutoWarmSecs || std::isnan (autoK);            // (la referència, encara no presa)
+        const auto st = step (v, autoStepSecs / autoSecsPerDb, autoRange, 0.5, warming ? std::nan ("") : autoK);
+        if (warming && ! std::isnan (st.k0)) autoK = st.k0;
+        const bool clean = ! pendingStep && model.version() == histVer;      // (cap pas de desfer a mig fer)
+        bool moved = false;
+        for (size_t k = 0; k < ids.size(); ++k)
+        {
+            auto& c = autoCh[ids[k]];
+            c.want = st.want[k];
+            if (v[k].use) { c.offset = st.offset[k]; c.rebase = false; }     // (el retoc nou, si se n'ha pogut fer el compte)
+            if (st.next[k] == v[k].fader) continue;
+            model.setNumAlone (ids[k], "fdr", st.next[k]);
+            c.lastSet = st.next[k];
+            moved = true;
+        }
+        if (moved && clean) { histBase = model.snapshot(); histVer = model.version(); }   // (no fan passos de desfer)
+        changed();
     }
 
     // ---- Els botons AUTOAJUST de la pàgina CANAL (TRIM, GATE, EQ, COMP) -------------------------------------------
@@ -1125,6 +1254,7 @@ public:
         });
         if (monitors) st.mons = monitors();
         engine.setListen (listenList());
+        engine.setPreListen (autoMixOn ? channelIds() : std::vector<int> {});
         engine.publish (st);
         rack->endResolve(); fxRack.endResolve();
         published = model.stateVersion() + monitorsVer;
@@ -1184,7 +1314,7 @@ private:
     std::pair<int, std::string> loadNext;
 
     // Després de canviar de xou: res seleccionat, cap canvi sense desar, desfer de nou
-    void fresh() { cueSong = cueSub = -1; savedVer = model.version(); unsaved = false; resetHistory(); forgetInstruments(); changed(); }
+    void fresh() { cueSong = cueSub = -1; savedVer = model.version(); unsaved = false; resetHistory(); forgetInstruments(); autoMixOn = false; autoCh.clear(); changed(); }
 
     // ---- El MIDI i el timecode (fils: el de la targeta escriu l'LTC, el del MIDI l'MTC i la cua) ----------------
     struct MidiEvt { enum Kind { Program, Go } kind = Program; int n = 0; std::string cue; };
@@ -1269,6 +1399,7 @@ private:
         watchHistory();
         pollCues();
         if (listenActive() && ++listenTick % 3 == 0) pumpListen (false);  // (~10 per segon; l'anell en guarda més d'un segon)
+        if (autoMixOn && ++autoTick % 3 == 0) pumpAutoMix();             // (la mescla automàtica: igual)
         if (++threadTick % 15 == 0) updateThreads();                    // (cada ~0,5 s: la feina pot canviar sense pla nou)
         engine.collect();
         if (! shot) tallsLog.drain (tallsFile(), rate, [this] (int id) { return model.strip (id) != nullptr ? S (model.name (id)) : "tira " + juce::String (id); });
@@ -1285,6 +1416,9 @@ private:
     int listenTick = 0;
     std::vector<float> listenBuf, listenMono;
     uint64_t listenFirst = 0;
+    int autoTick = 0;                                // (la mescla automàtica)
+    std::vector<float> autoBuf, autoInBuf, autoL, autoR, autoInL, autoInR;
+    uint64_t autoFirst = 0;
     std::map<int, std::string> listenSig;            // (l'entrada de cada canal: si canvia, el que havia sentit no val)
     std::map<int, int> listenSkip;                   // (les mostres que encara s'han de llençar d'un canal: restartListen)
     uint64_t published = 0, savedVer = 0, seenVer = 0, monitorsVer = 0;

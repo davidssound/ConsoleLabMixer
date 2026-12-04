@@ -11,6 +11,7 @@
 #include "mixer/Sync.h"
 #include "mixer/MonitorStream.h"
 #include "mixer/Recon.h"
+#include "mixer/AutoMix.h"
 #include "../ui/AudioBlockLoad.h"      // els talls que se senten (el mesurador de CPU)
 #include "../fxkit/dyn/spltd/spl_transient_designer.cpp"   // l'original del David (per comparar SplTdCircuit)
 #include <chrono>
@@ -1142,6 +1143,94 @@ int main()
         r1->read (buf.data(), 4096, first);
         c.run (e, 4);
         CHECK (gone && e.listenRing (ch1) == nullptr && r1->available() == 0, "tira esborrada o parar d'escoltar: sense anell, i el vell ja no rep res");
+        // El d'abans del fader (la mescla automàtica): amb el guany, sense el fader ni el mute; a la vegada que l'entrada
+        m.setNum (ch1, "fdr", -20); m.setFlag (ch1, "mute", true);
+        e.setListen ({ ch1 }); e.setPreListen ({ ch1 });
+        e.publish (m.state()); c.run (e, 4);
+        auto pr = e.preRing (ch1), pi = e.preInRing (ch1);
+        const int avPre = pr != nullptr ? pr->available() : -1, avIn = pi != nullptr ? pi->available() : -2;
+        const int np = pr != nullptr ? pr->read (buf.data(), 4096, first) : 0;
+        const float pa = np > 0 ? buf[(size_t) (2 * np - 2)] : 0.0f;
+        const int ni = pi != nullptr ? pi->read (buf.data(), 4096, first) : 0;
+        const float ia = ni > 0 ? buf[(size_t) (2 * ni - 2)] : 0.0f;
+        CHECK (np > 0 && near (pa, 0.25 * 1.99526, 1e-4) && e.listenRing (ch1) != nullptr && e.preRing (ch2) == nullptr && e.preInRing (ch2) == nullptr
+               && avPre == avIn && ni == np && near (ia, 0.25 * 1.99526, 1e-4),
+               "abans del fader: %.4f (el guany, sense el fader de -20 ni el mute), i l'entrada al costat (%d i %d mostres), amb l'anell de l'escolta a part", pa, np, ni);
+        e.setListen ({}); e.setPreListen ({});
+        e.publish (m.state()); c.run (e, 2);
+        CHECK (e.preRing (ch1) == nullptr && e.preInRing (ch1) == nullptr, "parar: sense anells");
+    }
+
+    std::printf ("--- La mescla automàtica (AutoMix.h) ---\n");
+    {
+        using namespace mixer::automix;
+        auto sine = [] (double hz, float amp, double secs, Meter& mt, bool stereo = false, double t0 = 0.0)
+        {
+            std::vector<float> x ((size_t) (secs * 48000));
+            for (size_t i = 0; i < x.size(); ++i) x[i] = amp * (float) std::sin (2.0 * 3.14159265358979 * hz * (t0 + (double) i / 48000.0));
+            mt.feed (x.data(), stereo ? x.data() : nullptr, (int) x.size(), 48000.0);
+        };
+        // El volum ponderat K: un sinus d'1 kHz a 0 dBFS, -3,0 LUFS (BS.1770); en estèreo, 3 dB més; un de 30 Hz, molt menys
+        Meter one, two, low;
+        sine (1000, 1.0f, 6, one); sine (1000, 1.0f, 6, two, true); sine (30, 1.0f, 6, low);
+        const auto l1 = one.level (-60), l2 = two.level (-60), l3 = low.level (-60);
+        CHECK (near (l1.lufs, -3.01, 0.1) && near (l2.lufs - l1.lufs, 3.01, 0.05) && l3.lufs < l1.lufs - 8.0 && near (l1.playing, 0.29, 0.03),
+               "1 kHz a 0 dBFS: %.2f LUFS; estèreo %+.2f; 30 Hz %.1f; ha sonat %.0f %% dels 20 s", l1.lufs, l2.lufs - l1.lufs, l3.lufs, 100.0 * l1.playing);
+        // Només compten els moments en què la porta obriria: 12 s cantant (pics a -20 dBFS) i després 12 s de sang (-45), amb
+        // el llindar de la porta a -35: el volum, el del cant, i ha sonat 8 s dels últims 20 (la sang no compta)
+        Meter v;
+        sine (1000, 0.1f, 12, v); sine (1000, 0.0056f, 12, v, false, 12.0);
+        auto lv = v.level (-35);
+        const auto all = v.level (-50);
+        CHECK (near (lv.lufs, -23.0, 0.3) && near (lv.playing, 0.41, 0.03) && near (all.playing, 0.98, 0.03) && all.lufs < -25.0,
+               "cant i sang, porta a -35: el volum, el del cant (%.1f LUFS), ha sonat el %.0f %% dels 20 s; amb la porta a -50 (per sota de la sang), "
+               "tot hi compta (%.0f %%, %.1f LUFS)", lv.lufs, 100.0 * lv.playing, 100.0 * all.playing, all.lufs);
+        sine (1000, 0.0056f, 10, v, false, 24.0);
+        lv = v.level (-35);
+        CHECK (lv.playing == 0.0f, "un micro de veu que fa 20 s que només sent la banda: no sona (no es toca)");
+        // L'entrada (la que veu la porta) és la que decideix, no el so d'abans del fader (una porta tancada, o un fader de
+        // l'EQ): l'entrada a -20 dBFS de pic, el so d'abans del fader 30 dB més avall
+        Meter w;
+        {
+            std::vector<float> in (48000 * 6), pre (in.size());
+            for (size_t i = 0; i < in.size(); ++i) { in[i] = 0.1f * (float) std::sin (2.0 * 3.14159265358979 * 1000.0 * (double) i / 48000.0); pre[i] = 0.0316f * in[i]; }
+            w.feed (pre.data(), nullptr, in.data(), nullptr, (int) in.size(), 48000.0);
+        }
+        const auto lw = w.level (-35);
+        CHECK (lw.playing > 0.25f && near (lw.lufs, -53.0, 0.3), "l'entrada decideix si sona (pics a -20, porta a -35) i el volum és el d'abans del fader (%.1f LUFS)", lw.lufs);
+        // El pas: la veu (0 dB de la taula) a -20 LUFS i el bombo (-4) a -14, amb els faders a 0: el bombo ha de baixar
+        // 10 dB respecte de la veu; sense canviar el volum de la mescla, la veu puja 5 i el bombo en baixa 5 (al marge de
+        // ±6), però com a molt 0,15 dB per pas. Res si hi falta menys de mig dB
+        std::vector<Chan> c (3);
+        c[0] = { true, -20, 0, 0, 0, 0 }; c[1] = { true, -14, 0, -4, 0, 0 }; c[2] = { false, -30, -5, -6, 0, -5 };
+        auto st = step (c, 0.15);
+        CHECK (near (st.want[0], 5, 1e-6) && near (st.want[1], -5, 1e-6) && std::isnan (st.want[2]) && near (st.next[0], 0.15, 1e-9)
+               && near (st.next[1], -0.15, 1e-9) && st.next[2] == -5, "veu %+.1f i bombo %+.1f (de 0,15 en 0,15); el que no sona es queda", st.want[0], st.want[1]);
+        c[0].fader = 4.7; c[1].fader = -4.7;
+        st = step (c, 0.15);
+        CHECK (st.next[0] == 4.7 && st.next[1] == -4.7, "a menys de mig dB: no es mou");
+        // un marge: amb el bombo 20 dB massa fort, com a molt 6 dB per sota d'on era
+        c[0] = { true, -20, 0, 0, 0, 0 }; c[1] = { true, -4, 0, -4, 0, 0 };
+        st = step (c, 100.0);
+        CHECK (near (st.want[1], -6, 1e-6) && near (st.want[0], 6, 1e-6), "el marge: el bombo, com a molt a -6 (%.1f); la veu, a +6", st.want[1]);
+        // un retoc a mà (la veu +3 per sobre del que voldria): es respecta i no canvia els altres
+        c[0] = { true, -20, 8, 0, 3, 3 }; c[1] = { true, -14, -5, -4, 0, 0 };
+        st = step (c, 100.0);
+        CHECK (near (st.want[0], 8, 1e-6) && near (st.want[1], -5, 1e-6), "un retoc a mà de +3 a la veu: s'hi queda (%.1f), i el bombo també (%.1f)", st.want[0], st.want[1]);
+        // l'acaben de moure (a +1, quan anava cap a +5): es queda on l'han deixat, amb el retoc que l'hi deixa (-4)
+        c[0] = { true, -20, 1, 0, 0, 1, true }; c[1] = { true, -14, -5, -4, 0, 0 };
+        st = step (c, 0.15);
+        CHECK (near (st.want[0], 1, 1e-6) && st.next[0] == 1 && near (st.offset[0], -4, 1e-6) && near (st.want[1], -5, 1e-6),
+               "un fader mogut a mà es queda on l'han deixat (%.1f; el retoc, %+.1f)", st.want[0], st.offset[0]);
+        // amb la referència fixada (k0 = -15): la veu canta 3 dB més fort i només baixa ella (el retoc es queda); el bombo no es mou
+        c[0] = { true, -17, 1, 0, -4, 1 }; c[1] = { true, -14, -5, -4, 0, 0 };
+        st = step (c, 100.0, 6.0, 0.5, -15.0);
+        CHECK (near (st.want[0], -2, 1e-6) && near (st.want[1], -5, 1e-6) && st.k0 == -15.0,
+               "amb la referència fixada, la veu 3 dB més forta: només baixa ella (%.1f); el bombo es queda (%.1f)", st.want[0], st.want[1]);
+        // L'instrument pel nom de la tira
+        CHECK (mixer::recon::keyFromName ("TOM 2") == "tom" && mixer::recon::keyFromName ("Caixa") == "snare" && mixer::recon::keyFromName ("violí") == "violin"
+               && mixer::recon::keyFromName ("GTR ACÚS") == "agtr" && mixer::recon::keyFromName ("VEU 1") == "vox" && mixer::recon::keyFromName ("CH 3").empty(),
+               "l'instrument pel nom: TOM 2, Caixa, violí, GTR ACÚS, VEU 1 (CH 3: cap)");
     }
 
     std::printf ("--- Reconèixer què entra (Recon.h) ---\n");

@@ -308,18 +308,22 @@ public:
             for (auto it = reg.rec.begin(); it != reg.rec.end();) it = keepRec.count (it->first) ? std::next (it) : reg.rec.erase (it);
         }
 
-        // Escoltar: l'anell de cada tira es queda mentre s'escolti
+        // Escoltar: l'anell de cada tira es queda mentre s'escolti (l'entrada; i, a part, els de la mescla automàtica: el
+        // d'abans del fader i el de l'entrada)
+        struct Set { int tap; const std::vector<int>& ids; std::map<int, std::shared_ptr<MonRing>>& rings; int frames; };
+        for (const Set& set : { Set { TapInput, listenIds, reg.listen, 1 << 16 }, Set { TapPre, preListenIds, reg.pre, 1 << 15 },
+                                Set { TapInput, preListenIds, reg.preIn, 1 << 15 } })
         {
             std::map<int, std::shared_ptr<MonRing>> keep;
-            for (int id : listenIds)
+            for (int id : set.ids)
                 if (auto it = index.find (id); it != index.end() && placed[(size_t) it->second] && keep.count (id) == 0)
                 {
-                    auto& r = reg.listen[id];
-                    if (r == nullptr) r = std::make_shared<MonRing> (1 << 16);
+                    auto& r = set.rings[id];
+                    if (r == nullptr) r = std::make_shared<MonRing> (set.frames);
                     keep[id] = r;
-                    p->listen.push_back ({ it->second, r });
+                    p->listen.push_back ({ it->second, set.tap, r });
                 }
-            reg.listen.swap (keep);
+            set.rings.swap (keep);
         }
 
         // El que ja no hi és surt del registre (el pla vell en guarda una còpia fins que es retira)
@@ -462,6 +466,13 @@ public:
     void setListen (std::vector<int> ids) { listenIds = std::move (ids); }
     // (fil de missatges) L'anell d'una tira (nullptr: no s'escolta). Un sol lector, des de qualsevol fil
     std::shared_ptr<MonRing> listenRing (int id) const { auto it = reg.listen.find (id); return it != reg.listen.end() ? it->second : nullptr; }
+    // (fil de missatges; la mescla automàtica: src/MotorSession.h, mixer/AutoMix.h) El mateix, però en uns altres anells:
+    // el so d'abans del fader (preRing: TapPre, després del processat i els inserts, abans del mute i el fader) i, al
+    // costat, l'entrada (preInRing: TapInput, el que veu la porta). Els dos d'una tira s'escriuen alhora i amb les
+    // mateixes mostres: llegint-ne tantes de l'un com de l'altre, van junts
+    void setPreListen (std::vector<int> ids) { preListenIds = std::move (ids); }
+    std::shared_ptr<MonRing> preRing (int id) const { auto it = reg.pre.find (id); return it != reg.pre.end() ? it->second : nullptr; }
+    std::shared_ptr<MonRing> preInRing (int id) const { auto it = reg.preIn.find (id); return it != reg.preIn.end() ? it->second : nullptr; }
 
     // Fil d'àudio. in[k] / out[k]: canals de la targeta (nullptr = no n'hi ha)
     void process (const float* const* in, int numIn, float* const* out, int numOut, int n)
@@ -492,10 +503,10 @@ public:
                 c.level = &lv;
                 run->parallelFor ((int) lv.size(), &Engine::task, &c);
             }
-            for (auto& l : p->listen)                  // escoltar: l'entrada de les tires, als seus anells
+            for (auto& l : p->listen)                  // escoltar: l'entrada de les tires (o el d'abans del fader), als seus anells
             {
                 const StripDsp& d = *p->strips[(size_t) l.src].dsp;
-                l.ring->write (d.tap (TapInput, 0), d.tap (TapInput, 1), c.len);
+                l.ring->write (d.tap (l.tap, 0), d.tap (l.tap, 1), c.len);
             }
             for (auto& m : p->mons) runMonitor (*p, m, c.len);
             for (auto& o : p->outs)
@@ -884,7 +895,7 @@ private:
     };
     struct PlanOut { int phys = 0, src = 0, tap = TapPost, side = 0, delay = 0; std::shared_ptr<Delay> dl; };
     struct PlanRec { int k = 0, src = 0, tap = TapPost, delay = 0; bool mono = false; std::shared_ptr<Delay> dl; std::array<float, kChunk> L {}, R {}; };
-    struct PlanListen { int src = 0; std::shared_ptr<MonRing> ring; };
+    struct PlanListen { int src = 0, tap = TapInput; std::shared_ptr<MonRing> ring; };
     // El monitor (només el fil d'àudio)
     struct MonDsp
     {
@@ -1044,12 +1055,15 @@ private:
         std::map<int, RegMon> mon;                     // els monitors, per clau (un per control)
         std::map<std::pair<int, int>, RegOut> rec;     // (id, presa) -> el retard d'una font que es grava
         std::map<int, std::shared_ptr<MonRing>> listen;  // id -> l'anell d'una tira que s'escolta
-        void clear() { strips.clear(); edges.clear(); outs.clear(); mon.clear(); rec.clear(); listen.clear(); }
+        std::map<int, std::shared_ptr<MonRing>> pre;     // id -> el d'abans del fader (la mescla automàtica)
+        std::map<int, std::shared_ptr<MonRing>> preIn;   // id -> el de l'entrada, al costat (la mescla automàtica)
+        void clear() { strips.clear(); edges.clear(); outs.clear(); mon.clear(); rec.clear(); listen.clear(); pre.clear(); preIn.clear(); }
     };
     Registry reg;
     std::vector<RecSrc> recSrc;                        // (fil de missatges) el que es grava
     std::vector<bool> recMono;                         // (fil de missatges) de l'últim pla: quines fonts són mono
     std::vector<int> listenIds;                        // (fil de missatges) les tires que s'escolten
+    std::vector<int> preListenIds;                     // (fil de missatges) les d'abans del fader (setPreListen)
     std::atomic<RecordSink*> sink { nullptr };
     std::atomic<bool> sinkBusy { false };              // (el fil d'àudio hi escriu ara)
     int work = 0;                                      // (fil de missatges)

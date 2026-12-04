@@ -174,7 +174,7 @@ public:
     bool moreThanOneInstanceAllowed() override
     {
         const auto p = getCommandLineParameters();
-        return p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info") || p.contains ("--multicard-test") || p.contains ("--talls-test") || p.contains ("--record-test") || p.contains ("--recon-test") || p.contains ("--scene-test") || p.contains ("--check-open") || p.contains ("--render") || p.contains ("--params");
+        return p.contains ("--plugin-selftest") || p.contains ("--scan-test") || p.contains ("--latency-info") || p.contains ("--multicard-test") || p.contains ("--talls-test") || p.contains ("--record-test") || p.contains ("--recon-test") || p.contains ("--automix-test") || p.contains ("--scene-test") || p.contains ("--check-open") || p.contains ("--render") || p.contains ("--params");
     }
     void anotherInstanceStarted (const juce::String&) override { showWindow(); }
 
@@ -205,6 +205,11 @@ public:
         // --recon-test: reconèixer què entra (Canal → Reconeix les entrades...): veu (la fa "say"), un charles i una
         // guitarra acústica (Apple Loops, si hi són) i un canal en silenci, pel motor i el classificador d'Apple
         if (args.contains ("--recon-test")) { setApplicationReturnValue (reconTest() ? 0 : 1); quit(); return; }
+        // --automix-test: la mescla automàtica (el botó MESCLA AUTO), sense targeta: tres canals que sonen a volums diferents,
+        // un en silenci i una veu que només sent la banda (per sota del llindar de la porta); els faders hi van a poc a poc
+        // i sense passos de desfer; la veu que no canta no es toca; un fader mogut a mà s'hi queda; en mute, no es toca;
+        // apagada, ja no s'escolta
+        if (args.contains ("--automix-test")) { setApplicationReturnValue (autoMixTest() ? 0 : 1); quit(); return; }
         // --scene-test: les escenes amb el MIDI (Program Change, MSC, MTC) i l'LTC, com si arribessin (sense targeta ni
         // dispositius MIDI, i amb una configuració a part)
         if (args.contains ("--scene-test")) { setApplicationReturnValue (sceneTest() ? 0 : 1); quit(); return; }
@@ -560,6 +565,85 @@ private:
         std::printf ("%s\n", fails == 0 ? "TOT CORRECTE" : "HI HA ERRORS");
         return fails == 0;
     }
+
+    bool autoMixTest()
+    {
+        int fails = 0;
+        auto check = [&] (bool ok, const juce::String& what) { std::printf ("%s  %s\n", ok ? "ok   " : "FALLA", what.toRawUTF8()); if (! ok) ++fails; };
+        Session s (true);
+        s.model.newScene (5);
+        std::vector<int> ch;
+        for (int id : s.model.stripIds()) if (s.model.kind (id) == Kind::Channel) ch.push_back (id);
+        const char* names[3] = { "VEU", "BOMBO", "GTR ACÚS" };
+        for (int k = 0; k < 3; ++k) s.model.setText (ch[(size_t) k], "name", names[k]);
+        s.model.setText (ch[4], "name", "VEU 2");
+        s.model.setNum (ch[4], "gate/thr", -30);                           // (la porta, per sobre de la sang: -40 dBFS de pic)
+        s.resetHistory();
+        s.setAutoMix (true, 20.0, 3.0, 6.0, "");
+        check (s.autoMixOn && s.engine.preRing (ch[0]) != nullptr && s.engine.preInRing (ch[4]) != nullptr && s.engine.listenRing (ch[0]) == nullptr,
+               U ("engegada: escolta els 5 canals abans del fader (i l'entrada)"));
+        // sinus d'1 kHz: la veu a -29 LUFS, el bombo a -17 i la guitarra a -29 (el canal 4, res); la VEU 2 només sent la
+        // banda, a -40 dBFS de pic
+        float amp[5] = { 0.05f, 0.2f, 0.05f, 0.0f, 0.01f };
+        std::vector<float> in[5], o0 (256), o1 (256);
+        for (auto& v : in) v.assign (256, 0.0f);
+        const float* ins[5] = { in[0].data(), in[1].data(), in[2].data(), in[3].data(), in[4].data() };
+        float* outs[2] = { o0.data(), o1.data() };
+        int64_t pos = 0;
+        double worst = 0.0;
+        auto fdr = [&] (int k) { return s.model.getNum (ch[(size_t) k], "fdr", 0); };
+        auto run = [&] (double secs)
+        {
+            for (size_t b = 0; b < (size_t) (secs * 48000) / 256; ++b, pos += 256)
+            {
+                for (int k = 0; k < 5; ++k)
+                    for (size_t i = 0; i < 256; ++i) in[k][i] = amp[k] * (float) std::sin (2.0 * 3.14159265358979 * 1000.0 * (double) (pos + (int64_t) i) / 48000.0);
+                s.engine.process (ins, 5, outs, 2, 256);
+                if (b % 20 == 0)
+                {
+                    double before[5];
+                    for (int k = 0; k < 5; ++k) before[k] = fdr (k);
+                    s.pumpAutoMix();
+                    for (int k = 0; k < 5; ++k) worst = std::max (worst, std::abs (fdr (k) - before[k]));
+                }
+            }
+        };
+        run (60.0);
+        const auto a0 = s.autoCh[ch[0]], a1 = s.autoCh[ch[1]], a2 = s.autoCh[ch[2]];
+        auto show = [&] (int k) { const auto& a = s.autoCh[ch[(size_t) k]]; return juce::String::fromUTF8 (names[k]) + " " + juce::String (fdr (k), 2) + U (" (cap a ") + juce::String (a.want, 1) + U (", ") + juce::String (a.lufs, 1) + " LUFS)"; };
+        check (a0.key == "vox" && a1.key == "kick" && a2.key == "agtr" && a0.state == 1 && s.autoCh[ch[3]].state == 0 && fdr (3) == 0.0,
+               U ("l'instrument pel nom (veu, bombo, acústica) i el canal 4, que no sona, no es toca"));
+        check (s.autoCh[ch[4]].key == "vox" && s.autoCh[ch[4]].state == 0 && fdr (4) == 0.0,
+               U ("la VEU 2, que només sent la banda (-40 dBFS de pic, la porta a -30): no sona, i no es toca (") + juce::String (fdr (4), 2) + ")");
+        check (near (a0.want, 6.0, 0.05) && near (a1.want, -6.0, 0.05) && near (a2.want, 0.7, 0.2) && near (a1.lufs, -17.0, 0.3),
+               U ("on van: ") + show (0) + "  " + show (1) + "  " + show (2));
+        check (fdr (0) > 2.0 && fdr (0) < 3.0 && fdr (1) < -2.0 && fdr (1) > -3.0 && worst <= 0.15 + 1e-9,
+               U ("a poc a poc: en 60 s, la veu +") + juce::String (fdr (0), 2) + U (" i el bombo ") + juce::String (fdr (1), 2) + U (" (com a molt 1 dB cada 20 s: ")
+                   + juce::String (worst, 2) + U (" dB per pas de 3 s)"));
+        check (! s.canUndo(), U ("els seus moviments no fan passos de desfer"));
+        // la veu, a mà a +1: s'hi queda; el bombo, en mute: no es toca
+        s.model.setNum (ch[0], "fdr", 1.0);
+        s.model.setFlag (ch[1], "mute", true);
+        const double kick = fdr (1);
+        run (15.0);
+        check (fdr (0) == 1.0 && fdr (1) == kick && s.autoCh[ch[1]].state == 2,
+               U ("la veu, moguda a mà a +1, s'hi queda (") + juce::String (fdr (0), 2) + U ("); el bombo en mute, també (") + juce::String (fdr (1), 2) + ")");
+        // el retoc es guarda: si després la veu sona 3 dB més fort, la baixa 3 dB des d'on l'han deixada (a poc a poc)
+        const double off = s.autoCh[ch[0]].offset;
+        amp[0] *= 1.4125f;
+        run (45.0);
+        check (near (s.autoCh[ch[0]].want, -2.0, 0.3) && fdr (0) < 0.0 && near (s.autoCh[ch[0]].offset, off, 1e-9),
+               U ("el retoc a mà (") + juce::String (off, 1) + U (" dB respecte del que volia) es guarda: la veu 3 dB més forta, cap a ")
+                   + juce::String (s.autoCh[ch[0]].want, 1) + U (" (ara ") + juce::String (fdr (0), 2) + ")");
+        // apagada: ja no s'escolta i els faders es queden
+        const double v = fdr (0);
+        s.setAutoMix (false, 20.0, 3.0, 6.0, "");
+        run (3.0);
+        check (! s.autoMixOn && s.engine.preRing (ch[0]) == nullptr && fdr (0) == v, U ("apagada: ja no s'escolta i els faders es queden"));
+        std::printf (fails == 0 ? "TOT CORRECTE\n" : "%d FALLADES\n", fails);
+        return fails == 0;
+    }
+    static bool near (double a, double b, double tol) { return std::abs (a - b) <= tol; }
 
     bool reconTest()
     {

@@ -108,6 +108,33 @@ inline const Source* source (const std::string& key)
     for (const auto& s : sources()) if (key == s.key) return &s;
     return nullptr;
 }
+// L'instrument pel nom d'una tira (els que posa Reconeix les entrades: BOMBO, TOM 2, GTR ELÈC; o com es diu: Caixa),
+// sense el número del final ni majúscules (també les accentuades); "": cap
+inline std::string keyFromName (const std::string& name)
+{
+    auto upper = [] (std::string s)
+    {
+        for (size_t i = 0; i < s.size(); ++i)
+        {
+            const unsigned char c = (unsigned char) s[i];
+            if (c >= 'a' && c <= 'z') s[i] = (char) (c - 32);
+            else if (c == 0xC3 && i + 1 < s.size())      // (à..þ -> À..Þ, menys ÷)
+            {
+                const unsigned char d = (unsigned char) s[i + 1];
+                if (d >= 0xA0 && d <= 0xBE && d != 0xB7) s[i + 1] = (char) (d - 0x20);
+                ++i;
+            }
+        }
+        return s;
+    };
+    std::string n = name;
+    while (! n.empty() && (n.back() == ' ' || (n.back() >= '0' && n.back() <= '9'))) n.pop_back();
+    while (! n.empty() && n.front() == ' ') n.erase (n.begin());
+    n = upper (n);
+    if (n.empty()) return {};
+    for (const auto& s : sources()) if (n == s.name || n == upper (s.label)) return s.key;
+    return {};
+}
 // Les famílies, en l'ordre del desplegable de l'instrument (Bateria > Caixa...), i com es diuen (UTF-8)
 inline constexpr Family kFamilies[] = { Family::Vocal, Family::Drums, Family::Perc, Family::Bass, Family::Guitar,
                                         Family::Keys, Family::Wind, Family::Strings, Family::Ambient };

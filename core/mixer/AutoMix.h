@@ -1,0 +1,163 @@
+// AutoMix.h - La MESCLA AUTOMÀTICA (el botó de dalt de la finestra principal): mentre sona, el motor va movent els
+// faders dels canals, a poc a poc, perquè cada instrument quedi al seu volum respecte de la veu (la taula de les
+// prioritats de la mescla: Recon.h, mixTarget). Sense JUCE: es prova amb mixer_tests. Al motor: MotorSession.h.
+//
+// Meter: el volum de cada canal abans del fader (després de l'EQ, el COMP i els inserts: el que el fader rep), ponderat
+// K (BS.1770), en moments de 400 ms. Només compten els moments en què el canal sona de debò: els que la porta del canal
+// obriria (el pic de l'entrada, després del TRIM, arriba al llindar de la porta: gate/thr, encara que la porta sigui
+// apagada). Un micro de veu que només sent la banda (el cantant no canta) no hi arriba: no sona, i no es toca. El
+// volum, la mitjana (en energia) d'aquests moments dels últims 20 s.
+//
+// step: amb el volum de cada canal, on hauria d'anar el seu fader (el que hi falta per arribar a la taula) respecte
+// d'una referència comuna (k0: si no se'n dona cap, la que no canvia el volum de la mescla, amb la mitjana dels canvis
+// zero; l'app la fixa als primers segons, i després cada canal només es mou pels seus canvis: si el cantant canta més
+// fort, baixa la veu, i no puja la resta) i amb els retocs fets a mà (offset). Cada pas, com
+// a molt maxMove dB, i res si hi falta menys de deadDb. Cap fader no surt de ±range dB d'on era quan es va engegar o on
+// l'han deixat (home): canvis petits, i un micro que només sent sang (el cantant encara no canta) no s'apuja sense fi.
+// Un fader que algú ha mogut (rebase) es queda on l'han deixat: el seu retoc passa a ser el que el deixa allà, i després
+// només es mou si canvia com sona.
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <vector>
+
+namespace mixer::automix
+{
+
+// La ponderació K (BS.1770): la prestatgeria d'aguts (+4 dB a partir d'1,5 kHz) i el passa-alt (RLB, 38 Hz), a qualsevol fs
+struct KFilter
+{
+    struct Bq
+    {
+        double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+        double tick (double x) { const double y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; }
+    } shelf, hp;
+    void design (double fs)
+    {
+        const double pi = 3.14159265358979323846;
+        {
+            const double f0 = 1681.974450955533, g = 3.999843853973347, q = 0.7071752369554196;
+            const double k = std::tan (pi * f0 / fs), vh = std::pow (10.0, g / 20.0), vb = std::pow (vh, 0.4996667741545416);
+            const double a0 = 1.0 + k / q + k * k;
+            shelf.b0 = (vh + vb * k / q + k * k) / a0; shelf.b1 = 2.0 * (k * k - vh) / a0; shelf.b2 = (vh - vb * k / q + k * k) / a0;
+            shelf.a1 = 2.0 * (k * k - 1.0) / a0; shelf.a2 = (1.0 - k / q + k * k) / a0;
+        }
+        {
+            const double f0 = 38.13547087602444, q = 0.5003270373238773;
+            const double k = std::tan (pi * f0 / fs), a0 = 1.0 + k / q + k * k;
+            hp.b0 = 1.0; hp.b1 = -2.0; hp.b2 = 1.0;
+            hp.a1 = 2.0 * (k * k - 1.0) / a0; hp.a2 = (1.0 - k / q + k * k) / a0;
+        }
+        shelf.z1 = shelf.z2 = hp.z1 = hp.z2 = 0.0;
+    }
+    double tick (double x) { return hp.tick (shelf.tick (x)); }
+};
+
+class Meter
+{
+public:
+    static constexpr double kBlockSec = 0.1;            // un bloc (el moment: els 4 últims, 400 ms)
+    static constexpr int kMomBlocks = 4;
+    static constexpr int kRecent = 200;                 // els moments dels últims 20 s (el volum)
+    static constexpr float kFloor = -60.0f;             // (LUFS) per sota, no sona
+
+    void reset() { rate = 0.0; mom.clear(); peak.clear(); last.clear(); lastPk.clear(); acc = 0.0; accPk = 0.0f; accN = 0; }
+    // (un fil) El so de la tira abans del fader (L, R) i, al mateix temps, la seva entrada (inL, inR: el que veu la
+    // porta). R / inR nullptr: mono (l'energia d'un canal; en estèreo, la suma dels dos)
+    void feed (const float* L, const float* R, const float* inL, const float* inR, int n, double fs)
+    {
+        if (fs != rate) { reset(); rate = fs; kL.design (fs); kR.design (fs); blockN = std::max (1, (int) std::lround (kBlockSec * fs)); }
+        for (int i = 0; i < n; ++i)
+        {
+            const double l = kL.tick (L[i]);
+            double e = l * l;
+            if (R != nullptr) { const double r = kR.tick (R[i]); e += r * r; }
+            acc += e;
+            accPk = std::max (accPk, std::abs (inL[i]));
+            if (inR != nullptr) accPk = std::max (accPk, std::abs (inR[i]));
+            if (++accN < blockN) continue;
+            last.push_back (acc / accN); lastPk.push_back (accPk);
+            acc = 0.0; accPk = 0.0f; accN = 0;
+            if ((int) last.size() > kMomBlocks) { last.erase (last.begin()); lastPk.erase (lastPk.begin()); }
+            if ((int) last.size() < kMomBlocks) continue;
+            double s = 0.0;
+            float pk = 0.0f;
+            for (size_t k = 0; k < last.size(); ++k) { s += last[k]; pk = std::max (pk, lastPk[k]); }
+            mom.push_back ((float) lufs (s / kMomBlocks));
+            peak.push_back (pk > 1e-7f ? 20.0f * std::log10 (pk) : -140.0f);
+            if ((int) mom.size() > kRecent) { mom.erase (mom.begin()); peak.erase (peak.begin()); }
+        }
+    }
+    // (les proves) L'entrada és el mateix so
+    void feed (const float* L, const float* R, int n, double fs) { feed (L, R, L, R, n, fs); }
+    struct Level
+    {
+        float lufs = -120.0f;                           // el volum quan sona (els últims 20 s)
+        float playing = 0.0f;                           // la part dels últims 20 s que ha sonat (0..1)
+    };
+    // Amb el llindar de la porta del canal (dBFS de pic a l'entrada): un moment sona si el pic de l'entrada hi arriba
+    Level level (float gateThr) const
+    {
+        Level v;
+        double e = 0.0;
+        int n = 0;
+        for (size_t i = 0; i < mom.size(); ++i)
+            if (peak[i] >= gateThr && mom[i] >= kFloor) { e += std::pow (10.0, (mom[i] + 0.691) / 10.0); ++n; }
+        v.playing = (float) n / (float) kRecent;
+        if (n > 0) v.lufs = (float) lufs (e / n);
+        return v;
+    }
+    static double lufs (double meanSquare) { return -0.691 + 10.0 * std::log10 (std::max (meanSquare, 1e-14)); }
+
+private:
+    double rate = 0.0;
+    KFilter kL, kR;
+    int blockN = 4800, accN = 0;
+    double acc = 0.0;
+    float accPk = 0.0f;
+    std::vector<double> last;                           // els últims blocs (l'energia mitjana de cadascun)
+    std::vector<float> lastPk;                          // i el pic de l'entrada
+    std::vector<float> mom, peak;                       // els moments dels últims 20 s (LUFS) i el pic de l'entrada (dBFS)
+};
+
+// Un canal per al pas: si es mescla (sona prou, no és en mute ni tancat), el seu volum (LUFS, abans del fader), el fader
+// d'ara (dB), on ha d'anar respecte de la veu (dB, mixTarget), el retoc fet a mà (dB: es respecta), on era el fader
+// (home: quan es va engegar, o on l'han deixat) i si l'acaben de moure a mà (rebase)
+struct Chan { bool use = false; double lufs = 0.0, fader = 0.0, target = 0.0, offset = 0.0, home = 0.0; bool rebase = false; };
+// on hauria d'anar cada fader (NaN: no es mescla), on va ara (els que no, on són), els retocs (els que s'han mogut,
+// nous) i la referència que s'ha fet servir (NaN: cap canal es mescla)
+struct Step { std::vector<double> want, next, offset; double k0 = std::nan (""); };
+constexpr double kMinPlaying = 0.25;                     // un canal es mescla si ha sonat una quarta part dels últims 20 s
+constexpr double kFaderLo = -60.0, kFaderHi = 10.0;
+
+inline Step step (const std::vector<Chan>& c, double maxMove, double range = 6.0, double deadDb = 0.5, double fixedK = std::nan (""))
+{
+    Step s;
+    s.want.assign (c.size(), std::nan (""));
+    s.next.resize (c.size());
+    s.offset.resize (c.size());
+    for (size_t k = 0; k < c.size(); ++k) { s.next[k] = c[k].fader; s.offset[k] = c[k].offset; }
+    // el fader que cada un voldria (sense els retocs a mà), i la constant que no canvia el volum de la mescla (amb els
+    // que no s'acaben de moure a mà: aquests es queden on són, i hi aporten igual)
+    double sum = 0.0;
+    int n = 0, used = 0;
+    for (const auto& x : c) if (x.use) { ++used; if (! x.rebase) { sum += (x.fader - x.offset) - (x.target - x.lufs); ++n; } }
+    if (used == 0) return s;
+    const double k0 = ! std::isnan (fixedK) ? fixedK : n > 0 ? sum / n : 0.0;
+    if (! std::isnan (fixedK) || n > 0) s.k0 = k0;
+    for (size_t k = 0; k < c.size(); ++k)
+    {
+        const auto& x = c[k];
+        if (! x.use) continue;
+        if (x.rebase) s.offset[k] = x.fader - (x.target - x.lufs + k0);
+        const double want = std::clamp (std::clamp (x.target - x.lufs + k0 + s.offset[k], x.home - range, x.home + range), kFaderLo, kFaderHi);
+        s.want[k] = want;
+        const double err = want - x.fader;
+        if (std::abs (err) < deadDb) continue;
+        s.next[k] = x.fader + std::clamp (err, -maxMove, maxMove);
+    }
+    return s;
+}
+
+} // namespace mixer::automix

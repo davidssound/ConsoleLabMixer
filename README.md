@@ -379,6 +379,27 @@ xarxa (vegeu "Motor i controls").
     desa la taula d'ara com un perfil teu, amb nom (surten a part, a "Els meus"; un de fàbrica no es pot sobreescriure);
     **ESBORRA**, un dels teus. Canviar de perfil amb retocs sense desar ho pregunta abans. Es desa al control (val per a
     tots els xous) i Processa i mescla ho fa servir de seguida: el botó diu quin perfil (amb *, si està retocat).
+- **MESCLA AUTO** (el botó verd de dalt de la finestra principal, al costat de GRAVA): mentre és engegada, el motor va
+  movent els faders dels canals a poc a poc perquè cada instrument quedi al seu volum respecte de la veu (la taula de
+  PRIORITATS d'aquest control). La referència (el volum de la mescla) la pren els **primers 30 s** sense canviar-lo (uns
+  pugen i els altres baixen); després es queda, i **cada canal només es mou pels seus canvis**: si el cantant canta més
+  fort, baixa la veu, i no puja la resta. Escolta cada canal **abans del fader** (després de l'EQ, el COMP i els
+  inserts: el que el fader rep), ponderat K, i només compten els moments en què **la porta del canal obriria** (el pic
+  de l'entrada arriba al **llindar de la porta**, encara que la porta sigui apagada): un micro de veu que només sent la
+  banda, mentre el cantant no canta, no sona i no es toca. Poseu el llindar per sobre de la sang (Processa i mescla o
+  l'AUTO del GATE ho fan).
+  Els canvis són petits i progressius: **cada 3 s** (o 5), **com a molt 1 dB cada 20 s** (o 10, 40, 60), res si hi
+  falta menys de mig dB, i cap fader a més de **±6 dB** (o 3, 10) d'on era quan es va engegar (o d'on l'heu deixat): un
+  canal que no sona com toca no s'apuja sense fi. **Un fader que toqueu es queda on el deixeu** (para la correcció que
+  feia) i **el vostre moviment queda com un retoc** (offset) respecte del que vol la mescla automàtica: es guarda i
+  surt sota el fader (+2.0, -4.5), i després el canal es mou mantenint-lo (si aquell instrument sona 3 dB més fort, el
+  baixa 3 dB des d'on l'heu deixat). Així la mescla es va posant al gust de qui mescla. No toca els canals en mute,
+  tancats (-60 dB o menys) ni els que no han sonat una quarta part dels últims 20 s. L'instrument de
+  cada canal: el reconegut o triat a Reconeix les entrades o, si no, el nom de la tira (BOMBO, TOM 2, GTR ACÚS...); si
+  no se sap, el genèric. Els seus moviments no fan passos de desfer. Engegada, el botó diu quants canals es mesclen, i
+  sota el fader de cada un surt una **A** verda (amb ▲ o ▼ si l'està movent) i, a la dreta, el retoc a mà. Clic dret: la velocitat, cada quan, el
+  marge, **Oblida els retocs a mà**, les prioritats i com va (quants es mesclen, quants no sonen prou, quants no se sap
+  què són). La velocitat, el pas i el marge es desen al control; obrir un xou l'apaga.
 
   **APLICA** posa als canals marcats el que es vulgui (LO CUT, GATE, EQ, TRIM, COMP i FADER: substitueixen l'EQ i els
   models del GATE i del COMP que hi hagi). **MESCLA SENCERA**: tot, a tots els canals que sonen. Es pot desfer. Si es
@@ -843,6 +864,12 @@ El plugin LTC no es copia sol a la carpeta de VST3.
   10.0.1.30`) és l'app de debò, amb el seu permís de Xarxa local; des d'un terminal, el del terminal.
 - `"Console Lab Mixer" --shot carpeta`: captures de les pàgines (CANAL també sense gràfics) i dels diàlegs de targetes, de gravació i d'escenes, i
   la finestra d'un plugin amb la barra, la pantalla de càrrega (i la de sense motor, per triar-ne un altre), el de GANGS, el de reconèixer les entrades, el de processar i mesclar i el de les prioritats de la mescla (amb un motor a dins, sense targeta: no desa res).
+- `"Console Lab Mixer Motor" --automix-test`: la MESCLA AUTO, sense targeta: tres canals (VEU, BOMBO i GTR ACÚS, pel
+  nom) amb un sinus d'1 kHz a -29, -17 i -29 LUFS, un en silenci i una VEU 2 que només sent la banda (-40 dBFS de pic,
+  la porta a -30); en 60 s la veu puja +2,7 i el bombo baixa -2,7 (cap a ±6, el marge), com a molt 0,15 dB per pas de
+  3 s, sense passos de desfer; el canal en silenci i la VEU 2 no es toquen; la veu, moguda a mà, s'hi queda, i el
+  retoc es guarda (cantant 3 dB més fort, va cap a 3 dB per sota d'on l'han deixada); el bombo en mute, no es toca;
+  apagada, ja no s'escolta.
 - `"Console Lab Mixer Motor" --recon-test`: reconèixer què entra, pel motor i el classificador d'Apple: veu (la fa
   `say`), un charles i una guitarra acústica (Apple Loops, si hi són) i un canal en silenci; i la proposta (nom, color,
   LO CUT, EQ, TRIM i COMP de partida), i després el mateix so amb tot això aplicat: els pics, a l'entrada (després del

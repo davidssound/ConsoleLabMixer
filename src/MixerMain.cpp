@@ -1445,8 +1445,30 @@ private:
             else
             {
                 drawFaderScale (g, fader);
+                // la MESCLA AUTOMÀTICA: una A verda si el mescla (amb la fletxa cap on el mou) i, a la dreta, el retoc a mà
+                // (llavors el valor, sense "dB", perquè hi càpiga)
+                const auto a = k == Kind::Channel && ses.autoMixOn() ? ses.autoMixCh (id) : Session::AutoMixCh {};
+                const bool marks = a.state == 1 || (a.state >= 0 && std::abs (a.offset) >= 0.5);
+                juce::String v = dbText (posToDb (fader.getValue()));
+                if (marks && v.endsWith (" dB")) v = v.dropLastCharacters (3);
                 g.setColour (text); g.setFont (font (10.0f));
-                g.drawText (dbText (posToDb (fader.getValue())), dbArea, juce::Justification::centred);
+                g.drawText (v, dbArea, juce::Justification::centred);
+                if (marks)
+                    {
+                        const juce::Colour green (0xff3fbf6a);
+                        g.setFont (font (9.0f, true));
+                        if (a.state == 1)
+                        {
+                            const double d = std::isnan (a.want) ? 0.0 : a.want - posToDb (fader.getValue());
+                            g.setColour (green);
+                            g.drawText (std::abs (d) >= 0.5 ? (d > 0 ? U ("A▲") : U ("A▼")) : U ("A"), dbArea.withTrimmedLeft (4), juce::Justification::centredLeft);
+                        }
+                        if (std::abs (a.offset) >= 0.5)
+                        {
+                            g.setColour (a.state == 1 ? green : dimText);
+                            g.drawText ((a.offset > 0 ? "+" : "") + juce::String (a.offset, 1), dbArea.withTrimmedRight (4), juce::Justification::centredRight);
+                        }
+                    }
             }
         }
         // A dalt: el nom, la mena i les entrades (amb el GANG)
@@ -4731,6 +4753,90 @@ private:
     Session& ses;
 };
 
+// La MESCLA AUTOMÀTICA (barra de dalt; MotorSession.h, mixer/AutoMix.h): clic, l'engega o l'apaga; clic dret, les opcions
+// (la velocitat, el pas, el marge, oblidar els retocs a mà) i com va. Engegada: verda, amb quants canals es mesclen.
+class AutoMixButton : public juce::TextButton
+{
+public:
+    explicit AutoMixButton (Session& s) : ses (s)
+    {
+        onClick = [this] { ses.setAutoMix (! ses.autoMixOn()); tick(); };
+        tick();
+    }
+    void mouseDown (const juce::MouseEvent& e) override { if (e.mods.isPopupMenu()) { menu(); return; } juce::TextButton::mouseDown (e); }
+    // Quants canals hi ha en cada estat, i quants no se sap què són (es mesclen amb el genèric)
+    struct Count { int mixing = 0, waiting = 0, closed = 0, generic = 0; };
+    Count count() const
+    {
+        Count c;
+        for (int id : ses.model.stripIds())
+        {
+            if (ses.model.kind (id) != Kind::Channel) continue;
+            const auto a = ses.autoMixCh (id);
+            if (a.state == 1) ++c.mixing; else if (a.state == 2) ++c.closed; else ++c.waiting;
+            if (a.state == 1 && a.key.empty()) ++c.generic;
+        }
+        return c;
+    }
+    void tick()
+    {
+        if (++ticks % 15 == 0) ses.syncAutoMix();
+        const bool on = ses.autoMixOn();
+        const auto c = count();
+        const juce::String t = on ? U ("● MESCLA AUTO  ") + juce::String (c.mixing) : U ("MESCLA AUTO");
+        if (t != getButtonText()) setButtonText (t);
+        const juce::Colour green (0xff3fbf6a);
+        setColour (juce::TextButton::buttonColourId, on ? green.darker (0.45f) : m32ui::panel.brighter (0.1f));
+        setColour (juce::TextButton::textColourOffId, on ? juce::Colours::white : green);
+        juce::String tip = U ("Mescla automàtica: mentre sona, el motor mou els faders dels canals a poc a poc (com a molt 1 dB cada ")
+                           + juce::String (ses.autoMixSpeed(), 0) + U (" s, cada ") + juce::String (ses.autoMixStepSecs(), 0)
+                           + U (" s, i com a molt ±") + juce::String (ses.autoMixRange(), 0) + U (" dB) perquè cada instrument quedi al seu volum "
+                           "respecte de la veu (Canal → Prioritats de la mescla...). Un fader que toqueu es queda on el deixeu, i el "
+                           "retoc es guarda (surt sota el fader). Un canal sona quan la seva porta obriria (el llindar de la porta, "
+                           "encara que sigui apagada): poseu-lo per sobre de la sang. No toca els canals en mute, tancats o que no "
+                           "sonen. Clic: ") + (on ? U ("l'apaga") : U ("l'engega"))
+                           + U (". Clic dret: les opcions.");
+        if (on)
+        {
+            tip << "\n" << c.mixing << U (" canals es mesclen, ") << c.waiting << U (" no sonen prou, ") << c.closed << U (" en mute o tancats.");
+            if (c.generic > 0) tip << "\n" << c.generic << U (" sense instrument (genèric): Canal → Reconeix les entrades...");
+        }
+        setTooltip (tip);
+    }
+private:
+    void menu()
+    {
+        juce::PopupMenu m, spd, stp, rng;
+        const double sp = ses.autoMixSpeed(), st = ses.autoMixStepSecs(), rg = ses.autoMixRange();
+        for (int v : { 10, 20, 40, 60 }) spd.addItem (U ("1 dB cada ") + juce::String (v) + " s", true, std::abs (sp - v) < 0.5, [this, v] { set ("autoMixSecsPerDb", v); });
+        for (int v : { 3, 5 }) stp.addItem (U ("Cada ") + juce::String (v) + " s", true, std::abs (st - v) < 0.5, [this, v] { set ("autoMixStep", v); });
+        for (int v : { 3, 6, 10 }) rng.addItem (U ("±") + juce::String (v) + " dB", true, std::abs (rg - v) < 0.5, [this, v] { set ("autoMixRange", v); });
+        m.addItem (ses.autoMixOn() ? U ("Apaga-la") : U ("Engega-la"), [this] { ses.setAutoMix (! ses.autoMixOn()); tick(); });
+        m.addSeparator();
+        m.addSubMenu (U ("Velocitat (com a molt)"), spd);
+        m.addSubMenu (U ("Els canvis"), stp);
+        m.addSubMenu (U ("Marge (on era el fader)"), rng);
+        m.addItem (U ("Oblida els retocs a mà"), ses.autoMixOn(), false, [this] { ses.autoMixForget(); });
+        m.addItem (U ("Prioritats de la mescla..."), [this] { openMixPrioDialog (ses); });
+        if (ses.autoMixOn())
+        {
+            const auto c = count();
+            m.addSeparator();
+            m.addItem (juce::String (c.mixing) + U (" es mesclen · ") + juce::String (c.waiting) + U (" no sonen prou · ") + juce::String (c.closed) + U (" en mute o tancats"), false, false, [] {});
+            if (c.generic > 0) m.addItem (juce::String (c.generic) + U (" sense instrument (genèric): Canal → Reconeix les entrades..."), false, false, [] {});
+        }
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this));
+    }
+    void set (const char* key, int v)
+    {
+        ses.settings->setValue (key, v);
+        if (ses.autoMixOn() && ses.autoMixMine()) ses.setAutoMix (true);             // (si l'hem engegada nosaltres, ja)
+        tick();
+    }
+    Session& ses;
+    int ticks = 0;
+};
+
 #include "ScenesWindow.h"                        // les escenes: la finestra i l'indicador de la barra (fa servir Session)
 
 // ============================================================================================================
@@ -4810,6 +4916,7 @@ public:
         addAndMakeVisible (mon);
         addAndMakeVisible (lat);
         addAndMakeVisible (recBtn);
+        addAndMakeVisible (autoBtn);
         addAndMakeVisible (cueBar);
         tips.setLookAndFeel (&laf);
         ses.onChanged = [this] { pendingSync = true; };
@@ -4904,7 +5011,7 @@ public:
         g.setColour (dimText); g.setFont (font (11.0f));
         g.drawText (ses.sceneName() + (ses.unsaved ? U ("  (canvis sense desar)") : juce::String()) + U ("   ·   ") + juce::String ((int) ses.model.stripIds().size()) + " canals"
                     + U ("   ·   ") + juce::String (ses.sampleRate() / 1000.0, 1) + " kHz",
-                    92, 4, std::max (100, recBtn.getX() - 100), 26, juce::Justification::centredLeft);
+                    92, 4, std::max (100, autoBtn.getX() - 100), 26, juce::Justification::centredLeft);
     }
     void resized() override
     {
@@ -4915,6 +5022,7 @@ public:
         lat.setBounds (tabRow.removeFromRight (290).reduced (6, 3));            // (la latència, sota el rendiment)
         mon.setBounds (top.removeFromRight (360).reduced (6, 3));
         recBtn.setBounds (top.removeFromRight (100).reduced (6, 4));
+        autoBtn.setBounds (top.removeFromRight (150).reduced (6, 4));
         cueBar.setBounds (tabRow.removeFromRight (460).reduced (6, 2));       // (les escenes, sota GRAVA, SOLO, DIM i MON)
         tabRow = tabRow.reduced (10, 3);
         for (int k = 0; k < 3; ++k) { tabs[k].setBounds (tabRow.removeFromLeft (106)); tabRow.removeFromLeft (4); }
@@ -5008,12 +5116,13 @@ private:
         {
             pendingSync = false;
             for (int k = 0; k < 3; ++k) if (shown (k)) pages[(size_t) k]->sync();
-            mon.refresh(); repaint (0, 0, recBtn.getX(), 34);
+            mon.refresh(); repaint (0, 0, autoBtn.getX(), 34);
         }
         for (int k = 0; k < 3; ++k) if (shown (k)) pages[(size_t) k]->tick();
         mon.tick();
         lat.tick();
         recBtn.tick();
+        autoBtn.tick();
         cueBar.tick();
     }
 
@@ -5023,6 +5132,7 @@ private:
     MonitorBar mon;
     LatencyBar lat { ses };
     RecButton recBtn { ses };
+    AutoMixButton autoBtn { ses };
     CueBar cueBar { ses };
     juce::TooltipWindow tips { nullptr, 600 };                // (sense, cap setTooltip de l'app no sortia)
     std::map<std::string, std::unique_ptr<fxkit::ui::FxWindow>> fxWindows;
@@ -6126,6 +6236,17 @@ private:
             m.setGangStrips (gt, { ids[6], ids[7] });
         }
         v.setPage (0); v.setBank (0); snap ("mixer_canals");
+        {   // la MESCLA AUTOMÀTICA engegada: el Kick i el 3 es mesclen (el Kick baixa; el 3, on toca), el 4 no sona prou
+            auto& mo = lm.motor;
+            mo.autoMixOn = true;
+            auto put = [&mo] (int id, int st, double want, const char* key) { auto& c = mo.autoCh[id]; c.state = st; c.want = want; c.key = key; };
+            put (ids[1], 1, -3.0, "kick"); put (ids[2], 1, 0.2, "snare"); put (ids[3], 1, -12.0, ""); put (ids[4], 0, std::nan (""), "vox");
+            mo.autoCh[ids[3]].offset = -4.5;                                 // (el 3, retocat a mà)
+            lm.publish(); v.step();
+            snap ("mixer_canals_automix");
+            mo.autoMixOn = false; mo.autoCh.clear();
+            lm.publish(); v.step();
+        }
         m.moveInAll (bus, 2); m.moveInAll (mtx, 4); lm.publish();       // TOTS: busos i matrius entre els canals
         v.setOrdering (true); snap ("mixer_canals_tots_lliure"); v.setOrdering (false);
         m.clearAllOrder(); lm.publish();

@@ -494,6 +494,45 @@ public:
         call ("eqStyle", mixer::sync::text (st));
     }
     bool mixProfileTouched() const { return mixer::recon::withoutDefaults (mixTargets()) != mixer::recon::withoutDefaults (profileTargets (mixProfileName())); }
+    // La MESCLA AUTOMÀTICA (el botó de dalt; MotorSession.h, mixer/AutoMix.h): el motor mou els faders a poc a poc cap a
+    // la taula de les prioritats d'aquest control. La velocitat (segons per dB), el pas (s) i el marge (dB) es desen aquí
+    bool autoMixOn() const { return statusFlag ("automix", "on"); }
+    double autoMixSpeed() const { return settings->getDoubleValue ("autoMixSecsPerDb", 20.0); }
+    double autoMixStepSecs() const { return settings->getDoubleValue ("autoMixStep", 3.0); }
+    double autoMixRange() const { return settings->getDoubleValue ("autoMixRange", 6.0); }
+    void setAutoMix (bool on)
+    {
+        JValue a = mixer::sync::array();
+        for (double v : { on ? 1.0 : 0.0, autoMixSpeed(), autoMixStepSecs(), autoMixRange() }) a.items.push_back (mixer::sync::number (v));
+        a.items.push_back (mixer::sync::text (mixer::recon::mixTargetsText (mixTargets())));
+        call ("automix", std::move (a));
+        sentAutoMix = on ? autoMixSig() : std::string();
+        sentAutoMixMs = juce::Time::getMillisecondCounterHiRes();
+    }
+    // (el botó, de tant en tant) Si l'ha engegada aquest control i n'ha canviat res (les prioritats, la velocitat...), el
+    // motor ho sap; si algú l'ha apagada (o s'ha obert un altre xou), ja no
+    void syncAutoMix()
+    {
+        if (sentAutoMix.empty() || ! ready || juce::Time::getMillisecondCounterHiRes() - sentAutoMixMs < 2000.0) return;
+        if (! autoMixOn()) { sentAutoMix.clear(); return; }
+        if (autoMixSig() != sentAutoMix) setAutoMix (true);
+    }
+    void autoMixForget() { call ("automixForget"); }
+    bool autoMixMine() const { return ! sentAutoMix.empty(); }      // (l'ha engegada aquest control)
+    // Com va cada canal: l'estat (-1 no se'n sap res; 0 no sona prou, 1 es mescla, 2 en mute o tancat), on hauria d'anar
+    // el fader (NaN: no se sap), el retoc a mà, l'instrument ("": el genèric) i el volum (LUFS, abans del fader)
+    struct AutoMixCh { int state = -1; double want = std::nan (""), offset = 0.0, lufs = -120.0; std::string key; };
+    AutoMixCh autoMixCh (int id) const
+    {
+        AutoMixCh c;
+        const JValue* ch = statusNode ("automix", "ch");
+        const JValue* o = ch != nullptr ? ch->child (std::to_string (id)) : nullptr;
+        if (o == nullptr) return c;
+        c.state = (int) Model::num (o, "s", 0);
+        if (o->child ("w") != nullptr) c.want = Model::num (o, "w", 0);
+        c.offset = Model::num (o, "o", 0); c.lufs = Model::num (o, "l", -120); c.key = Model::text (o, "k");
+        return c;
+    }
     void autoAdjust (int id, int mod)
     {
         syncEqStyle();
@@ -761,6 +800,13 @@ private:
     using Model = mixer::Model;
     bool shot = false, closing = false, ready = false;
     std::string sentEqStyle;                         // l'estil de l'EQ que s'ha dit al motor (syncEqStyle)
+    std::string sentAutoMix;                         // la mescla automàtica que hi ha engegat aquest control ("": cap)
+    double sentAutoMixMs = 0.0;
+    std::string autoMixSig() const
+    {
+        return mixer::recon::mixTargetsText (mixTargets()) + "|" + std::to_string (autoMixSpeed()) + "|" + std::to_string (autoMixStepSecs())
+               + "|" + std::to_string (autoMixRange());
+    }
     std::unique_ptr<clink::Pipe> pipe;
     std::unique_ptr<mixer::sync::Control> sync;
     mixer::sync::Tree status;

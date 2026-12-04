@@ -41,9 +41,10 @@ El manual és README.md; el nucli, core/mixer/README.md. Aquí, només com treba
 - `xarxa_tests` (des de `tests/`), si toques `xarxa/`; amb el driver instal·lat, `clmxarxa prova`.
 - `mixer_tests` (des de `tests/`). Si toques MixerEngine o TaskPool, també amb `-fsanitize=thread` (net).
 - Motor (`Console Lab Mixer Motor`): `--plugin-selftest`, `--record-test`, `--scene-test`, `--recon-test` (si toques
-  `Escolta.*` o `Recon.h`), `--multicard-test` (cal tenir dues targetes). Control (`Console Lab Mixer`): `--link-test`,
-  `--template-test`, `--view-test` (si toques la finestra compartida dels plugins: PluginView.h, PluginMirror.h,
-  Natiu.mm), `--front-test` (amb `open`; vegeu el README).
+  `Escolta.*` o `Recon.h`), `--automix-test` (si toques `AutoMix.h` o la mescla automàtica del motor),
+  `--multicard-test` (cal tenir dues targetes). Control (`Console Lab Mixer`): `--link-test`, `--template-test`,
+  `--view-test` (si toques la finestra compartida dels plugins: PluginView.h, PluginMirror.h, Natiu.mm), `--front-test`
+  (amb `open`; vegeu el README).
 - Captures: `--shot carpeta`.
 
 ## Regles del motor
