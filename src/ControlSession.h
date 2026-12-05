@@ -392,11 +392,14 @@ public:
         call ("instrument", std::move (a));
     }
     // El que ha sentit a un canal (key buida: res encara; fixed: l'instrument s'ha triat a mà)
+    // key: l'instrument (el triat, el que diu el nom del canal o el que se sent: why "triat", "nom" o el del
+    // classificador), amb el qual es fan les propostes; heardKey: el que se sent (amb els triats, sense el nom)
     struct Heard
     {
-        std::string key, why, top; int conf = 0, secs = 0, db = -120, lc = 0;
+        std::string key, why, top, heardKey, heardWhy; int conf = 0, heardConf = 0, secs = 0, db = -120, lc = 0;
         std::vector<mixer::pq::Band> eq; mixer::recon::CompPlan comp; mixer::recon::GatePlan gate; float kw = 0.0f;
         bool fixed() const { return why == "triat"; }
+        bool byName() const { return why == "nom"; }
     };
     Heard heard (int id) const
     {
@@ -406,6 +409,8 @@ public:
         if (o == nullptr) return h;
         h.key = Model::text (o, "k"); h.why = Model::text (o, "why"); h.top = Model::text (o, "top");
         h.conf = (int) Model::num (o, "c", 0); h.secs = (int) Model::num (o, "s", 0); h.db = (int) Model::num (o, "db", -120);
+        if (o->child ("hk") != nullptr) { h.heardKey = Model::text (o, "hk"); h.heardWhy = Model::text (o, "hw"); h.heardConf = (int) Model::num (o, "hc", 0); }
+        else { h.heardKey = h.key; h.heardWhy = h.why; h.heardConf = h.conf; }                 // (un motor d'abans)
         h.lc = (int) Model::num (o, "lc", 0);
         if (const JValue* eq = o->child ("eq"))
             for (const auto& x : eq->items)
@@ -438,7 +443,7 @@ public:
     }
     // Els botons AUTO de la pàgina CANAL: el motor escolta el canal i ajusta el mòdul (1 TRIM, 2 GATE, 4 EQ, 8 COMP) quan
     // n'ha sentit prou; tornar-lo a prémer el cancel·la. El NIVELL (pics, per al TRIM) és el de Processa i mescla.
-    enum AutoMod { AutoTrim = 1, AutoGate = 2, AutoEq = 4, AutoComp = 8 };
+    enum AutoMod { AutoTrim = 1, AutoGate = 2, AutoEq = 4, AutoComp = 8, AutoLc = 16, AutoAll = 31 };   // (AutoAll: el canal sencer)
     int autoPeak() const { return juce::jlimit (-24, -6, settings->getIntValue ("reconPeak", -12)); }
     // Les prioritats de la mescla (Canal → Prioritats de la mescla...): on va cada instrument respecte de la veu, amb els
     // canvis d'aquest control (la resta, els de Recon.h, mixTarget). Valen per a tots els xous.
@@ -500,11 +505,27 @@ public:
     double autoMixSpeed() const { return settings->getDoubleValue ("autoMixSecsPerDb", 20.0); }
     double autoMixStepSecs() const { return settings->getDoubleValue ("autoMixStep", 3.0); }
     double autoMixRange() const { return settings->getDoubleValue ("autoMixRange", 6.0); }
+    // La veu per sobre de la banda (dB, a 1-4 kHz, mentre canta; NaN: no es mira): la del perfil (Recon.h, voiceOverBand;
+    // un perfil desat, la del perfil de què parteix) o la que s'hi triï ("autoMixVoice": "" el perfil, "off" no, o un número)
+    juce::String autoMixVoiceSetting() const { return settings->getValue ("autoMixVoice"); }
+    double autoMixVoiceProfile() const { return mixer::recon::voiceOverBand (eqStyle()); }
+    double autoMixVoice() const
+    {
+        const auto v = autoMixVoiceSetting();
+        return v.isEmpty() ? autoMixVoiceProfile() : v == "off" ? std::nan ("") : v.getDoubleValue();
+    }
+    // (el motor) el marge que fa servir (NaN: no es mira), l'última mesura de la veu dins la banda (NaN: encara no) i quant
+    // ha baixat la banda (dB)
+    double autoMixVoiceMargin() const { return statusNode ("automix", "vm") != nullptr ? statusNum ("automix", "vm", 0) : std::nan (""); }
+    double autoMixVoiceDb() const { return statusNode ("automix", "vb") != nullptr ? statusNum ("automix", "vb", 0) : std::nan (""); }
+    double autoMixDuck() const { return statusNum ("automix", "duck", 0); }
     void setAutoMix (bool on)
     {
         JValue a = mixer::sync::array();
         for (double v : { on ? 1.0 : 0.0, autoMixSpeed(), autoMixStepSecs(), autoMixRange() }) a.items.push_back (mixer::sync::number (v));
         a.items.push_back (mixer::sync::text (mixer::recon::mixTargetsText (mixTargets())));
+        const double vm = autoMixVoice();
+        a.items.push_back (mixer::sync::number (std::isnan (vm) ? -999.0 : vm));
         call ("automix", std::move (a));
         sentAutoMix = on ? autoMixSig() : std::string();
         sentAutoMixMs = juce::Time::getMillisecondCounterHiRes();
@@ -807,7 +828,7 @@ private:
     std::string autoMixSig() const
     {
         return mixer::recon::mixTargetsText (mixTargets()) + "|" + std::to_string (autoMixSpeed()) + "|" + std::to_string (autoMixStepSecs())
-               + "|" + std::to_string (autoMixRange());
+               + "|" + std::to_string (autoMixRange()) + "|" + std::to_string (autoMixVoice());
     }
     std::unique_ptr<clink::Pipe> pipe;
     std::unique_ptr<mixer::sync::Control> sync;

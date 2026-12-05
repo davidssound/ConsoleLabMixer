@@ -6,7 +6,9 @@
 // missatges): un analitzador per canal, a trossos d'1,5 s amb la meitat de solapament.
 #pragma once
 #include "mixer/Recon.h"
+#include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 class Escolta
@@ -23,8 +25,13 @@ public:
     void reset (int id);
     // L'instrument d'un canal, triat a mà (Recon.h, la clau; "": el que se sent): el resultat el dona per bo (why
     // "triat", també si no sona) i hi fa les propostes (EQ, COMP, GATE). No s'oblida amb reset; forgetFixed: tots
+    // key "?": com se sent, encara que el nom del canal digui un instrument (setNames)
     void fix (int id, const std::string& key);
     void forgetFixed();
+    // L'instrument que diu el nom de cada canal (id -> clau: Recon.h, keyFromName; els que no en diuen cap, fora): el
+    // resultat el dona per bo (why "nom") i hi fa les propostes, com un de triat (un de triat hi mana). Un canal que s'ha
+    // anomenat (a Reconeix les entrades o a mà) ja no canvia d'instrument mentre se l'escolta. No s'oblida amb reset
+    void setNames (const std::map<int, std::string>& keys);
     // L'estil de l'EQ de partida i del LO CUT (el perfil de la mescla del control: Recon.h, eqStyles; "": les receptes
     // tal com són). No s'oblida amb reset
     void setStyle (const std::string& profile);
@@ -37,7 +44,8 @@ public:
     struct Result
     {
         int id = 0;
-        mixer::recon::Guess guess;
+        mixer::recon::Guess guess;                               // l'instrument (el triat, el del nom o el que se sent)
+        mixer::recon::Guess sense;                               // el que se sent (amb els triats, sense els noms)
         float secs = 0.0f, peakDb = -120.0f;                     // quant ha sonat i el nivell més alt (Listener)
         mixer::recon::Bands bands {};
         std::vector<std::pair<std::string, float>> top;          // les etiquetes més altes (les 5 primeres)
@@ -83,6 +91,7 @@ inline void Escolta::reset() {}
 inline void Escolta::reset (int) {}
 inline void Escolta::fix (int, const std::string&) {}
 inline void Escolta::forgetFixed() {}
+inline void Escolta::setNames (const std::map<int, std::string>&) {}
 inline void Escolta::setStyle (const std::string&) {}
 inline void Escolta::keep (int, bool) {}
 inline void Escolta::finish() {}

@@ -33,6 +33,7 @@ struct Escolta::Impl
     std::map<int, std::unique_ptr<Chan>> chans;        // (la cua)
     std::set<int> keeping;                             // (la cua) els canals que en guarden el so (keep)
     std::map<int, std::string> fixed;                  // (la cua) els instruments triats a mà (fix)
+    std::map<int, std::string> named;                  // (la cua) i els que diu el nom de cada canal (setNames)
     std::string style;                                 // (la cua) l'estil de l'EQ (setStyle)
     std::vector<Escolta::Result> latest;               // l'últim resultat (update)
     std::atomic<bool> pending { false };
@@ -196,6 +197,13 @@ void Escolta::forgetFixed()
     dispatch_async (impl->queue, ^{ im->fixed.clear(); });
 }
 
+void Escolta::setNames (const std::map<int, std::string>& keys)
+{
+    Impl* im = impl.get();
+    const std::map<int, std::string> k = keys;
+    dispatch_async (impl->queue, ^{ im->named = k; });
+}
+
 void Escolta::keep (int id, bool on)
 {
     Impl* im = impl.get();
@@ -231,13 +239,28 @@ void Escolta::Impl::compute()
     // (els triats a mà que encara no han sonat: també hi són)
     const size_t heardN = v.size();
     for (const auto& [id, key] : fixed) if (chans.count (id) == 0) { Result r; r.id = id; v.push_back (r); ev.emplace_back(); }
-    std::vector<std::string> fix;
-    for (const auto& r : v) { auto it = fixed.find (r.id); fix.push_back (it != fixed.end() ? it->second : std::string()); }
-    const auto guesses = mixer::recon::assign (ev, fix);
+    // el que se sent (amb els triats a mà) i l'instrument (amb els triats i, als altres, el que diu el nom del canal; "?":
+    // com se sent)
+    std::vector<std::string> fix, all;
+    std::vector<bool> byName;
+    for (const auto& r : v)
+    {
+        auto it = fixed.find (r.id);
+        const std::string f = it != fixed.end() ? it->second : std::string();
+        auto nt = named.find (r.id);
+        const bool nm = f.empty() && nt != named.end() && mixer::recon::source (nt->second) != nullptr;
+        fix.push_back (f);
+        all.push_back (nm ? nt->second : f);
+        byName.push_back (nm);
+    }
+    const auto heardAs = mixer::recon::assign (ev, fix);
+    const auto guesses = std::find (byName.begin(), byName.end(), true) != byName.end() ? mixer::recon::assign (ev, all) : heardAs;
     for (size_t k = 0; k < v.size(); ++k)
     {
         Result& r = v[k];
         r.guess = guesses[k];
+        if (byName[k]) r.guess.why = "nom";
+        r.sense = heardAs[k];
         r.lc = (float) mixer::recon::lcFor (r.guess.key, style);
         if (k >= heardN) continue;
         r.secs = ev[k].secs; r.peakDb = ev[k].peakDb; r.bands = ev[k].bands;

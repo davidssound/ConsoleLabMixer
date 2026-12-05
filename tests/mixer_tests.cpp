@@ -1327,6 +1327,31 @@ int main()
             fit.forget (2);
             CHECK (fit.path (2).n == 0 && fit.path (1).n == MixFit::kKeep, "oblidar-ne un (l'han canviat): es torna a mesurar");
         }
+        // La veu dins la banda: la veu (un soroll) al main a 0,5 a cada costat i la banda (un altre) a 0,35: a 1-4 kHz, la
+        // veu 3,1 dB per sobre (els dos amb el mateix espectre). Mentre no canta (l'entrada, per sota del llindar de la
+        // porta), no es mesura
+        {
+            uint32_t seed = 3;
+            auto noise = [&seed] { seed = seed * 1664525u + 1013904223u; return (float) ((double) (seed >> 8) / 8388608.0 - 1.0); };
+            const int N = 48000 * 7;
+            std::vector<float> v (N), b (N), quiet (N), mL (N), mR (N);
+            for (int i = 0; i < N; ++i) { v[i] = 0.3f * noise(); b[i] = 0.3f * noise(); quiet[i] = 0.001f * v[i]; mL[i] = mR[i] = 0.5f * v[i] + 0.35f * b[i]; }
+            MixFit fit;
+            auto feed = [&] (int from, int to, const float* in)
+            {
+                for (int o = from; o < to; o += 4800)
+                    fit.feed ({ { 1, v.data() + o, nullptr, 0, 0.0, true, in + o, nullptr, -40.0f }, { 2, b.data() + o, nullptr, 0, 0.0 } },
+                              mL.data() + o, mR.data() + o, 4800, 48000.0);
+            };
+            feed (0, N - 48000, v.data());
+            const auto vo = fit.voice();
+            feed (N - 48000, N, quiet.data());
+            CHECK (vo.n == MixFit::kVoiceKeep && near (vo.db, 3.10, 0.15) && fit.voice().blocks == vo.blocks,
+                   "la veu dins la banda (1-4 kHz): %+.2f dB per sobre; mentre no canta (l'entrada a -60, la porta a -40), res", vo.db);
+            CHECK (mixer::recon::voiceOverBand ("Teatre / musical") == 7.0f && mixer::recon::voiceOverBand ("Per defecte (pop-rock)") == 3.0f
+                   && std::isnan (mixer::recon::voiceOverBand ("Clàssica (cor i orquestra)")),
+                   "el marge de la veu per perfil: el teatre, +7; per defecte, +3; la clàssica, no es mira");
+        }
         // L'instrument pel nom de la tira
         CHECK (mixer::recon::keyFromName ("TOM 2") == "tom" && mixer::recon::keyFromName ("Caixa") == "snare" && mixer::recon::keyFromName ("violí") == "violin"
                && mixer::recon::keyFromName ("GTR ACÚS") == "agtr" && mixer::recon::keyFromName ("VEU 1") == "vox" && mixer::recon::keyFromName ("CH 3").empty(),
@@ -1473,8 +1498,10 @@ int main()
             }
         CHECK (styles && keys, "una EQ per a cada perfil (%d), amb instruments, LO CUT i moviments que valen", (int) eqStyles().size());
         CHECK (recipe ("kick", "Per defecte (pop-rock)").size() == baseRecipe ("kick").size() && recipe ("kick", "?").size() == baseRecipe ("kick").size()
-               && lcFor ("kick") == 30 && lcFor ("kick", "Pop") == 35 && lcFor ("dbass", "Jazz") == 40 && lcFor ("egtr", "Reggae") == 200 && lcFor ("") == 0,
-               "per defecte, les receptes de sempre; el LO CUT, el de l'estil (bombo pop 35, contrabaix jazz 40, guitarra reggae 200)");
+               && lcFor ("kick") == 30 && lcFor ("kick", "Pop") == 35 && lcFor ("dbass", "Jazz") == 40 && lcFor ("bass") == 30 && lcFor ("egtr", "Reggae") == 250
+               && lcFor ("vox") == 125 && lcFor ("snare") == 100 && lcFor ("") == 0,
+               "per defecte, les receptes de sempre; el LO CUT, el de l'estil, un terç d'octava més amunt menys al bombo i als baixos "
+               "(bombo 30, pop 35; baix 30, contrabaix jazz 40; guitarra reggae 250; veu 125; caixa 100)");
         // El bombo: pop (subgreus a 55 Hz, buidat a 350, clic a 4,5 kHz) i jazz (rodó a 90 Hz, sense clic ni buidat)
         const auto kickPop = eqFor ("kick", spectrum (0, 0), 35, "Pop"), kickJazz = eqFor ("kick", spectrum (0, 0), 35, "Jazz");
         bool jazzHigh = false;

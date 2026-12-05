@@ -907,12 +907,19 @@ inline const std::vector<Move>& recipe (const std::string& key, const std::strin
     if (const auto* r = styleRecipe (key, profile); r != nullptr && ! r->moves.empty()) return r->moves;
     return baseRecipe (key);
 }
-// El LO CUT de partida d'un instrument amb un estil (Hz; 0: no se sap què és)
+// El LO CUT de partida d'un instrument amb un estil (Hz; 0: no se sap què és): el de l'estil (si no, el de l'instrument,
+// Source::lc), un terç d'octava més amunt (kLcPush: en directe, el greu que no és de l'instrument és sang i retorn de
+// l'escenari), menys al bombo, als baixos i als timbals, que viuen del greu (el seu, tal com és). Arrodonit a 5 Hz (per
+// sota de 200 Hz) o a 10
+inline constexpr double kLcPush = 1.26;
 inline int lcFor (const std::string& key, const std::string& profile = {})
 {
-    if (const auto* r = styleRecipe (key, profile); r != nullptr && r->lc > 0) return r->lc;
     const auto* s = source (key);
-    return s != nullptr ? s->lc : 0;
+    int lc = s != nullptr ? s->lc : 0;
+    if (const auto* r = styleRecipe (key, profile); r != nullptr && r->lc > 0) lc = r->lc;
+    if (lc <= 0 || key == "kick" || key == "timpani" || (s != nullptr && s->fam == Family::Bass)) return lc;
+    const double f = lc * kLcPush, step = f < 200.0 ? 5.0 : 10.0;
+    return (int) (std::round (f / step) * step);
 }
 
 // Quant sobresurt l'espectre a cada banda (dB): la mitjana de mitja octava menys la de dues octaves (a les vores, la
@@ -1353,6 +1360,20 @@ inline const MixProfile* mixProfile (const std::string& name)
 {
     for (const auto& p : mixProfiles()) if (name == p.name) return &p;
     return nullptr;
+}
+// La veu per sobre de la banda (la mescla automàtica: AutoMix.h, MixFit::voice): quants dB ha d'estar la veu principal
+// (vox, speech) per sobre de la resta del main a 1-4 kHz (on s'entén la lletra) mentre canta. Per perfil (el d'un perfil
+// desat, el del perfil de què parteix); NaN: no es mira (la clàssica: el cor i l'orquestra manen). Xifres de partida,
+// no mesurades: s'han de calibrar amb multipistes
+inline float voiceOverBand (const std::string& profile)
+{
+    static const std::map<std::string, float> t = {
+        { "Rock", 2 }, { "Pop", 4 }, { "Metal", 1 }, { "Jazz", 2 }, { "Big band", 2 }, { "Acústic / cantautor", 5 },
+        { "Folk / tradicional", 3 }, { "Funk / soul", 3 }, { "Llatí (salsa, cúmbia)", 3 }, { "Reggae", 3 }, { "Electrònica", 1 },
+        { "Clàssica (cor i orquestra)", std::nanf ("") }, { "Gospel", 2 }, { "Orquestra de ball (festa major)", 5 },
+        { "Teatre / musical", 7 }, { "Xerrada / conferència", 12 }, { "Missa / celebració", 6 } };
+    auto it = t.find (profile);
+    return it != t.end() ? it->second : 3.0f;                            // (per defecte, pop-rock)
 }
 // Sense els que són com a la taula de mixTarget (així dues taules iguals es comparen iguals)
 inline MixTargets withoutDefaults (MixTargets m)

@@ -23,6 +23,11 @@
 // tots alhora (mínims quadrats, ponderat K, en blocs de 0,2 s): el que dos canals comparteixen (la sang, dos micros d'un
 // mateix bombo) no els confon. Sense el fader, és el camí del canal fins al main (path: 0 dB, directe; -6, per un bus a
 // -6; molt avall, no hi arriba). La mescla hi compta el volum de cada canal com sona al main (el seu més el camí).
+//
+// I la veu dins la banda (voice): als blocs en què la veu principal canta (el pic de la seva entrada arriba al llindar de
+// la porta), quanta part del main és la veu (el seu so, amb el guany que s'ha trobat) i quanta la resta, a 1-4 kHz (on
+// s'entén la lletra; BandPass, després de la ponderació K). Cada canal pot estar al seu volum respecte de la veu i, amb
+// molts, la suma de la banda tapar-la: l'app (MotorSession.h) llavors baixa la banda.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -30,6 +35,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <string>
 #include <vector>
 
 namespace mixer::automix
@@ -170,6 +176,26 @@ inline Step step (const std::vector<Chan>& c, double maxMove, double range = 6.0
     return s;
 }
 
+// La banda on s'entén la veu: 1-4 kHz (un passa-alt i un passa-baix de 2n ordre, Butterworth)
+struct BandPass
+{
+    KFilter::Bq hp, lp;
+    void design (double fs)
+    {
+        const double pi = 3.14159265358979323846, q = 0.7071067811865476;
+        auto make = [&] (KFilter::Bq& b, double f, bool high)
+        {
+            const double w = 2.0 * pi * std::min (f, 0.45 * fs) / fs, al = std::sin (w) / (2.0 * q), cw = std::cos (w), a0 = 1.0 + al;
+            b.b0 = (high ? (1.0 + cw) : (1.0 - cw)) / 2.0 / a0; b.b1 = (high ? -(1.0 + cw) : (1.0 - cw)) / a0; b.b2 = b.b0;
+            b.a1 = -2.0 * cw / a0; b.a2 = (1.0 - al) / a0; b.z1 = b.z2 = 0.0;
+        };
+        make (hp, 1000.0, true); make (lp, 4000.0, false);
+    }
+    double tick (double x) { return lp.tick (hp.tick (x)); }
+};
+// La veu principal (la que no s'ha de tapar): la cantada i la parlada
+inline bool isVoice (const std::string& key) { return key == "vox" || key == "speech"; }
+
 class MixFit
 {
 public:
@@ -178,11 +204,18 @@ public:
     static constexpr double kBlockSec = 0.2;            // un bloc (una estimació)
     static constexpr int kKeep = 15;                    // les últimes estimacions de cada canal (la mediana)
     static constexpr double kFloorDb = -70.0;           // (LUFS del bloc) per sota, el canal no hi dona res
+    static constexpr int kVoiceKeep = 25;               // les últimes estimacions de la veu dins la banda (5 s cantant)
+    static constexpr int kSeg = 256;                    // (mostres) el pic de l'entrada d'una veu, a trossos
 
     // Un canal: el so d'abans del fader (R nullptr: mono), quantes mostres després arriba al main (delay; -1: no se
-    // sap) i el fader d'ara (dB; NaN: en mute o tancat, no se'n treu el camí)
-    struct Src { int id = 0; const float* L = nullptr; const float* R = nullptr; int delay = -1; double fader = 0.0; };
-    void reset() { ch.clear(); rate = 0.0; t = 0; bN = 0; }
+    // sap) i el fader d'ara (dB; NaN: en mute o tancat, no se'n treu el camí). Si és una veu principal (voice), també
+    // la seva entrada (inL, inR: el que veu la porta) i el llindar de la porta (thr, dBFS): canta quan el pic hi arriba
+    struct Src
+    {
+        int id = 0; const float* L = nullptr; const float* R = nullptr; int delay = -1; double fader = 0.0;
+        bool voice = false; const float* inL = nullptr; const float* inR = nullptr; float thr = -40.0f;
+    };
+    void reset() { ch.clear(); rate = 0.0; t = 0; bN = 0; vEst.clear(); vBlocks = 0; }
     // Oblida el camí d'un canal (l'han canviat: un bus, un envio): es torna a mesurar
     void forget (int id) { if (auto it = ch.find (id); it != ch.end()) it->second.est.clear(); }
     // (un fil) n mostres de cada canal i del main (mL, mR: la seva entrada), totes del mateix moment. Els canals que no
@@ -193,8 +226,9 @@ public:
         {
             reset(); rate = fs;
             blockN = std::max (64, (int) std::lround (kBlockSec * fs));
-            mkL.design (fs); mkR.design (fs);
+            mkL.design (fs); mkR.design (fs); mvL.design (fs); mvR.design (fs);
             bL.assign ((size_t) blockN, 0.0f); bR.assign ((size_t) blockN, 0.0f);
+            vbL.assign ((size_t) blockN, 0.0f); vbR.assign ((size_t) blockN, 0.0f);
         }
         for (auto it = ch.begin(); it != ch.end();)
             it = std::none_of (src.begin(), src.end(), [&] (const Src& x) { return x.id == it->first; }) ? ch.erase (it) : std::next (it);
@@ -207,9 +241,18 @@ public:
                 c.kL.design (fs); c.kR.design (fs);
                 c.hL.assign ((size_t) kHist, 0.0f);
                 c.hR.assign (x.R != nullptr ? (size_t) kHist : 0, 0.0f);
-                c.since = t; c.stereo = x.R != nullptr; c.est.clear();
+                c.since = t; c.stereo = x.R != nullptr; c.est.clear(); c.voice = false;
             }
-            c.delay = x.delay; c.fader = x.fader;
+            if (x.voice != c.voice)                     // (una veu: el seu so a 1-4 kHz i el pic de l'entrada, des d'ara)
+            {
+                c.voice = x.voice;
+                c.vL.assign (x.voice ? (size_t) kHist : 0, 0.0f);
+                c.vR.assign (x.voice && c.stereo ? (size_t) kHist : 0, 0.0f);
+                c.pk.assign (x.voice ? (size_t) (kHist / kSeg) : 0, 0.0f);
+                c.bpL.design (fs); c.bpR.design (fs);
+                c.vSince = t; c.seg = ~(uint64_t) 0;
+            }
+            c.delay = x.delay; c.fader = x.fader; c.thr = x.thr;
         }
         for (int o = 0; o < n; o += kSub)
         {
@@ -220,14 +263,25 @@ public:
                 for (int i = 0; i < m; ++i)
                 {
                     const size_t k = (size_t) ((t + (uint64_t) i) & (uint64_t) (kHist - 1));
-                    c.hL[k] = (float) c.kL.tick (x.L[o + i]);
-                    if (c.stereo) c.hR[k] = (float) c.kR.tick (x.R[o + i]);
+                    const double l = c.kL.tick (x.L[o + i]);
+                    c.hL[k] = (float) l;
+                    double r = 0.0;
+                    if (c.stereo) c.hR[k] = (float) (r = c.kR.tick (x.R[o + i]));
+                    if (! c.voice) continue;
+                    c.vL[k] = (float) c.bpL.tick (l);
+                    if (c.stereo) c.vR[k] = (float) c.bpR.tick (r);
+                    const uint64_t sg = (t + (uint64_t) i) / (uint64_t) kSeg;
+                    float& p = c.pk[(size_t) (sg % (uint64_t) c.pk.size())];
+                    if (sg != c.seg) { c.seg = sg; p = 0.0f; }
+                    if (x.inL != nullptr) p = std::max (p, std::abs (x.inL[o + i]));
+                    if (x.inR != nullptr) p = std::max (p, std::abs (x.inR[o + i]));
                 }
             }
             for (int i = 0; i < m; ++i)
             {
-                bL[(size_t) bN] = (float) mkL.tick (mL[o + i]);
-                bR[(size_t) bN] = (float) mkR.tick (mR[o + i]);
+                const double l = mkL.tick (mL[o + i]), r = mkR.tick (mR[o + i]);
+                bL[(size_t) bN] = (float) l; bR[(size_t) bN] = (float) r;
+                vbL[(size_t) bN] = (float) mvL.tick (l); vbR[(size_t) bN] = (float) mvR.tick (r);
                 ++t;
                 if (++bN == blockN) { block (t, (uint64_t) (m - i - 1)); bN = 0; }
             }
@@ -244,6 +298,21 @@ public:
         std::nth_element (v.begin(), v.begin() + (long) (v.size() / 2), v.end());
         p.db = v[v.size() / 2]; p.n = (int) v.size();
         return p;
+    }
+
+    // La veu dins la banda: quants dB està la veu principal per sobre de la resta del main a 1-4 kHz, mentre canta (la
+    // mediana de les últimes estimacions; NaN: encara no), de quantes, i quants blocs se n'han fet des del principi (si
+    // n'hi ha de nous, ha cantat)
+    struct Voice { double db = std::nan (""); int n = 0; uint64_t blocks = 0; };
+    Voice voice() const
+    {
+        Voice v;
+        v.blocks = vBlocks; v.n = (int) vEst.size();
+        if (vEst.empty()) return v;
+        std::vector<float> x (vEst.begin(), vEst.end());
+        std::nth_element (x.begin(), x.begin() + (long) (x.size() / 2), x.end());
+        v.db = x[x.size() / 2];
+        return v;
     }
 
     // (les proves) Resol G a = c (G simètrica, n x n): Cholesky amb un pèl de cresta (els canals gairebé iguals). false: no
@@ -280,6 +349,11 @@ private:
         int delay = -1;
         double fader = 0.0;
         std::deque<float> est;                          // les últimes estimacions del camí (dB)
+        bool voice = false;                             // una veu principal: el seu so a 1-4 kHz (vL, vR, des de vSince)
+        BandPass bpL, bpR;                              // i el pic de l'entrada a trossos de kSeg (pk; seg, el d'ara)
+        std::vector<float> vL, vR, pk;
+        uint64_t vSince = 0, seg = 0;
+        float thr = -40.0f;
     };
     std::map<int, Ch> ch;
     double rate = 0.0;
@@ -287,8 +361,12 @@ private:
     uint64_t t = 0;                                     // les mostres del main que s'han donat
     KFilter mkL, mkR;
     std::vector<float> bL, bR;                          // el bloc del main (ponderat K)
-    std::vector<float> rows;                            // (block) el so de cada canal, alineat
+    BandPass mvL, mvR;
+    std::vector<float> vbL, vbR;                        // i a 1-4 kHz
+    std::vector<float> rows, vsum;                      // (block) el so de cada canal, alineat; la veu al main
     std::vector<double> G, c, a;
+    std::deque<float> vEst;                             // les últimes estimacions de la veu dins la banda (dB)
+    uint64_t vBlocks = 0;
 
     static double dot (const float* x, const float* y, int n)
     {
@@ -330,7 +408,7 @@ private:
         if (rs.empty()) return;
         const int n = (int) rs.size();
         std::vector<double> gain2 ((size_t) n, 0.0);    // la suma dels dos costats: el guany al quadrat de cada canal
-        std::vector<double> eSide ((size_t) n * 2, 0.0);
+        std::vector<double> eSide ((size_t) n * 2, 0.0), aSide ((size_t) n * 2, 0.0);
         for (int side = 0; side < 2; ++side)
         {
             const float* m = side == 0 ? bL.data() : bR.data();
@@ -352,6 +430,7 @@ private:
             {
                 gain2[(size_t) i] += a[(size_t) i] * a[(size_t) i] * (side == 0 ? rs[(size_t) i].eL : rs[(size_t) i].eR);
                 eSide[(size_t) (2 * i + side)] = side == 0 ? rs[(size_t) i].eL : rs[(size_t) i].eR;
+                aSide[(size_t) (2 * i + side)] = a[(size_t) i];
             }
         }
         const double floorE = std::pow (10.0, (kFloorDb + 0.691) / 10.0) * blockN;
@@ -365,6 +444,39 @@ private:
             cc.est.push_back ((float) std::clamp (db, -150.0, 40.0));
             if ((int) cc.est.size() > kKeep) cc.est.pop_front();
         }
+        // la veu dins la banda: les veus que canten en aquest bloc (amb el guany que s'ha trobat), a 1-4 kHz, contra la
+        // resta del main (el que no és d'elles)
+        std::vector<int> vs;
+        for (int i = 0; i < n; ++i)
+        {
+            const Ch& cc = *rs[(size_t) i].c;
+            const uint64_t d = (uint64_t) cc.delay;
+            if (! cc.voice || std::isnan (cc.fader) || start - d < cc.vSince) continue;
+            float p = 0.0f;
+            for (uint64_t sg = (start - d) / (uint64_t) kSeg; sg <= (end - 1 - d) / (uint64_t) kSeg; ++sg) p = std::max (p, cc.pk[(size_t) (sg % (uint64_t) cc.pk.size())]);
+            if (p > 0.0f && 20.0 * std::log10 (p) >= cc.thr) vs.push_back (i);
+        }
+        if (vs.empty()) return;
+        double ev = 0.0, er = 0.0;
+        vsum.resize ((size_t) blockN);
+        for (int side = 0; side < 2; ++side)
+        {
+            std::fill (vsum.begin(), vsum.end(), 0.0f);
+            for (int i : vs)
+            {
+                const Ch& cc = *rs[(size_t) i].c;
+                const auto& h = side == 1 && cc.stereo ? cc.vR : cc.vL;
+                const float g = (float) aSide[(size_t) (2 * i + side)];
+                const uint64_t from = start - (uint64_t) cc.delay;
+                for (int k = 0; k < blockN; ++k) vsum[(size_t) k] += g * h[(size_t) ((from + (uint64_t) k) & (uint64_t) (kHist - 1))];
+            }
+            const float* m = side == 0 ? vbL.data() : vbR.data();
+            for (int k = 0; k < blockN; ++k) { const double v = vsum[(size_t) k], r = m[k] - v; ev += v * v; er += r * r; }
+        }
+        if (ev <= 1e-20) return;
+        vEst.push_back ((float) std::clamp (10.0 * std::log10 (ev / std::max (er, 1e-20)), -60.0, 60.0));
+        if ((int) vEst.size() > kVoiceKeep) vEst.pop_front();
+        ++vBlocks;
     }
 };
 

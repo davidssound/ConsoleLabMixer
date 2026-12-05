@@ -1739,6 +1739,10 @@ public:
             autoBtn[k].onClick = [this, k] { if (cur() >= 0) { ses.autoAdjust (cur(), kAutoMod[k]); autoShown = -1; } };
             addChildComponent (autoBtn[k]);
         }
+        // AUTOAJUST DEL CANAL: tot, per etapes i per ordre (el TRIM; després el GATE, el LO CUT, l'EQ i el COMP)
+        autoAllBtn.setButtonText (U ("AUTOAJUST DEL CANAL"));
+        autoAllBtn.onClick = [this] { if (cur() >= 0) { ses.autoAdjust (cur(), Session::AutoAll); autoShown = -1; } };
+        addChildComponent (autoAllBtn);
         title.setFont (font (16.0f, true));
         addAndMakeVisible (title);
         nameEd.setTextToShowWhenEmpty (U ("nom del canal"), dimText);
@@ -1959,6 +1963,7 @@ public:
             autoBtn[k + 1].setBounds (h.removeFromRight (78));
         }
         autoBtn[0].setBounds (boxIn.reduced (6, 3).removeFromTop (20).removeFromRight (78));
+        autoAllBtn.setBounds (boxIn.reduced (10, 10).removeFromBottom (30));           // (a baix d'ENTRADA: comença pel TRIM)
         layoutContent();
     }
 
@@ -2475,6 +2480,7 @@ private:
         for (auto* c : std::initializer_list<juce::Component*> { &title, &nameEd, &delBtn, &moveBtn[0], &moveBtn[1], &copyStripBtn, &pasteStripBtn, &colourBtn, &strongBtn, &safeBtn }) c->setVisible (id >= 0);
         for (int k = 0; k < 3; ++k) { copyBtn[k]->setVisible (id >= 0); pasteBtn[k]->setVisible (id >= 0); }
         for (auto& b : autoBtn) b.setVisible (id >= 0 && ses.model.kind (id) == Kind::Channel);
+        autoAllBtn.setVisible (id >= 0 && ses.model.kind (id) == Kind::Channel);
         autoShown = -1; litPath = "-";
         if (id >= 0)
         {
@@ -3013,8 +3019,9 @@ private:
     std::unique_ptr<IconButton> copyBtn[3], pasteBtn[3];
     // AUTOAJUST: 0 ENTRADA (el TRIM), 1 GATE, 2 EQ, 3 DINÀMICA
     static constexpr int kAutoMod[4] = { Session::AutoTrim, Session::AutoGate, Session::AutoEq, Session::AutoComp };
-    juce::TextButton autoBtn[4];
+    juce::TextButton autoBtn[4], autoAllBtn;
     int autoShown = -1;                              // (el que ensenyen els botons: canal, mòduls, segons i missatge)
+    int allOn = -1;                                  // (el canal on s'està posant un AUTOAJUST DEL CANAL)
     juce::String autoSeen;
     std::string litPath = "-";                       // (el potenciòmetre encès: el que mou un AUTOAJUST; "-": cal tornar-ho a mirar)
     void tickAuto()
@@ -3054,6 +3061,25 @@ private:
                                    : U ("Aquest motor no pot escoltar (cal un Mac amb macOS 12 o més).");
             if (on) tip << U ("\nEscoltant: ") << secs << U (" s de so de ") << need << ".";
             if (moving) tip << U ("\nS'hi està posant: cada paràmetre es mou fins al seu valor (el que s'encén). Prémer-lo: acabar ja.");
+            if (msg.isNotEmpty()) tip << U ("\nL'últim autoajust d'aquest canal: ") << msg;
+            b.setTooltip (tip);
+        }
+        // el del canal sencer: escoltant (l'etapa: el TRIM o la resta), posant-s'hi o res
+        {
+            const bool all = (mods & Session::AutoLc) != 0, moving = glide != 0 && (all || allOn == id);
+            if (all) allOn = id; else if (! moving) allOn = -1;
+            auto& b = autoAllBtn;
+            b.setButtonText (moving ? U ("AJUSTANT EL CANAL")
+                             : all ? U ("● ") + ((mods & Session::AutoTrim) ? U ("TRIM") : U ("GATE · EQ · COMP")) + "  " + juce::String (secs) + "/" + juce::String (need) + " s"
+                                   : U ("AUTOAJUST DEL CANAL"));
+            b.setColour (juce::TextButton::buttonColourId, moving ? MKnob::litColour() : all ? juce::Colour (0xffd23a32) : m32ui::panel.brighter (0.12f));
+            b.setColour (juce::TextButton::textColourOffId, moving ? juce::Colours::black : m32ui::text);
+            b.setEnabled (can || all || moving);
+            juce::String tip = can ? U ("AUTOAJUST DEL CANAL: tot el canal, per etapes i per ordre. Primer el TRIM (el motor escolta ") + juce::String (need)
+                                         + U (" s i porta els pics al NIVELL); després, amb el TRIM nou, torna a escoltar i posa el GATE, el LO CUT "
+                                              "(el de l'instrument), l'EQ de partida i el COMP (amb el seu GAIN). Feu sonar el canal com sonarà. Es pot "
+                                              "desfer; tornar-lo a prémer abans, el cancel·la (mentre s'hi posa, l'acaba ja).")
+                                   : U ("Aquest motor no pot escoltar (cal un Mac amb macOS 12 o més).");
             if (msg.isNotEmpty()) tip << U ("\nL'últim autoajust d'aquest canal: ") << msg;
             b.setTooltip (tip);
         }
@@ -3746,9 +3772,9 @@ void openRecordDialog (Session& s)
 // mixer/Recon.h). Dues finestres, amb el mateix que s'ha sentit:
 //   Reconeix les entrades: el nom (es pot editar) i el color de la família.
 //   Processa i mescla: el LO CUT, el GATE, l'EQ de partida (talls on sobra, realços suaus; substitueix la que hi ha), el
-//   TRIM que porta els pics dels moments forts al NIVELL, el COMP amb el GAIN que en deixa sortir els pics com hi
-//   entren, i el FADER de la mescla (cada instrument al seu volum respecte de la veu; el més alt, a 0 dB). MESCLA
-//   SENCERA: tot, a tots els canals que sonen (si no se sap què és, les receptes genèriques).
+//   TRIM que porta els pics dels moments forts al NIVELL i el COMP amb el GAIN que en deixa sortir els pics com hi
+//   entren. Els faders, no: els porta la MESCLA AUTO. PROCESSA-HO TOT: tot, a tots els canals que sonen (si no se sap
+//   què és, les receptes genèriques).
 // El que es marca s'aplica al xou (es pot desfer). Escolten mentre n'hi ha alguna d'oberta.
 juce::String eqText (const std::vector<mixer::pq::Band>& eq)
 {
@@ -3766,16 +3792,16 @@ juce::String eqText (const std::vector<mixer::pq::Band>& eq)
 // La taula de la mescla de partida (Recon.h, mixTarget): on va cada instrument respecte de la veu principal, en dB (el
 // volum que se sent, ponderat K; més amunt, més prioritat a la mescla). Surt d'un perfil (els de fàbrica: Rock, Jazz,
 // Xerrada...; o un de desat amb DESA COM A...) i s'hi pot tocar. Tot es desa al control (val per a tots els xous;
-// Session::mixTargets, useMixProfile) i Processa i mescla ho fa servir de seguida. Doble clic a una barra: la del perfil;
+// Session::mixTargets, useMixProfile) i la MESCLA AUTO ho fa servir de seguida. Doble clic a una barra: la del perfil;
 // TORNA AL PERFIL: totes. Les files, de més prioritat a menys (en obrir-lo i en canviar de perfil; movent-les, no).
 class MixPrioPanel : public juce::Component
 {
 public:
     explicit MixPrioPanel (Session& s) : ses (s)
     {
-        help.setText (U ("On va cada instrument a la mescla de partida respecte de la veu principal (dB del volum que se sent, "
-                         "ponderat K): més amunt, més prioritat. Processa i mescla posa els faders perquè hi quedin, i el que "
-                         "n'ha de pujar més, a 0 dB. El perfil també tria l'estil de l'EQ i del LO CUT de partida. Tria un perfil i "
+        help.setText (U ("On va cada instrument a la mescla respecte de la veu principal (dB del volum que se sent, "
+                         "ponderat K): més amunt, més prioritat. La MESCLA AUTO hi porta els faders, a poc a poc. El perfil també "
+                         "tria l'estil de l'EQ i del LO CUT de partida (Processa i mescla, els AUTOAJUST). Tria un perfil i "
                          "retoca'l; DESA COM A... en fa un de teu (amb l'EQ del perfil d'on surt). Valen per a tots els xous."),
                       juce::dontSendNotification);
         help.setFont (font (11.0f));
@@ -4074,6 +4100,7 @@ class InstrumentBox : public juce::ComboBox
 public:
     std::string current;                               // l'instrument d'ara (surt marcat)
     bool fixed = false;                                // triat a mà (si no, surt marcat "Com ho sent")
+    bool byName = false;                               // el que diu el nom del canal (també surt marcat)
     bool canType = false;
     std::function<void (const std::string&)> onPick;
     std::function<void (const juce::String&)> onText;
@@ -4085,7 +4112,7 @@ public:
     void showPopup() override
     {
         juce::PopupMenu m;
-        m.addItem (1, U ("Com ho sent (el classificador)"), true, ! fixed);
+        m.addItem (1, byName ? U ("Com ho sent (el classificador, no pel nom)") : U ("Com ho sent (el classificador)"), true, ! fixed && ! byName);
         m.addSeparator();
         const auto& all = mixer::recon::sources();
         for (auto f : mixer::recon::kFamilies)
@@ -4095,7 +4122,7 @@ public:
             for (size_t k = 0; k < all.size(); ++k)
                 if (all[k].fam == f)
                 {
-                    const bool on = fixed && current == all[k].key;
+                    const bool on = (fixed || byName) && current == all[k].key;
                     sub.addItem (100 + (int) k, U (all[k].label), true, on);
                     here |= on;
                 }
@@ -4122,9 +4149,9 @@ class ReconPanel : public juce::Component, private juce::Timer
 {
 public:
     enum Mode { Names, Process };
-    // les opcions de cada finestra (Names: NOM, COLOR; Process: LO CUT, GATE, EQ, TRIM, COMP, FADER)
+    // les opcions de cada finestra (Names: NOM, COLOR; Process: LO CUT, GATE, EQ, TRIM, COMP)
     enum { OptName = 0, OptColour };
-    enum { OptLc = 0, OptGate, OptEq, OptTrim, OptComp, OptFader };
+    enum { OptLc = 0, OptGate, OptEq, OptTrim, OptComp };
 
     ReconPanel (Session& s, Mode m) : ses (s), mode (m)
     {
@@ -4137,10 +4164,9 @@ public:
                              "mescla i els AUTO. Escriu el nom..., un nom vostre.")
                         : U ("El motor escolta l'entrada de tots els canals (feu sonar la banda com sonarà). Per a cada canal: el "
                              "LO CUT, el GATE (entre la sang i els cops), l'EQ de partida (talls on sobra i realços suaus), el TRIM "
-                             "(els pics al NIVELL), el COMP (el GAIN en deixa sortir els pics com hi entren) i el FADER de la "
-                             "mescla: cada instrument al seu volum (l'RMS dels últims 60 s o de tota l'escolta) respecte de la veu, "
-                             "el més alt a 0 dB. Si no se sap què és, "
-                             "receptes genèriques. MESCLA SENCERA: tot, a tots els canals que sonen."),
+                             "(els pics al NIVELL) i el COMP (el GAIN en deixa sortir els pics com hi entren). Si no se sap què és, "
+                             "receptes genèriques. Els faders els porta la MESCLA AUTO (a dalt de la finestra principal). "
+                             "PROCESSA-HO TOT: tot, a tots els canals que sonen."),
                       juce::dontSendNotification);
         help.setFont (font (11.0f));
         help.setColour (juce::Label::textColourId, dimText);
@@ -4159,7 +4185,7 @@ public:
             target.onChange = [this] { ses.settings->setValue ("reconPeak", target.getSelectedId() - 100); refresh(); };
             addAndMakeVisible (target);
             prio.setButtonText (U ("PRIORITATS..."));                       // (refresh hi posa el perfil)
-            prio.setTooltip (U ("On va cada instrument a la mescla respecte de la veu (la taula dels FADERS): es pot canviar"));
+            prio.setTooltip (U ("El perfil: l'estil de l'EQ i del LO CUT de partida, i on va cada instrument respecte de la veu a la MESCLA AUTO"));
             prio.onClick = [this] { openMixPrioDialog (ses); };
             addAndMakeVisible (prio);
         }
@@ -4181,9 +4207,9 @@ public:
         addAndMakeVisible (applyTitle);
         static const char* nameKeys[] = { "reconName", "reconColour" };
         static const char* nameLabels[] = { "NOM", "COLOR" };
-        static const char* procKeys[] = { "reconLc", "reconGate", "reconEq", "reconTrim", "reconComp", "reconFader" };
-        static const char* procLabels[] = { "LO CUT", "GATE", "EQ", "TRIM", "COMP", "FADER" };
-        nOpts = mode == Names ? 2 : 6;
+        static const char* procKeys[] = { "reconLc", "reconGate", "reconEq", "reconTrim", "reconComp" };
+        static const char* procLabels[] = { "LO CUT", "GATE", "EQ", "TRIM", "COMP" };
+        nOpts = mode == Names ? 2 : 5;
         keys = mode == Names ? nameKeys : procKeys;
         for (int k = 0; k < nOpts; ++k)
         {
@@ -4197,19 +4223,11 @@ public:
         addAndMakeVisible (apply);
         if (mode == Process)
         {
-            whole.setButtonText (U ("MESCLA SENCERA"));
+            whole.setButtonText (U ("PROCESSA-HO TOT"));
             whole.setColour (juce::TextButton::buttonColourId, wingAccent.withAlpha (0.85f));
-            whole.setTooltip (U ("Tot (LO CUT, GATE, EQ, TRIM, COMP i FADER) a tots els canals que sonen. Es pot desfer."));
+            whole.setTooltip (U ("Tot (LO CUT, GATE, EQ, TRIM i COMP) a tots els canals que sonen. Es pot desfer."));
             whole.onClick = [this] { wholeMix(); };
             addAndMakeVisible (whole);
-            mixWin.addItem (U ("amb els últims 60 s"), 1);
-            mixWin.addItem (U ("amb tota l'escolta"), 2);
-            mixWin.setSelectedId (ses.settings->getBoolValue ("reconMixAll", false) ? 2 : 1, juce::dontSendNotification);
-            mixWin.setTooltip (U ("El volum de cada canal per als FADERS: la mitjana RMS (ponderada K) dels moments en què sona fort, "
-                                  "dels últims 60 s o de tota l'escolta (com a molt, els últims 5 minuts). Si es toca el TRIM o la fase "
-                                  "d'un canal, el seu torna a començar."));
-            mixWin.onChange = [this] { ses.settings->setValue ("reconMixAll", mixWin.getSelectedId() == 2); refresh(); };
-            addAndMakeVisible (mixWin);
         }
         close.setButtonText (U ("TANCA"));
         close.onClick = [this] { if (auto* dw = findParentComponentOfClass<juce::DialogWindow>()) dw->exitModalState (0); };
@@ -4242,8 +4260,7 @@ public:
         g.drawText (U ("LO CUT"), h.removeFromLeft (Row::kLc), juce::Justification::centredLeft);
         g.drawText (U ("GATE"), h.removeFromLeft (Row::kGate), juce::Justification::centredLeft);
         g.drawText (U ("EQ DE PARTIDA"), h.removeFromLeft (Row::kEq), juce::Justification::centredLeft);
-        g.drawText (U ("TRIM · COMP · GAIN"), h.removeFromLeft (Row::kComp), juce::Justification::centredLeft);
-        g.drawText (U ("FADER"), h, juce::Justification::centredLeft);
+        g.drawText (U ("TRIM · COMP · GAIN"), h, juce::Justification::centredLeft);
     }
     void resized() override
     {
@@ -4269,7 +4286,6 @@ public:
         if (mode == Process) { bottom.removeFromRight (8); whole.setBounds (bottom.removeFromRight (150).reduced (0, 2)); }
         applyTitle.setBounds (bottom.removeFromLeft (52));
         for (int k = 0; k < nOpts; ++k) opt[k].setBounds (bottom.removeFromLeft (opt[k].getButtonText().length() > 3 ? 84 : 62));
-        if (mode == Process) mixWin.setBounds (bottom.removeFromLeft (std::min (bottom.getWidth(), 165)).reduced (0, 3));
         a.removeFromBottom (4);
         note.setBounds (a.removeFromBottom (18));
         a.removeFromBottom (4);
@@ -4277,7 +4293,7 @@ public:
         view.setBounds (a);
         layoutRows();
     }
-    static juce::Point<int> idealSize (Mode m) { return m == Names ? juce::Point<int> (740, 620) : juce::Point<int> (1175, 600); }
+    static juce::Point<int> idealSize (Mode m) { return m == Names ? juce::Point<int> (740, 620) : juce::Point<int> (1060, 600); }
 
 private:
     // Una fila: un canal
@@ -4285,25 +4301,31 @@ private:
     {
         static constexpr int kH = 30, kCheck = 28, kChan = 130;
         static constexpr int kHeard = 210, kName = 170;                                  // (Names)
-        static constexpr int kInst = 165, kLc = 60, kGate = 112, kEq = 140, kComp = 270; // (Process; i el FADER)
+        static constexpr int kInst = 165, kLc = 60, kGate = 112, kEq = 140;              // (Process; i el TRIM i el COMP)
         Mode mode = Names;
         int id = 0;
         Session::Heard heard;
         juce::ToggleButton check;
         InstrumentBox name;                            // Names: el nom (desplegable o escrit); Process: l'instrument
         bool checkTouched = false, nameTouched = false;
-        // l'instrument que s'acaba de triar, fins que el motor ho diu (si no hi ha motor que reconegui, es queda aquí)
+        // l'instrument que s'acaba de triar, fins que el motor ho diu (si no hi ha motor que reconegui, es queda aquí; "?":
+        // com ho sent, encara que el nom del canal digui un instrument)
         bool hasPending = false;
         std::string pending;
-        std::string key() const { return hasPending ? pending : heard.key; }
-        bool fixed() const { return hasPending ? ! pending.empty() : heard.fixed(); }
+        // l'instrument: a Reconeix les entrades, el que sent (per proposar el nom); a Processa i mescla, amb el que es
+        // processa (el triat, el que diu el nom del canal o el que sent)
+        std::string key() const
+        {
+            if (hasPending) return pending == "?" ? heard.heardKey : pending;
+            return mode == Names ? heard.heardKey : heard.key;
+        }
+        bool fixed() const { return hasPending ? ! pending.empty() && pending != "?" : heard.fixed(); }
+        bool byName() const { return ! hasPending && mode == Process && heard.byName(); }
         const mixer::recon::Source* src = nullptr;
         int lcHz = 0;                                  // el LO CUT de partida (el de l'estil: el motor; si no, aquí)
         juce::String chan, input;
         mixer::recon::CompApply comp;                  // el que posaria el COMP (amb el NIVELL i el TRIM d'ara)
         float gateThr = 0.0f;                          // el llindar del GATE (amb el TRIM que s'hi posa)
-        bool hasFader = false;
-        double fader = 0.0, faderNow = 0.0;            // el fader de la mescla, i el d'ara
 
         Row()
         {
@@ -4344,12 +4366,12 @@ private:
                 g.setColour (text); g.setFont (font (12.0f));
                 g.drawText (U (src->label), hd.removeFromLeft (122), juce::Justification::centredLeft, true);
                 g.setColour (fixed() ? wingAccent : dimText); g.setFont (font (11.0f, fixed()));
-                g.drawText (fixed() ? U ("triat") : juce::String (heard.conf) + " %", hd.removeFromLeft (40), juce::Justification::centredLeft);
+                g.drawText (fixed() ? U ("triat") : juce::String (heard.heardConf) + " %", hd.removeFromLeft (40), juce::Justification::centredLeft);
             }
             else
             {
                 g.setColour (dimText); g.setFont (font (11.0f));
-                g.drawText (heard.secs <= 0 ? U ("— no sona") : heard.key.empty() && ! heard.top.empty() ? U ("no ho sé") : U ("escoltant..."),
+                g.drawText (heard.secs <= 0 ? U ("— no sona") : heard.heardKey.empty() && ! heard.top.empty() ? U ("no ho sé") : U ("escoltant..."),
                             hd.removeFromLeft (162), juce::Justification::centredLeft);
             }
             auto bar = hd.reduced (2, 9).toFloat();
@@ -4365,7 +4387,7 @@ private:
             g.setColour (text); g.setFont (font (11.0f));
             g.drawText (U (mixer::recon::familyLabel (src->fam)), cl, juce::Justification::centredLeft, true);
         }
-        // l'instrument, el LO CUT, el GATE, l'EQ, el TRIM i el COMP, i el FADER
+        // l'instrument, el LO CUT, el GATE, l'EQ, el TRIM i el COMP
         void paintProcess (juce::Graphics& g, juce::Rectangle<int> r)
         {
             auto in = r.removeFromLeft (kInst).reduced (0, 2);
@@ -4393,8 +4415,7 @@ private:
             }
             // l'EQ de partida: la corba (20 Hz - 20 kHz, ±8 dB)
             auto ea = r.removeFromLeft (kEq).reduced (0, 3).withTrimmedRight (8).toFloat();
-            auto ca = r.removeFromLeft (kComp).reduced (0, 2);
-            auto fa = r.reduced (0, 2);
+            auto ca = r.reduced (0, 2);
             if (heard.comp.ok)
             {
                 juce::AttributedString t;
@@ -4407,15 +4428,6 @@ private:
                 juce::Graphics::ScopedSaveState keep (g);
                 g.reduceClipRegion (ca.withTrimmedRight (6));
                 t.draw (g, ca.toFloat());
-            }
-            if (hasFader)
-            {
-                juce::AttributedString t;
-                t.append (juce::String (fader, 1) + " dB", font (12.0f, true), text);
-                t.append (U ("  (ara ") + juce::String (faderNow, 1) + ")", font (10.0f), dimText);
-                t.setJustification (juce::Justification::centredLeft);
-                t.setWordWrap (juce::AttributedString::none);
-                t.draw (g, fa.toFloat());
             }
             g.setColour (m32ui::graphBg); g.fillRoundedRectangle (ea, 3.0f);
             g.setColour (m32ui::grid); g.drawHorizontalLine ((int) ea.getCentreY(), ea.getX(), ea.getRight());
@@ -4460,12 +4472,13 @@ private:
         return r.heard.secs > 0 && (r.heard.comp.ok || r.heard.gate.ok || ! r.heard.eq.empty());
     }
     // S'ha triat un instrument al desplegable: el motor el dona per bo (a les dues finestres i als AUTO); el nom torna a
-    // seguir l'instrument
+    // seguir l'instrument. Com ho sent, en un canal que l'instrument el diu el nom: "?" (el classificador, no el nom)
     void pick (Row& r, const std::string& key)
     {
-        r.hasPending = true; r.pending = key;
+        const std::string k = key.empty() && r.heard.byName() ? std::string ("?") : key;
+        r.hasPending = true; r.pending = k;
         r.nameTouched = false;
-        ses.setInstrument (r.id, key);
+        ses.setInstrument (r.id, k);
         refresh();
     }
     void refresh()
@@ -4497,10 +4510,12 @@ private:
         for (auto& r : rows)
         {
             r->heard = ses.heard (r->id);
-            if (r->hasPending && (r->pending.empty() ? ! r->heard.fixed() : r->heard.fixed() && r->heard.key == r->pending)) r->hasPending = false;
+            if (r->hasPending && (r->pending.empty() ? ! r->heard.fixed()
+                                  : r->pending == "?" ? ! r->heard.fixed() && ! r->heard.byName()
+                                  : r->heard.fixed() && r->heard.key == r->pending)) r->hasPending = false;
             r->src = mixer::recon::source (r->key());
             r->lcHz = ! r->hasPending && r->heard.lc > 0 ? r->heard.lc : mixer::recon::lcFor (r->key(), style);
-            r->name.current = r->key(); r->name.fixed = r->fixed();
+            r->name.current = r->key(); r->name.fixed = r->fixed(); r->name.byName = r->byName();
             r->name.settle();
             names.push_back (r->src != nullptr ? r->src->name : "");
             r->chan = S (ses.model.name (r->id));
@@ -4528,8 +4543,17 @@ private:
             if (! r.checkTouched || ! has) r.check.setToggleState (has, juce::dontSendNotification);
             marked += has && r.check.getToggleState() ? 1 : 0;
             juce::String tip;
+            auto label = [] (const std::string& k) { const auto* x = mixer::recon::source (k); return x != nullptr ? U (x->label) : juce::String(); };
             if (r.fixed()) tip << U ("L'instrument s'ha triat a mà (al desplegable, Com ho sent ho torna a deixar al classificador).");
-            if (! r.heard.top.empty()) tip << (tip.isEmpty() ? "" : "\n") << U ("El classificador: ") << S (r.heard.top) << (r.heard.why == "espectre" ? U ("  ·  la peça de la bateria, per l'espectre") : juce::String());
+            else if (r.byName())
+            {
+                tip << U ("L'instrument, pel nom del canal (") << S (ses.model.name (r.id)) << U ("): no canvia mentre escolta. Al desplegable se'n pot triar "
+                                                                                                 "un altre, o Com ho sent (el classificador).");
+                if (r.heard.heardKey != r.heard.key && label (r.heard.heardKey).isNotEmpty()) tip << U (" El classificador hi sent: ") << label (r.heard.heardKey) << ".";
+            }
+            else if (mode == Names && r.heard.byName() && r.heard.heardKey != r.heard.key && label (r.heard.key).isNotEmpty())
+                tip << U ("El nom del canal diu ") << label (r.heard.key) << U ("; hi sent ") << (label (r.heard.heardKey).isNotEmpty() ? label (r.heard.heardKey) : U ("no se sap què")) << ".";
+            if (! r.heard.top.empty()) tip << (tip.isEmpty() ? "" : "\n") << U ("El classificador: ") << S (r.heard.top) << ((mode == Names ? r.heard.heardWhy : r.heard.why) == "espectre" ? U ("  ·  la peça de la bateria, per l'espectre") : juce::String());
             r.comp = {};
             r.gateThr = r.heard.gate.thr;
             if (mode == Process && has)
@@ -4565,33 +4589,8 @@ private:
             }
             r.setTooltip (tip);
         }
-        // la mescla: els faders dels que es marquen (el volum que tindran, ponderat K, i on ha d'anar cada instrument)
-        if (mode == Process)
-        {
-            const auto custom = ses.mixTargets();                          // (les prioritats: Prioritats de la mescla)
+        if (mode == Process)                                               // (el perfil: l'estil de l'EQ i la MESCLA AUTO)
             prio.setButtonText (U ("PRIORITATS: ") + S (ses.mixProfileName()) + (ses.mixProfileTouched() ? U (" *") : juce::String()));
-            std::vector<std::pair<double, double>> lt;
-            std::vector<Row*> who;
-            for (auto& r : rows)
-            {
-                r->hasFader = false;
-                r->faderNow = ses.model.getNum (r->id, "fdr", 0);
-                if (! usable (*r) || ! r->check.getToggleState() || ! r->heard.comp.ok) continue;
-                lt.push_back ({ mixer::recon::mixLevel (r->heard.comp, r->heard.kw, r->comp.trimAdd, on (OptLc) || on (OptEq), on (OptComp), mixAll()),
-                                mixer::recon::mixTarget (r->heard.key, custom) });
-                who.push_back (r.get());
-            }
-            const auto f = mixer::recon::mixFaders (lt);
-            for (size_t k = 0; k < who.size(); ++k)
-            {
-                Row& r = *who[k];
-                r.hasFader = true; r.fader = f[k];
-                r.setTooltip (r.getTooltip() + "\n" + U ("FADER: ") + juce::String (r.fader, 1) + U (" dB (ara ") + juce::String (r.faderNow, 1)
-                              + U ("): el volum que tindrà (la mitjana RMS dels moments forts ") + (mixAll() ? U ("de tota l'escolta") : U ("dels últims 60 s"))
-                              + U ("), ponderat K, a ") + juce::String (lt[k].second, 1)
-                              + U (" dB de la veu (PRIORITATS...); el canal que n'ha de pujar més, a 0 dB. Compten els canals marcats."));
-            }
-        }
         for (auto& r : rows) r->repaint();
         const bool listen = ses.listening();
         const int sec = ses.listenSecs();
@@ -4618,7 +4617,7 @@ private:
             whole.setEnabled (sounding > 0);
         }
     }
-    // MESCLA SENCERA: totes les opcions i tots els canals que sonen
+    // PROCESSA-HO TOT: totes les opcions i tots els canals que sonen
     void wholeMix()
     {
         for (int k = 0; k < nOpts; ++k) { opt[k].setToggleState (true, juce::dontSendNotification); ses.settings->setValue (keys[k], true); }
@@ -4674,7 +4673,6 @@ private:
                     m.setFlagAlone (id, "dyn/auto", false);
                     m.setFlagAlone (id, "dyn/on", true);
                 }
-                if (on (OptFader) && r->hasFader) m.setNumAlone (id, "fdr", r->fader);
             }
             r->checkTouched = true;
             r->check.setToggleState (false, juce::dontSendNotification);      // (fet: no es torna a aplicar sense voler)
@@ -4696,8 +4694,6 @@ private:
     juce::ToggleButton opt[6];
     juce::Label targetTitle;
     juce::ComboBox target;
-    juce::ComboBox mixWin;                                // (Process) el volum per als FADERS: els últims 60 s o tota l'escolta
-    bool mixAll() const { return mode == Process && mixWin.getSelectedId() == 2; }
     int targetDb() const { return mode == Process ? target.getSelectedId() - 100 : juce::jlimit (-24, -6, ses.settings->getIntValue ("reconPeak", -12)); }
     juce::Viewport view;
     juce::Component list;
@@ -4796,29 +4792,54 @@ public:
                            "cada canal (amb el pan, els envios, els busos i el que hi facin). Un fader que toqueu es queda on el "
                            "deixeu, i el retoc es guarda (surt sota el fader); el fader d'un bus o un envio, també. Un canal sona quan "
                            "la seva porta obriria (el llindar de la porta, encara que sigui apagada): poseu-lo per sobre de la sang. "
-                           "No toca els canals en mute, tancats, que no sonen o que no arriben al main (A×). Clic: ") + (on ? U ("l'apaga") : U ("l'engega"))
+                           "No toca els canals en mute, tancats, que no sonen o que no arriben al main (A×). I mentre la veu canta, "
+                           "mira que la banda no la tapi (a 1-4 kHz, on s'entén la lletra): si cal, baixa la banda (la veu no la puja: "
+                           "l'acoblament). Clic: ") + (on ? U ("l'apaga") : U ("l'engega"))
                            + U (". Clic dret: les opcions.");
         if (on)
         {
             tip << "\n" << c.mixing << U (" canals es mesclen, ") << c.waiting << U (" no sonen prou, ") << c.closed << U (" en mute o tancats.");
             if (c.away > 0) tip << "\n" << c.away << U (" no arriben al main.");
+            tip << "\n" << voiceText();
             if (c.generic > 0) tip << "\n" << c.generic << U (" sense instrument (genèric): Canal → Reconeix les entrades...");
         }
         setTooltip (tip);
     }
 private:
+    // Com va la veu dins la banda (el que diu el motor)
+    juce::String voiceText() const
+    {
+        const double vm = ses.autoMixVoiceMargin(), vb = ses.autoMixVoiceDb(), dk = ses.autoMixDuck();
+        auto db = [] (double x) { return (x >= 0.0 ? "+" : "") + juce::String (x, 1) + " dB"; };
+        if (std::isnan (vm)) return U ("La veu dins la banda: no es mira.");
+        juce::String t = std::isnan (vb) ? U ("La veu dins la banda: encara no ha cantat prou (ha d'estar ") + db (vm) + U (" per sobre a 1-4 kHz).")
+                                         : U ("La veu, ") + db (vb) + U (" per sobre de la banda a 1-4 kHz (ha d'estar ") + db (vm) + ").";
+        if (dk <= -0.05) t << U (" La banda, ") << juce::String (dk, 1) << " dB.";
+        return t;
+    }
     void menu()
     {
-        juce::PopupMenu m, spd, stp, rng;
+        juce::PopupMenu m, spd, stp, rng, voc;
         const double sp = ses.autoMixSpeed(), st = ses.autoMixStepSecs(), rg = ses.autoMixRange();
         for (int v : { 10, 20, 40, 60 }) spd.addItem (U ("1 dB cada ") + juce::String (v) + " s", true, std::abs (sp - v) < 0.5, [this, v] { set ("autoMixSecsPerDb", v); });
         for (int v : { 3, 5 }) stp.addItem (U ("Cada ") + juce::String (v) + " s", true, std::abs (st - v) < 0.5, [this, v] { set ("autoMixStep", v); });
         for (int v : { 3, 6, 10 }) rng.addItem (U ("±") + juce::String (v) + " dB", true, std::abs (rg - v) < 0.5, [this, v] { set ("autoMixRange", v); });
+        {
+            const auto vs = ses.autoMixVoiceSetting();
+            const double pv = ses.autoMixVoiceProfile();
+            voc.addItem (U ("Segons el perfil (") + (std::isnan (pv) ? U ("no es mira") : (pv >= 0 ? "+" : "") + juce::String (pv, 0) + " dB") + ")", true, vs.isEmpty(),
+                         [this] { setText ("autoMixVoice", {}); });
+            for (int v : { 0, 3, 6, 10 })
+                voc.addItem ((v > 0 ? "+" : "") + juce::String (v) + " dB", true, vs.isNotEmpty() && vs != "off" && std::abs (vs.getDoubleValue() - v) < 0.5,
+                             [this, v] { setText ("autoMixVoice", juce::String (v)); });
+            voc.addItem (U ("No ho miris"), true, vs == "off", [this] { setText ("autoMixVoice", "off"); });
+        }
         m.addItem (ses.autoMixOn() ? U ("Apaga-la") : U ("Engega-la"), [this] { ses.setAutoMix (! ses.autoMixOn()); tick(); });
         m.addSeparator();
         m.addSubMenu (U ("Velocitat (com a molt)"), spd);
         m.addSubMenu (U ("Els canvis"), stp);
         m.addSubMenu (U ("Marge (on era el fader)"), rng);
+        m.addSubMenu (U ("La veu per sobre de la banda (1-4 kHz)"), voc);
         m.addItem (U ("Oblida els retocs a mà"), ses.autoMixOn(), false, [this] { ses.autoMixForget(); });
         m.addItem (U ("Prioritats de la mescla..."), [this] { openMixPrioDialog (ses); });
         if (ses.autoMixOn())
@@ -4828,6 +4849,7 @@ private:
             m.addItem (juce::String (c.mixing) + U (" es mesclen · ") + juce::String (c.waiting) + U (" no sonen prou · ") + juce::String (c.closed) + U (" en mute o tancats")
                            + (c.away > 0 ? U (" · ") + juce::String (c.away) + U (" no arriben al main") : juce::String()), false, false, [] {});
             if (c.generic > 0) m.addItem (juce::String (c.generic) + U (" sense instrument (genèric): Canal → Reconeix les entrades..."), false, false, [] {});
+            m.addItem (voiceText(), false, false, [] {});
         }
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this));
     }
@@ -4835,6 +4857,12 @@ private:
     {
         ses.settings->setValue (key, v);
         if (ses.autoMixOn() && ses.autoMixMine()) ses.setAutoMix (true);             // (si l'hem engegada nosaltres, ja)
+        tick();
+    }
+    void setText (const char* key, const juce::String& v)
+    {
+        ses.settings->setValue (key, v);
+        if (ses.autoMixOn() && ses.autoMixMine()) ses.setAutoMix (true);
         tick();
     }
     Session& ses;
@@ -6404,6 +6432,8 @@ private:
                 r.id = chans[k]; r.guess.key = keys[k]; r.guess.conf = confs[k]; r.secs = secs[k]; r.peakDb = secs[k] > 0 ? -18.0f - 2.0f * (float) k : -120.0f;
                 r.guess.why = k == 0 || (k >= 5 && k <= 6) ? "espectre" : k == 1 ? "snare_drum" : k == 2 ? "triat" : "";
                 if (k == 1) r.top = { { "percussion", 0.86f }, { "drum", 0.83f }, { "snare_drum", 0.82f }, { "drum_kit", 0.69f }, { "bass_drum", 0.64f } };
+                r.sense = r.guess;                                         // (el que se sent; el Kick, a més, pel nom del canal)
+                if (k == 0) r.guess.why = "nom";
                 // l'EQ de partida (la del multipista del concert: Recon.h, eqFor)
                 auto bell = [] (double f, double g, double q) { mixer::pq::Band b; b.f = f; b.g = g; b.q = q; return b; };
                 auto shelf = [] (double f, double g) { mixer::pq::Band b; b.shape = mixer::pq::HighShelf; b.f = f; b.g = g; return b; };
@@ -6438,6 +6468,7 @@ private:
             }
             lm.motor.listening = true;
             lm.motor.listenStarted = juce::Time::getCurrentTime() - juce::RelativeTime::seconds (42);
+            lm.motor.eqStyle = s.eqStyle();                                // (l'estil d'aquest control: el motor no ho torna a fer amb el que ha sentit de debò)
             lm.sync();
             {   // (totes dues obertes: la que es tanca primer no para d'escoltar)
                 ReconPanel names (s, ReconPanel::Names), proc (s, ReconPanel::Process);

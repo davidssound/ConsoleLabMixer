@@ -133,6 +133,11 @@ xarxa (vegeu "Motor i controls").
   planes i van cap al seu guany, d'una en una, i se'n tria la banda); el COMP (THR, RATIO, KNEE, ATTACK, RELEASE i,
   l'últim, el GAIN). Mentre es mou, tornar-lo a prémer l'acaba ja; si toqueu el paràmetre que s'està movent, mana el
   vostre. Tot plegat és un sol pas de desfer.
+  **AUTOAJUST DEL CANAL** (a baix de la caixa ENTRADA): **tot el canal, per etapes i per ordre**. Primer el TRIM (6 s
+  escoltant: el botó diu ● TRIM i els segons); amb el TRIM nou torna a escoltar (● GATE · EQ · COMP) i posa, un darrere
+  l'altre, el GATE, el **LO CUT** (el de l'instrument i l'estil; si no se sap què és, el que hi ha), l'EQ de partida
+  (calculada amb aquest LO CUT) i el COMP amb el seu GAIN. Mentre s'hi posa, AJUSTANT EL CANAL; tornar-lo a prémer
+  abans el cancel·la (mentre s'hi posa, l'acaba ja). Els botons de cada mòdul s'hi encenen a mesura que hi passa.
 - **Copiar i enganxar GATE, EQ i COMP:** a la pàgina CANAL, les icones de dalt a la dreta de cada caixa. Copiar desa
   tota la secció (el model, l'ON i els valors) al porta-retalls del Mac (serveix entre xous); enganxar la posa a
   aquest canal, a tots els canals, a tots els busos, a totes les tires o a una de concreta (si és a més d'una, ho
@@ -326,15 +331,24 @@ xarxa (vegeu "Motor i controls").
   color el segueixen. L'instrument triat el sap el motor: val també per a Processa i mescla (el seu desplegable
   INSTRUMENT és el mateix) i per als AUTO de la pàgina CANAL, fins que es canvia (**Com ho sent** el torna al
   classificador) o s'obre un altre xou. **Escriu el nom...** hi posa un nom vostre (CAIXA DALT). **APLICA** posa als
-  canals marcats el NOM i el COLOR. La bateria, el classificador només sap que és bateria: quina peça és ho
+  canals marcats el NOM i el COLOR. **Un canal que ja té nom d'instrument** (BOMBO, CAIXA, VEU 2, GTR ACÚS..., posat
+  aquí o a mà) **ja no canvia d'instrument**: Processa i mescla, els AUTO i la MESCLA AUTO fan servir el que diu el nom,
+  encara que el classificador, escoltant més, en digui un altre (el desplegable INSTRUMENT el surt marcat; al ratolí,
+  «pel nom del canal» i què hi sent el classificador). Un de triat al desplegable hi mana; **Com ho sent** el torna al
+  classificador encara que el nom digui un instrument. Aquí, a QUÈ SENT, surt sempre el que sent (i el NOM proposat, el
+  seu): si un canal es diu BOMBO però hi sent una veu, es veu (al ratolí: «el nom del canal diu Bombo; hi sent...»).
+  Un nom que no diu cap instrument (CH 3) deixa decidir el classificador. La bateria, el classificador només sap que és bateria: quina peça és ho
   diu l'espectre, comparant els canals entre ells (el bombo, el que té més greus; el charles, més aguts; la caixa, la
   que s'assembla més a una caixa; aeris i toms, pels aguts). Amb tota la banda tocant, cada micro sent els altres: només
   compten els moments en què el canal sona fort. Provat amb el multipista d'un concert (17 canals, a mig concert): en 3
   minuts, n'encerta 13-15. Amb el ratolí sobre una fila, què n'ha dit el classificador. El que sent no passa mai pel so:
   s'escolta al costat, i la latència no hi compta.
 - **Processa i mescla** (Canal → Processa i mescla..., una altra finestra, amb el mateix que s'ha sentit): per a cada
-  canal que sona, el so i la mescla de partida. Si no se sap què és, receptes genèriques (sense LO CUT).
-  - **LO CUT** de l'instrument (veu 100 Hz, guitarra 90, charles 250, bombo 30...).
+  canal que sona, el so de partida (els faders, no: els porta la **MESCLA AUTO**). Si no se sap què és, receptes
+  genèriques (sense LO CUT).
+  - **LO CUT** de l'instrument, una mica agressiu (en directe, el greu que no és de l'instrument és sang i retorn): el de
+    la recepta un terç d'octava amunt (veu 125 Hz, caixa 100, guitarra elèctrica 115, charles 320...), menys al
+    **bombo, als baixos i als timbals**, que viuen del greu (bombo 30, baix 30, contrabaix 35).
   - **GATE** de la WING, amb el llindar entre la sang (el que sent el micro quan el seu instrument calla) i els cops;
     porta per al bombo, la caixa i els toms, expansor per a la resta.
   - **EQ de partida** (la columna EQ, amb la corba; amb el ratolí a sobre, les bandes): una recepta per instrument amb
@@ -358,16 +372,10 @@ xarxa (vegeu "Motor i controls").
     entren** (també torna el que hi treuen el LO CUT i l'EQ; aquí, amb una estimació de l'EQ: ±1,5 dB; els AUTOAJUST,
     amb el so filtrat de debò). Si el TRIM (-24..+24 dB) no hi arriba, la fila ho diu en vermell (el que falta: cal
     tocar el previ). Sense el TRIM marcat a APLICA, el llindar es calcula amb el TRIM d'ara.
-  - **FADER** de la mescla: cada instrument al seu volum respecte de la veu principal (el que se sent: l'RMS dels
-    moments forts amb la ponderació K dels loudness meters, a la sortida de la tira, amb el TRIM, l'EQ i el COMP que
-    s'hi posen): veu 0, bombo -4, caixa i baix -5, piano i saxo -6, guitarres -6/-7, teclats -7/-8, toms -8, aeris -10,
-    charles -14, públic -18; si no se sap què és, -10. El canal que n'ha de pujar més queda a 0 dB i cap per sobre (hi
-    queda marge). Compten els canals marcats. Un punt de partida: després, a l'orella. L'instrument el diu el
-    reconeixement (quina línia de la taula li toca); el volum, el que s'ha mesurat. Al costat de FADER, **amb els
-    últims 60 s** o **amb tota l'escolta** (la mitjana de tot el que ha sonat; com a molt, els últims 5 minuts): si
-    durant l'escolta toquen diversos temes, tota l'escolta n'agafa la mitjana. Si es toca el TRIM o la fase d'un canal,
-    el seu torna a començar.
-  - **PRIORITATS...** (també Canal → Prioritats de la mescla...): aquesta taula, per canviar-la. Surt d'un **PERFIL**:
+  - **PRIORITATS...** (també Canal → Prioritats de la mescla...): el perfil, que tria l'estil de l'EQ i del LO CUT de
+    partida, i la taula de la MESCLA AUTO: on va cada instrument respecte de la veu principal (el que se sent: l'RMS dels
+    moments forts amb la ponderació K dels loudness meters): veu 0, bombo -4, caixa i baix -5, piano i saxo -6,
+    guitarres -6/-7, teclats -7/-8, toms -8, aeris -10, charles -14, públic -18; si no se sap què és, -10. Surt d'un **PERFIL**:
     els de fàbrica són Per defecte (pop-rock), Rock, Pop, Metal, Jazz, Big band, Acústic / cantautor, Folk /
     tradicional, Funk / soul, Llatí (salsa, cúmbia), Reggae, Electrònica, Clàssica (cor i orquestra), Gospel, Orquestra
     de ball (festa major), Teatre / musical, Xerrada / conferència i Missa / celebració (cadascun diu què fa: al Jazz, la
@@ -378,7 +386,8 @@ xarxa (vegeu "Motor i controls").
     barra: la del perfil; **TORNA AL PERFIL**: totes. **DESA COM A...**
     desa la taula d'ara com un perfil teu, amb nom (surten a part, a "Els meus"; un de fàbrica no es pot sobreescriure);
     **ESBORRA**, un dels teus. Canviar de perfil amb retocs sense desar ho pregunta abans. Es desa al control (val per a
-    tots els xous) i Processa i mescla ho fa servir de seguida: el botó diu quin perfil (amb *, si està retocat).
+    tots els xous) i la MESCLA AUTO i Processa i mescla el fan servir de seguida: el botó diu quin perfil (amb *, si està
+    retocat).
 - **MESCLA AUTO** (el botó verd de dalt de la finestra principal, al costat de GRAVA): mentre és engegada, el motor va
   movent els faders dels canals a poc a poc perquè cada instrument quedi al seu volum respecte de la veu (la taula de
   PRIORITATS d'aquest control). La referència (el volum de la mescla) la pren els **primers 30 s** sense canviar-lo (uns
@@ -397,6 +406,16 @@ xarxa (vegeu "Motor i controls").
   és voler menys bateria, i la mescla automàtica no la torna a pujar. (El processat d'un bus, l'EQ o el compressor,
   sí que el segueix, com el del canal.) El que mesura és el canal: la caixa que també entra pels ambients es mescla
   amb el canal de la caixa al seu lloc, però al main se sent una mica més forta.
+  **Que la banda no tapi la veu:** cada instrument pot estar al seu lloc respecte de la veu i, amb molts, la suma de la
+  banda tapar-la. Mentre la veu principal canta (VEU, o la paraula; quan la seva porta obriria), mira al main quanta
+  part és la veu i quanta la resta a **1-4 kHz** (on s'entén la lletra). Si la veu queda menys del marge per sobre, **baixa
+  tota la banda** a poc a poc (a la mateixa velocitat, com a molt 6 dB); **la veu no la puja mai** (l'acoblament). Quan
+  la veu en té de sobres, la banda torna a pujar; mentre la veu calla, es queda com està. Comença passats els 30 s de la
+  referència. El marge és del perfil de les PRIORITATS (per defecte +3 dB; Rock +2, Pop +4, Metal +1, Electrònica +1,
+  Acústic +5, Orquestra de ball +5, Missa +6, Teatre +7, Xerrada +12; la Clàssica no ho mira: hi manen el cor i
+  l'orquestra) o el que trieu (clic dret: **La veu per sobre de la banda**: el del perfil, 0, 3, 6, 10 dB o no ho
+  miris). Són xifres de partida, sense mesurar: s'han d'ajustar a l'orella. El clic dret i el text d'ajuda del botó diuen com
+  va (la veu, +2,4 dB per sobre de la banda; la banda, -1,8 dB).
   Els canvis són petits i progressius: **cada 3 s** (o 5), **com a molt 1 dB cada 20 s** (o 10, 40, 60), res si hi
   falta menys de mig dB, i cap fader a més de **±6 dB** (o 3, 10) d'on era quan es va engegar (o d'on l'heu deixat): un
   canal que no sona com toca no s'apuja sense fi. **Un fader que toqueu es queda on el deixeu** (para la correcció que
@@ -404,16 +423,17 @@ xarxa (vegeu "Motor i controls").
   surt sota el fader (+2.0, -4.5), i després el canal es mou mantenint-lo (si aquell instrument sona 3 dB més fort, el
   baixa 3 dB des d'on l'heu deixat). Així la mescla es va posant al gust de qui mescla. No toca els canals en mute,
   tancats (-60 dB o menys) ni els que no han sonat una quarta part dels últims 20 s. L'instrument de
-  cada canal: el reconegut o triat a Reconeix les entrades o, si no, el nom de la tira (BOMBO, TOM 2, GTR ACÚS...); si
-  no se sap, el genèric. Els seus moviments no fan passos de desfer. Engegada, el botó diu quants canals es mesclen, i
+  cada canal: el triat a Reconeix les entrades; si no, el nom de la tira (BOMBO, TOM 2, GTR ACÚS...); si no, el
+  reconegut; si no se sap, el genèric. Els seus moviments no fan passos de desfer. Engegada, el botó diu quants canals es mesclen, i
   sota el fader de cada un surt una **A** verda (amb ▲ o ▼ si l'està movent) i, a la dreta, el retoc a mà. Clic dret: la velocitat, cada quan, el
   marge, **Oblida els retocs a mà**, les prioritats i com va (quants es mesclen, quants no sonen prou, quants no
   arriben al main, quants no se sap què són). La velocitat, el pas i el marge es desen al control; obrir un xou l'apaga.
 
-  **APLICA** posa als canals marcats el que es vulgui (LO CUT, GATE, EQ, TRIM, COMP i FADER: substitueixen l'EQ i els
-  models del GATE i del COMP que hi hagi). **MESCLA SENCERA**: tot, a tots els canals que sonen. Es pot desfer. Si es
+  **APLICA** posa als canals marcats el que es vulgui (LO CUT, GATE, EQ, TRIM i COMP: substitueixen l'EQ i els
+  models del GATE i del COMP que hi hagi). **PROCESSA-HO TOT**: tot, a tots els canals que sonen. Es pot desfer. Si es
   canvia el TRIM d'un canal (o l'entrada), el motor torna a començar a escoltar-lo (i en llença els primers 0,3 s, que
-  encara podrien ser d'abans). El mateix, canal per canal i mòdul per mòdul: els botons AUTOAJUST. Les dues finestres
+  encara podrien ser d'abans). El mateix, canal per canal (AUTOAJUST DEL CANAL) i mòdul per mòdul: els botons
+  AUTOAJUST. Les dues finestres
   escolten mentre n'hi ha alguna d'oberta; tancar l'última para d'escoltar.
 - **Desfer i refer:** Edita → Desfés (⌘Z) i Refés (⇧⌘Z). Desfà qualsevol canvi del xou (valors, tires, envios,
   inserts, ordre, colors...), fins a 200 passos, també cridar una escena. Moure un fader o girar un potenciòmetre
@@ -881,15 +901,20 @@ El plugin LTC no es copia sol a la carpeta de VST3.
   el retoc es guarda (cantant 3 dB més fort, va cap a 3 dB per sota d'on l'han deixada); el bombo en mute, no es toca;
   apagada, ja no s'escolta. I un xou amb un bus BATERIA a -6: el BOMBO (tan fort com la VEU, però pel bus) puja 1 dB i
   la veu en baixa 1 (4 dB per sota al main); un CLICK que no va al main no es toca; el bus 3 dB avall: el bombo es
-  queda on era i el canvi és un retoc.
+  queda on era i el canvi és un retoc. I la veu tapada: la VEU i quatre instruments (GTR 1, GTR 2, TECLAT, CAIXA, entre
+  1,25 i 3 kHz) al seu lloc de la taula; la veu, uns 0,6 dB per sobre a 1-4 kHz; amb el marge a +3, passats els 30 s la
+  banda baixa uns 2 dB i la veu queda entre +2 i +4 (la veu no es mou); la veu calla, la banda es queda; sense mirar-ho,
+  torna on era.
 - `"Console Lab Mixer Motor" --recon-test`: reconèixer què entra, pel motor i el classificador d'Apple: veu (la fa
-  `say`), un charles i una guitarra acústica (Apple Loops, si hi són) i un canal en silenci; i la proposta (nom, color,
+  `say`), un charles i una guitarra acústica (Apple Loops, si hi són) i un canal en silenci; l'instrument triat a mà i
+  Com ho sent; el nom del canal mana (el de la veu, anomenat BOMBO, és un bombo amb el LO CUT del bombo, i el que s'hi
+  sent continua sent la veu; "?", com se sent; CH 1, el classificador); i la proposta (nom, color,
   LO CUT, EQ, TRIM i COMP de partida), i després el mateix so amb tot això aplicat: els pics, a l'entrada (després del
   TRIM) al NIVELL (-12 dBFS) i a la sortida del compressor iguals (±1,5 dB: l'estimació de l'EQ); la mescla (amb els
-  faders proposats, el volum ponderat K de cada instrument respecte del que li toca: tots a ±1,5 dB); i els quatre
-  AUTOAJUST d'un canal amb la
-  veu: el TRIM als 6 s (i a poc a poc: més de 10 passos en 0,7 s), la resta 6 s després i per ordre (TRIM, GATE, EQ,
-  COMP), i al final els pics al NIVELL i iguals a la sortida; cancel·lar; i prémer-lo mentre s'hi posa (s'acaba ja; el
+  faders proposats, el volum ponderat K de cada instrument respecte del que li toca: tots a ±1,5 dB); i l'AUTOAJUST
+  DEL CANAL d'un canal amb la
+  veu: el TRIM als 6 s (i a poc a poc: més de 10 passos en 0,7 s), la resta 6 s després i per ordre (TRIM, GATE,
+  LO CUT de la veu, EQ, COMP), i al final els pics al NIVELL i iguals a la sortida; cancel·lar; i prémer-lo mentre s'hi posa (s'acaba ja; el
   paràmetre que algú ha tocat es queda com l'ha deixat). "Iguals a la sortida": bloc a bloc (0,25 s), la mediana del
   que canvia el pic de cada moment fort (el 95è percentil de la sortida no ho diu bé: els cops ràpids que el compressor
   no agafa hi sobresurten). Les regles (sense el classificador) són a `mixer_tests`.

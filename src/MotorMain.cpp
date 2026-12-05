@@ -695,6 +695,52 @@ private:
         check (near (tf (1), kick0, 0.01) && near (tk.path, -9.0, 0.1) && near (tk.offset, off0 + (kick0 - want0) - 3.0, 0.1) && tk.state == 1,
                U ("el bus de la bateria 3 dB avall: el bombo es queda on era (") + juce::String (tf (1), 2) + U ("; el camí, ") + juce::String (tk.path, 2)
                    + U (", i el retoc, ") + juce::String (tk.offset, 1) + ")");
+
+        // La veu dins la banda: la VEU i quatre instruments (dues guitarres, un teclat i la caixa), tots entre 1,25 i 3 kHz,
+        // al seu lloc de la taula: la suma de la banda tapa la veu (a 1-4 kHz, la veu a uns 0 dB de la resta). Amb el marge
+        // a +3 (i 1 dB cada 5 s), passats els 30 s de la referència la banda baixa fins que la veu en té prou; la veu no es
+        // mou. Quan la veu calla, la banda es queda; sense mirar-ho, la banda torna on era
+        Session u (true);
+        u.model.newScene (5);
+        std::vector<int> uc;
+        for (int id : u.model.stripIds()) if (u.model.kind (id) == Kind::Channel) uc.push_back (id);
+        const char* un[5] = { "VEU", "GTR 1", "GTR 2", "TECLAT", "CAIXA" };
+        for (int k = 0; k < 5; ++k) u.model.setText (uc[(size_t) k], "name", un[k]);
+        u.resetHistory();
+        u.setAutoMix (true, 5.0, 3.0, 6.0, "", 3.0);
+        float uamp[5] = { 0.05f, 0.05f, 0.05f, 0.05f, 0.05f };
+        const double uhz[5] = { 2000.0, 1500.0, 2500.0, 3000.0, 1250.0 };
+        std::vector<float> uin[5];
+        for (auto& x : uin) x.assign (256, 0.0f);
+        const float* uins[5] = { uin[0].data(), uin[1].data(), uin[2].data(), uin[3].data(), uin[4].data() };
+        int64_t upos = 0;
+        auto uf = [&] (int k) { return u.model.getNum (uc[(size_t) k], "fdr", 0); };
+        auto urun = [&] (double secs)
+        {
+            for (size_t b = 0; b < (size_t) (secs * 48000) / 256; ++b, upos += 256)
+            {
+                for (int k = 0; k < 5; ++k)
+                    for (size_t i = 0; i < 256; ++i) uin[k][i] = uamp[k] * (float) std::sin (2.0 * 3.14159265358979 * uhz[k] * (double) (upos + (int64_t) i) / 48000.0);
+                u.engine.process (uins, 5, outs, 2, 256);
+                if (b % 20 == 0) { u.pumpAutoMix(); u.publishIfChanged(); }
+            }
+        };
+        urun (29.0);
+        const double voice0 = uf (0), gtr0 = uf (1), before = u.autoVoiceDb;
+        check (u.autoDuck == 0.0 && before < 1.5, U ("mentre es pren la referència (30 s): la banda, al seu lloc de la taula, tapa la veu (la veu, ")
+                                                     + juce::String (before, 1) + U (" dB per sobre a 1-4 kHz); encara no es toca"));
+        urun (62.0);
+        check (u.autoDuck <= -1.0 && u.autoVoiceDb >= 2.0 && u.autoVoiceDb <= 4.5 && near (uf (0), voice0, 0.5) && uf (1) < gtr0 - 0.8,
+               U ("la banda baixa ") + juce::String (u.autoDuck, 1) + U (" dB (la guitarra, de ") + juce::String (gtr0, 1) + U (" a ") + juce::String (uf (1), 1)
+                   + U (") i la veu queda ") + juce::String (u.autoVoiceDb, 1) + U (" dB per sobre (el marge, +3); la veu no es mou (")
+                   + juce::String (voice0, 1) + U (" -> ") + juce::String (uf (0), 1) + ")");
+        const double duck = u.autoDuck;
+        uamp[0] = 0.0f;
+        urun (20.0);
+        check (u.autoDuck == duck, U ("la veu calla: la banda es queda com està (") + juce::String (u.autoDuck, 1) + " dB)");
+        u.setAutoMix (true, 5.0, 3.0, 6.0, "");
+        check (u.autoDuck == 0.0 && u.autoMixOn, U ("sense mirar la veu: la banda torna on era"));
+
         std::printf (fails == 0 ? "TOT CORRECTE\n" : "%d FALLADES\n", fails);
         return fails == 0;
     }
@@ -797,6 +843,25 @@ private:
             s.fixInstrument (ch[3], {}); s.fixInstrument (ch[0], {});
             check (what (ch[3]).guess.key.empty() && (what (ch[0]).guess.key == "speech" || what (ch[0]).guess.key == "vox"),
                    U ("Com ho sent: tornen a ser el que se sent"));
+            // el nom del canal mana (ja s'ha buscat): el canal de la veu, anomenat BOMBO, és un bombo (why "nom", amb el LO
+            // CUT del bombo), encara que s'hi senti la veu (sense); "?", com se sent; i amb un nom que no diu res, el que se sent
+            {
+                auto isVoice = [] (const std::string& k) { return k == "speech" || k == "vox"; };
+                s.model.setText (ch[0], "name", "BOMBO");
+                s.refreshNames();
+                const auto a = what (ch[0]);
+                const bool named = a.guess.key == "kick" && a.guess.why == "nom" && isVoice (a.sense.key) && (int) a.lc == mixer::recon::lcFor ("kick", "")
+                                   && s.instrumentKey (ch[0]) == "kick";
+                s.fixInstrument (ch[0], "?");
+                const auto b = what (ch[0]);
+                s.fixInstrument (ch[0], {});
+                const bool back = what (ch[0]).guess.why == "nom";
+                s.model.setText (ch[0], "name", "CH 1");
+                s.refreshNames();
+                check (named && isVoice (b.guess.key) && b.guess.why != "nom" && back && isVoice (what (ch[0]).guess.key) && what (ch[0]).guess.why != "nom",
+                       U ("el nom del canal mana: BOMBO és un bombo (") + S (a.guess.key) + ", " + S (a.guess.why) + U ("; s'hi sent ") + S (a.sense.key)
+                           + U (") i no canvia; Com ho sent (\"?\"): ") + S (b.guess.key) + U ("; CH 1: el que se sent (") + S (what (ch[0]).guess.key) + ")");
+            }
             // l'estil de l'EQ (el perfil del control): el LO CUT i l'EQ de partida, els seus (la guitarra acústica del pop, a 110 Hz)
             {
                 const auto before = what (ch[2]).eq.size();
@@ -809,15 +874,15 @@ private:
                     same &= (int) r.lc == mixer::recon::lcFor (r.guess.key, "Pop");
                     t << "  " << S (r.guess.key) << " " << juce::String ((int) r.lc) << " Hz";
                 }
-                check (same && (what (ch[2]).guess.key != "agtr" || ((int) what (ch[2]).lc == 110 && ! what (ch[2]).eq.empty())),
-                       U ("l'estil Pop: el LO CUT de partida, el seu:") + t + U (" (abans, ") + juce::String ((int) before) + U (" bandes a la guitarra; ara ")
+                check (same && (what (ch[2]).guess.key != "agtr" || ((int) what (ch[2]).lc == 140 && ! what (ch[2]).eq.empty())),
+                       U ("l'estil Pop: el LO CUT de partida, el seu (la guitarra acústica, 110 Hz, un terç d'octava amunt: 140):") + t + U (" (abans, ") + juce::String ((int) before) + U (" bandes a la guitarra; ara ")
                            + juce::String ((int) what (ch[2]).eq.size()) + ")");
                 s.setEqStyle ({});
             }
             // el nom, el color i el LO CUT que se'n proposen (el que aplica la finestra del control)
             const auto* v = mixer::recon::source (what (ch[0]).guess.key);
-            check (v != nullptr && std::string (v->name) == "VEU" && mixer::recon::familyColour (v->fam) == std::string ("4FB3E8") && v->lc == 100,
-                   U ("la proposta per a la veu: VEU, cel, LO CUT 100 Hz"));
+            check (v != nullptr && std::string (v->name) == "VEU" && mixer::recon::familyColour (v->fam) == std::string ("4FB3E8") && mixer::recon::lcFor (v->key) == 125,
+                   U ("la proposta per a la veu: VEU, cel, LO CUT 125 Hz"));
             // l'EQ de partida de cada canal reconegut: alguna banda, cap de més de 8 dB (6 de les receptes, per kEqBite), per
             // sobre del LO CUT
             for (int k = 0; k < 3; ++k)
@@ -829,7 +894,7 @@ private:
                 juce::String t;
                 for (const auto& b : r.eq)
                 {
-                    ok &= std::abs (b.g) <= 8.0 && b.f > x->lc;
+                    ok &= std::abs (b.g) <= 8.0 && b.f > r.lc;
                     t << "  " << juce::String (juce::roundToInt (b.f)) << " Hz " << (b.g > 0 ? "+" : "") << juce::String (b.g, 1);
                 }
                 check (ok, U ("EQ de partida, ") + U (x->label) + ":" + t);
@@ -848,7 +913,7 @@ private:
                 m.setOut (k + 3, id, mixer::TapInput, 0);
                 if (x == nullptr || ! r.comp.ok) continue;
                 const auto a = mixer::recon::compApply (r.comp, target, (float) m.getNum (id, "trim", 0));
-                m.setFlagAlone (id, "lc/on", true); m.setNumAlone (id, "lc/f", x->lc);
+                m.setFlagAlone (id, "lc/on", true); m.setNumAlone (id, "lc/f", r.lc);
                 for (const auto& b : r.eq) m.addEqBand (id, b.shape, b.f, b.g, b.q, b.slope);
                 m.setFlagAlone (id, "eq/on", true);
                 m.setNumAlone (id, "trim", a.trim);
@@ -946,15 +1011,16 @@ private:
                 check (who.size() >= 2 && hi - lo <= 3.0, U ("la mescla: ") + t + U ("· desviació ") + juce::String (hi - lo, 1) + " dB");
             }
         }
-        // Els botons AUTO (pàgina CANAL): els quatre d'un canal amb la veu. Primer el TRIM (6 s), i amb el TRIM nou torna a
-        // escoltar; després el GATE, l'EQ i el COMP alhora. Al final, els pics de l'entrada al NIVELL, i del compressor iguals.
+        // L'AUTOAJUST DEL CANAL (pàgina CANAL) d'un canal amb la veu. Primer el TRIM (6 s), i amb el TRIM nou torna a
+        // escoltar; després el GATE, el LO CUT (el de la veu), l'EQ i el COMP, per ordre. Al final, els pics de l'entrada al
+        // NIVELL, i del compressor iguals.
         {
             Session s (true);
             s.model.newScene (1);
             int ch = -1;
             for (int id : s.model.stripIds()) if (s.model.kind (id) == Kind::Channel) ch = id;
             using S = Session;
-            s.autoAdjust (ch, S::AutoTrim | S::AutoGate | S::AutoEq | S::AutoComp, -12.0f);
+            s.autoAdjust (ch, S::AutoAll, -12.0f);
             check (s.listenActive() && s.engine.listenRing (ch) != nullptr && s.autos.count (ch) == 1, U ("AUTO: escolta el canal"));
             s.model.setOut (0, ch, mixer::TapPre, 0);
             s.model.setOut (1, ch, mixer::TapInput, 0);
@@ -985,12 +1051,15 @@ private:
             auto& m = s.model;
             check (s.autos.empty() && trimAt >= S::kAutoSecs && doneAt >= trimAt + S::kAutoSecs,
                    U ("el TRIM als ") + juce::String (trimAt, 1) + U (" s i la resta als ") + juce::String (doneAt, 1) + U (" s (amb el TRIM nou, ") + juce::String (S::kAutoSecs, 0) + U (" s més)"));
-            check (trimSteps >= 10 && trimEnd - trimAt >= 0.5 && order.joinIntoString (" ") == "trim gate eq dyn",
+            check (trimSteps >= 10 && trimEnd - trimAt >= 0.5 && order.joinIntoString (" ") == "trim gate lc eq dyn",
                    U ("s'hi posa a poc a poc: el TRIM, en ") + juce::String (trimSteps) + U (" passos (") + juce::String (trimEnd - trimAt, 2)
                        + U (" s); els mòduls, per ordre: ") + order.joinIntoString (", "));
+            std::string heardKey;
+            for (const auto& r : s.heard) if (r.id == ch) heardKey = r.guess.key;
             check (m.getFlag (ch, "gate/on") && m.getText (ch, "gate/mdl") == "GATE" && m.getFlag (ch, "eq/on") && m.eqBandCount (ch) > 0
-                       && m.getFlag (ch, "dyn/on") && m.getText (ch, "dyn/mdl") == "COMP",
-                   U ("GATE, EQ i COMP posats: ") + s.autoMsg[ch]);
+                       && m.getFlag (ch, "dyn/on") && m.getText (ch, "dyn/mdl") == "COMP" && m.getFlag (ch, "lc/on")
+                       && mixer::recon::lcFor (heardKey) > 0 && std::abs (m.getNum (ch, "lc/f", 0) - mixer::recon::lcFor (heardKey)) < 0.5,
+                   U ("GATE, LO CUT, EQ i COMP posats: ") + s.autoMsg[ch]);
             // tornar a fer sonar la veu amb tot això: els pics, a l'entrada al NIVELL i a la sortida del compressor iguals (els
             // de cada moment fort: peakChange)
             mixer::recon::Listener aIn;

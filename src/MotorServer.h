@@ -452,10 +452,12 @@ private:
         else if (fn == "viewClose") { sharer.remove (&p, a.str()); closeShared (a.str()); }
         else if (fn == "clearTalls") ses.blockLoad.clearTalls();
         else if (fn == "listen") { if (a.boolean()) ses.startListening(); else ses.stopListening(); }
-        else if (fn == "automix")                 // [ engegada, segons per dB, segons per pas, marge (dB), la taula de prioritats ]
+        else if (fn == "automix")                 // [ engegada, segons per dB, segons per pas, marge (dB), la taula de prioritats, la veu per sobre de la banda (dB; -999: no) ]
         {
             auto n = [&a] (int k, double d) { return k < (int) a.items.size() ? a.items[(size_t) k].number (d) : d; };
-            ses.setAutoMix (n (0, 0) > 0.5, n (1, 20), n (2, 3), n (3, 6), a.items.size() > 4 ? a.items[4].str() : std::string());
+            const double vm = n (5, -999);                                   // (la veu per sobre de la banda; -999: no es mira)
+            ses.setAutoMix (n (0, 0) > 0.5, n (1, 20), n (2, 3), n (3, 6), a.items.size() > 4 ? a.items[4].str() : std::string(),
+                            vm < -100 ? std::nan ("") : vm);
             force = true;
         }
         else if (fn == "automixForget") { ses.autoMixForget(); force = true; }
@@ -662,6 +664,9 @@ private:
             set (o, "k", text (r.guess.key));
             set (o, "c", number (std::round (r.guess.conf * 100.0f)));
             set (o, "why", text (r.guess.why));
+            set (o, "hk", text (r.sense.key));                       // el que se sent (sense el nom del canal)
+            set (o, "hc", number (std::round (r.sense.conf * 100.0f)));
+            set (o, "hw", text (r.sense.why));
             set (o, "lc", number (r.lc));
             set (o, "s", number (std::floor (r.secs)));
             set (o, "db", number (std::round (r.peakDb)));
@@ -727,6 +732,10 @@ private:
         set (amx, "spd", number (ses.autoSecsPerDb));
         set (amx, "step", number (ses.autoStepSecs));
         set (amx, "range", number (ses.autoRange));
+        // la veu dins la banda: el marge que es vol (si es mira), l'última mesura (si n'hi ha) i quant s'ha baixat la banda
+        if (! std::isnan (ses.autoVoiceMargin)) set (amx, "vm", number (ses.autoVoiceMargin));
+        if (! std::isnan (ses.autoVoiceDb)) set (amx, "vb", number (std::round (ses.autoVoiceDb * 10.0) / 10.0));
+        set (amx, "duck", number (std::round (ses.autoDuck * 10.0) / 10.0));
         JValue amc = object();
         for (const auto& [id, c] : ses.autoCh)
         {

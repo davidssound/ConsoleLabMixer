@@ -269,7 +269,11 @@ Mesurat amb el multipista d'un concert (bombo, caixa, charles, dos toms, dos aer
 teclat, dos pianos, flauta i tres veus), a quatre trossos de 3 minuts a mig concert: n'encerta 13-15 de 17; la
 bateria, gairebé sempre (sol fallar el charles quan gairebé no es toca: el micro sent més la caixa).
 `assign (ev, fixed)`: els que s'han triat a mà (el desplegable de la finestra; `Escolta::fix`) ja ho són (why "triat",
-confiança 1, també si no sonen), i la resta es decideix sense ells (la bateria, entre les peces que queden).
+confiança 1, també si no sonen), i la resta es decideix sense ells (la bateria, entre les peces que queden). L'app
+(`src/Escolta.mm`) ho fa dues vegades: amb els triats (`Result::sense`: el que se sent, per a Reconeix les entrades) i,
+a més, amb el que diu el nom de cada canal (`Escolta::setNames`, `keyFromName`; why "nom"; un de triat hi mana, i el
+triat "?" vol dir com se sent): `Result::guess`, amb el qual es fan les propostes (Processa i mescla, els AUTO). Un
+canal anomenat ja no canvia d'instrument mentre se l'escolta.
 
 **L'EQ de partida** (`eqFor`). El `Listener` també fa l'espectre fi: a cada bloc que sona, una FFT de 8192 punts
 (finestra de Hann) a sisens d'octava (58 bandes, de 25 Hz a 20 kHz; `specFreq`), sumada per nivells de dB en dB (així
@@ -289,7 +293,8 @@ que les receptes tal com són; abans, 1 i 2 dB).
 
 **L'estil** (`eqStyles`, `eqStyle`, `recipe (key, perfil)`, `lcFor`): cada perfil de la mescla (`mixProfiles`) té el seu
 so. Per als instruments que hi canvien, la recepta i el LO CUT propis (`StyleRecipe`: lc 0, el de l'instrument;
-moves buit, la recepta de sempre); per a la resta, la de sempre amb els talls per `cut`, els realços per `boost` i
+moves buit, la recepta de sempre; el LO CUT que dona `lcFor`, aquest un terç d'octava amunt, `kLcPush` 1,26, arrodonit a
+5 Hz o, des de 200 Hz, a 10, menys al bombo, als baixos i als timbals, que es queden com són); per a la resta, la de sempre amb els talls per `cut`, els realços per `boost` i
 `air` dB de més a les prestatgeries d'aguts que realcen (Jazz 0,75/0,6; Clàssica 0,6/0,4; Pop i Electrònica, +1 dB
 d'aire). El primer, "Per defecte (pop-rock)", les receptes tal com són; un nom que no és cap perfil, també. El motor
 el sap per `Escolta::setStyle` (el control l'hi diu: `syncEqStyle`, amb el perfil d'ara; un perfil desat al control,
@@ -331,7 +336,8 @@ detector) s'equivocava uns 2 dB; amb la simulació, la prova hi arriba a 0,5 dB.
 l'anàlisi (`Escolta::update`, cada segon: uns 2 ms per canal amb 60 s, i per a la mescla amb tota l'escolta, una simulació més
 de fins a 5 minuts), no al fil de missatges del motor.
 
-**La mescla de partida** (`mixTarget`, `mixLevel`, `mixFaders`; la finestra Processa i mescla): on va cada instrument
+**La mescla de partida** (`mixTarget`, la taula de la MESCLA AUTO; `mixLevel` i `mixFaders`, els faders d'un cop, que la
+finestra Processa i mescla ja no posa: els porta la MESCLA AUTO; es queden per a les proves): on va cada instrument
 respecte de la veu principal, en LU (`mixTarget`: veu 0, bombo -4, caixa i baix -5, guitarres -6/-7, toms -8, aeris
 -10, charles -14, públic -18; si no se sap què és, -10). Es pot canviar (Canal → Prioritats de la mescla...):
 `MixTargets`, només els canviats (la clau; "*", quan no se sap què és), que el control desa com a text
@@ -398,8 +404,8 @@ canal només es mou pels seus canvis (un que sona 3 dB més fort baixa 3 dB, i e
 i res a menys de `deadDb` (0,5). Un canal mogut a mà (`rebase`) no compta per a `k0`, para la correcció que feia i el
 seu retoc passa a ser el que el deixa on és (es guarda: després es mou mantenint-lo). A l'app: es mesclen els canals que no són en mute ni tancats (≤ -60 dB) i han sonat `kMinPlaying` (una
 quarta part) dels últims 20 s; un fader que no és on el va deixar és que l'han mogut (`rebase`, i `home` passa a ser
-aquell); un canal que s'obre torna a començar. L'instrument: el reconegut o triat; si no, `recon::keyFromName` (el nom
-de la tira, sense el número ni majúscules). Els moviments no fan passos de desfer (si no n'hi ha cap a mig fer, la
+aquell); un canal que s'obre torna a començar. L'instrument: el triat; si no, `recon::keyFromName` (el nom de la tira,
+sense el número ni majúscules); si no, el reconegut. Els moviments no fan passos de desfer (si no n'hi ha cap a mig fer, la
 base del desfer passa a ser l'escena amb el moviment).
 
 **`MixFit`:** com és cada canal dins la mescla. L'entrada del main és la suma del so d'abans del fader de cada canal,
@@ -419,12 +425,25 @@ sota de -40 dB (`kAutoAwayDb`): no arriba al main, no es mescla (estat 3). `auto
 el TRIM del main; el processat no); si canvia, `forget`, s'espera que se'n tornin a tenir 3 estimacions sense moure'l i
 llavors `rebase`: el canvi és un retoc (com moure el fader del canal).
 
+**La veu dins la banda (`MixFit::voice`):** els canals que l'app marca com a veu principal (`Src::voice`:
+`automix::isVoice`, vox o speech) guarden, a més, el seu so a 1-4 kHz (`BandPass`: un passa-alt a 1 kHz i un passa-baix
+a 4 kHz, de 2n ordre, Butterworth, després de la ponderació K; el main igual) i el pic de la seva entrada a trossos de
+256 mostres (`Src::inL`, `inR`; amb el mateix retard). A cada bloc, les veus que canten (el pic de l'entrada a la
+finestra arriba al llindar de la porta, `Src::thr`) i no són en mute: la seva suma al main (cada una amb el guany que
+s'ha trobat al bloc, per costat) contra la resta del main (el main menys aquesta suma), a 1-4 kHz: `10·log10 (Ev / Er)`.
+Les últimes 25 (`kVoiceKeep`, 5 s cantant) i la mediana; `blocks`, quants se n'han fet (si n'hi ha de nous, ha cantat).
+A l'app (`autoMixStep`): passats els 30 s de la referència, si la veu ha cantat des de l'últim pas i la mediana és a
+més d'1 dB (`kAutoVoiceDead`) per sota del marge (`autoVoiceMargin`, el control l'envia: `recon::voiceOverBand` del
+perfil o el que s'hi triï), `autoDuck` baixa un pas (el mateix que els faders: `maxMove`), fins a -6 dB (`kAutoMaxDuck`);
+a més d'1 dB per sobre, torna a pujar fins a 0. `autoDuck` se suma al `mixTarget` de tots els canals que no són la veu:
+amb la referència fixada, la banda baixa i la veu no es mou. Sense marge (NaN), 0.
+
 Proves: "Escoltar l'entrada dels canals" (també els de la mescla automàtica: el d'abans del fader, sense el fader ni el
 mute, i l'entrada al costat, amb les mateixes mostres) i "La mescla automàtica" (1 kHz a 0 dBFS, -3,0 LUFS; estèreo,
 +3; el cant i la sang amb la porta per sobre i per sota de la sang; una veu que només sent la banda, no sona; l'entrada
 decideix i el volum és el d'abans del fader; el pas: on van, de 0,15 en 0,15, el marge, el mig dB, els retocs, la
 referència fixada; l'instrument pel nom; MixFit: el camí de cada canal amb retards, sang compartida, un d'estèreo,
-un que no hi arriba i una reverb al main) i "La mescla automàtica dins el main" (el motor: el retard de cada canal fins
+un que no hi arriba i una reverb al main; la veu dins la banda, +3,1 dB, i res mentre no canta; el marge per perfil) i "La mescla automàtica dins el main" (el motor: el retard de cada canal fins
 al main amb un insert de 100 mostres, els anells llegits junts, un canal per un bus a -6 amb el fader a -3: camí -6;
 un que no va al main; els anells es tornen a fer tots alhora). Al motor: `"Console Lab Mixer Motor" --automix-test`.
 
