@@ -377,7 +377,7 @@ public:
     int recBits() const { return (int) statusNum ("rec", "bits", 24); }
     void setRecFolder (const juce::File& f) { call ("recFolder", mixer::sync::text (f.getFullPathName().toStdString())); }
     void setRecBits (int b) { call ("recBits", mixer::sync::number (b)); }
-    // Reconèixer què entra (Canal → Reconeix les entrades... i Processa i mescla...): el motor escolta tots els canals (MotorSession.h)
+    // Reconèixer què entra (Canal → Reconeix les entrades... i Processa els canals...): el motor escolta tots els canals (MotorSession.h)
     void setListening (bool on) { call ("listen", boolean (on)); }
     bool listening() const { return statusFlag ("escolta", "on"); }
     bool canListen() const { return statusFlag ("escolta", "ok"); }
@@ -442,7 +442,7 @@ public:
         return h;
     }
     // Els botons AUTO de la pàgina CANAL: el motor escolta el canal i ajusta el mòdul (1 TRIM, 2 GATE, 4 EQ, 8 COMP) quan
-    // n'ha sentit prou; tornar-lo a prémer el cancel·la. El NIVELL (pics, per al TRIM) és el de Processa i mescla.
+    // n'ha sentit prou; tornar-lo a prémer el cancel·la. El NIVELL (pics, per al TRIM) és el de Processa els canals.
     enum AutoMod { AutoTrim = 1, AutoGate = 2, AutoEq = 4, AutoComp = 8, AutoLc = 16, AutoAll = 31 };   // (AutoAll: el canal sencer)
     int autoPeak() const { return juce::jlimit (-24, -6, settings->getIntValue ("reconPeak", -12)); }
     // Les prioritats de la mescla (Canal → Prioritats de la mescla...): on va cada instrument respecte de la veu, amb els

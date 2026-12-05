@@ -120,7 +120,7 @@ xarxa (vegeu "Motor i controls").
 - **AUTOAJUST** (pàgina CANAL, a la capçalera d'ENTRADA, GATE, EQ i DINÀMICA): el motor escolta aquell canal de nou (feu-lo
   sonar com sonarà) i, quan n'ha sentit 6 s de so, ajusta el mòdul ell mateix (es pot desfer). Mentre escolta, el botó
   és vermell i compta els segons; tornar-lo a prémer el cancel·la. **ENTRADA:** el TRIM porta els pics dels moments
-  forts al NIVELL (el de Processa i mescla; per defecte -12 dBFS de pic). **GATE:** el GATE de la WING, amb el
+  forts al NIVELL (el de Processa els canals; per defecte -12 dBFS de pic). **GATE:** el GATE de la WING, amb el
   llindar entre la sang (el que sent el micro quan el seu instrument calla) i els cops; porta per al bombo, la caixa i
   els toms, expansor (1:2 o 1:3, RANGE de 6 a 20 dB) per a la resta. **EQ:** l'EQ de partida (talls on sobra i realços
   suaus). **DINÀMICA:** el compressor segons l'instrument i el seu GAIN perquè en surtin els pics com hi entren (amb el
@@ -323,16 +323,22 @@ xarxa (vegeu "Motor i controls").
 - **Reconeix les entrades** (Canal → Reconeix les entrades..., per a la prova de so): **● ESCOLTA** i el motor escolta
   l'entrada de tots els canals mentre sonen (un per un o tota la banda). Un classificador de sons diu què hi entra (el
   d'Apple, el que fa anar el Neural Engine: macOS 12 o més; a Windows encara no n'hi ha) i, per a cada canal, la
-  finestra proposa un **nom** curt (BOMBO, CAIXA, CHARLES, TOM, OH, BAIX, GTR ELÈC, GTR ACÚS, PIANO, VEU, SAXO...;
+  finestra proposa un **nom** curt (BOMBO, CAIXA, CHARLES, TOM, OH, BAIX, GTR ELÈC, GTR ACÚS, PIANO, VEU, COR, SAXO...;
   numerats si se'n repeteixen: TOM 1, TOM 2) i el **color** de la família (bateria vermell, percussió rosa, baix marró,
   guitarres taronja, teclats verd, veus cel, vents groc, cordes lila, públic gris). El NOM és un **desplegable per
-  famílies** (Veus, Bateria > Bombo, Caixa, Tom, Charles, Aeris; Percussió, Baixos, Guitarres, Teclats, Vents, Cordes,
-  Ambient): si no l'encerta, o el canal encara no sona, s'hi tria l'instrument (a QUÈ SENT surt «triat»), i el nom i el
-  color el segueixen. L'instrument triat el sap el motor: val també per a Processa i mescla (el seu desplegable
+  famílies** (Veus > Veu principal, Veus de cor, Veu parlada; Bateria > Bombo, Caixa, Tom, Charles, Aeris; Percussió,
+  Baixos, Guitarres, Teclats, Vents, Cordes, Ambient). **Dues veus cantades:** la **veu principal** (VEU) i les **veus de
+  cor** (COR 1, COR 2...; també un cor), perquè la principal ha de quedar per sobre de les altres: a la MESCLA AUTO, els
+  cors van 6 dB per sota (segons el perfil), amb un LO CUT més amunt i sense la presència de la principal, i la principal
+  no es deixa tapar (els cors compten com a banda). El classificador només sap que canten: si canten diversos micros,
+  la principal és la que ha cantat més i les altres, de cor; si n'hi ha una de principal triada o pel nom (VEU, VOX,
+  LEAD), totes les altres que canten són de cor. Pel nom també: COR, CORS, COROS, BV, BACKING. Si no l'encerta (un duet;
+  a la prova de so, un per un), o el canal encara no sona, s'hi tria l'instrument al desplegable (a QUÈ SENT surt
+  «triat»), i el nom i el color el segueixen. L'instrument triat el sap el motor: val també per a Processa els canals (el seu desplegable
   INSTRUMENT és el mateix) i per als AUTO de la pàgina CANAL, fins que es canvia (**Com ho sent** el torna al
   classificador) o s'obre un altre xou. **Escriu el nom...** hi posa un nom vostre (CAIXA DALT). **APLICA** posa als
-  canals marcats el NOM i el COLOR. **Un canal que ja té nom d'instrument** (BOMBO, CAIXA, VEU 2, GTR ACÚS..., posat
-  aquí o a mà) **ja no canvia d'instrument**: Processa i mescla, els AUTO i la MESCLA AUTO fan servir el que diu el nom,
+  canals marcats el NOM i el COLOR. **Un canal que ja té nom d'instrument** (BOMBO, CAIXA, COR 2, GTR ACÚS..., posat
+  aquí o a mà) **ja no canvia d'instrument**: Processa els canals, els AUTO i la MESCLA AUTO fan servir el que diu el nom,
   encara que el classificador, escoltant més, en digui un altre (el desplegable INSTRUMENT el surt marcat; al ratolí,
   «pel nom del canal» i què hi sent el classificador). Un de triat al desplegable hi mana; **Com ho sent** el torna al
   classificador encara que el nom digui un instrument. Aquí, a QUÈ SENT, surt sempre el que sent (i el NOM proposat, el
@@ -343,7 +349,7 @@ xarxa (vegeu "Motor i controls").
   compten els moments en què el canal sona fort. Provat amb el multipista d'un concert (17 canals, a mig concert): en 3
   minuts, n'encerta 13-15. Amb el ratolí sobre una fila, què n'ha dit el classificador. El que sent no passa mai pel so:
   s'escolta al costat, i la latència no hi compta.
-- **Processa i mescla** (Canal → Processa i mescla..., una altra finestra, amb el mateix que s'ha sentit): per a cada
+- **Processa els canals** (Canal → Processa els canals..., una altra finestra, amb el mateix que s'ha sentit): per a cada
   canal que sona, el so de partida (els faders, no: els porta la **MESCLA AUTO**). Si no se sap què és, receptes
   genèriques (sense LO CUT).
   - **LO CUT** de l'instrument, una mica agressiu (en directe, el greu que no és de l'instrument és sang i retorn): el de
@@ -374,8 +380,8 @@ xarxa (vegeu "Motor i controls").
     tocar el previ). Sense el TRIM marcat a APLICA, el llindar es calcula amb el TRIM d'ara.
   - **PRIORITATS...** (també Canal → Prioritats de la mescla...): el perfil, que tria l'estil de l'EQ i del LO CUT de
     partida, i la taula de la MESCLA AUTO: on va cada instrument respecte de la veu principal (el que se sent: l'RMS dels
-    moments forts amb la ponderació K dels loudness meters): veu 0, bombo -4, caixa i baix -5, piano i saxo -6,
-    guitarres -6/-7, teclats -7/-8, toms -8, aeris -10, charles -14, públic -18; si no se sap què és, -10. Surt d'un **PERFIL**:
+    moments forts amb la ponderació K dels loudness meters): veu principal 0, bombo -4, caixa i baix -5, piano i saxo -6,
+    veus de cor -6, guitarres -6/-7, teclats -7/-8, toms -8, aeris -10, charles -14, públic -18; si no se sap què és, -10. Surt d'un **PERFIL**:
     els de fàbrica són Per defecte (pop-rock), Rock, Pop, Metal, Jazz, Big band, Acústic / cantautor, Folk /
     tradicional, Funk / soul, Llatí (salsa, cúmbia), Reggae, Electrònica, Clàssica (cor i orquestra), Gospel, Orquestra
     de ball (festa major), Teatre / musical, Xerrada / conferència i Missa / celebració (cadascun diu què fa: al Jazz, la
@@ -386,7 +392,7 @@ xarxa (vegeu "Motor i controls").
     barra: la del perfil; **TORNA AL PERFIL**: totes. **DESA COM A...**
     desa la taula d'ara com un perfil teu, amb nom (surten a part, a "Els meus"; un de fàbrica no es pot sobreescriure);
     **ESBORRA**, un dels teus. Canviar de perfil amb retocs sense desar ho pregunta abans. Es desa al control (val per a
-    tots els xous) i la MESCLA AUTO i Processa i mescla el fan servir de seguida: el botó diu quin perfil (amb *, si està
+    tots els xous) i la MESCLA AUTO i Processa els canals el fan servir de seguida: el botó diu quin perfil (amb *, si està
     retocat).
 - **MESCLA AUTO** (el botó verd de dalt de la finestra principal, al costat de GRAVA): mentre és engegada, el motor va
   movent els faders dels canals a poc a poc perquè cada instrument quedi al seu volum respecte de la veu (la taula de
@@ -395,7 +401,7 @@ xarxa (vegeu "Motor i controls").
   fort, baixa la veu, i no puja la resta. Escolta cada canal **abans del fader** (després de l'EQ, el COMP i els
   inserts: el que el fader rep), ponderat K, i només compten els moments en què **la porta del canal obriria** (el pic
   de l'entrada arriba al **llindar de la porta**, encara que la porta sigui apagada): un micro de veu que només sent la
-  banda, mentre el cantant no canta, no sona i no es toca. Poseu el llindar per sobre de la sang (Processa i mescla o
+  banda, mentre el cantant no canta, no sona i no es toca. Poseu el llindar per sobre de la sang (Processa els canals o
   l'AUTO del GATE ho fan).
   **Escolta també el main** i hi busca cada canal (el motor té el so de cada un i sap quan arriba al main): el volum
   de cada canal és **el que té al main**, amb el pan, els envios, els busos i el que hi facin (el fader del bus, un
@@ -892,7 +898,7 @@ El plugin LTC no es copia sol a la carpeta de VST3.
   ho aconsegueix o per què no. Amb `open` (`open -n "Console Lab Mixer.app" --stdout fitxer --args --connect-test
   10.0.1.30`) és l'app de debò, amb el seu permís de Xarxa local; des d'un terminal, el del terminal.
 - `"Console Lab Mixer" --shot carpeta`: captures de les pàgines (CANAL també sense gràfics) i dels diàlegs de targetes, de gravació i d'escenes, i
-  la finestra d'un plugin amb la barra, la pantalla de càrrega (i la de sense motor, per triar-ne un altre), el de GANGS, el de reconèixer les entrades, el de processar i mesclar i el de les prioritats de la mescla (amb un motor a dins, sense targeta: no desa res).
+  la finestra d'un plugin amb la barra, la pantalla de càrrega (i la de sense motor, per triar-ne un altre), el de GANGS, el de reconèixer les entrades, el de processar els canals i el de les prioritats de la mescla (amb un motor a dins, sense targeta: no desa res).
 - `"Console Lab Mixer Motor" --automix-test`: la MESCLA AUTO, sense targeta: tres canals (VEU, BOMBO i GTR ACÚS, pel
   nom) amb un sinus (1 kHz, 1 kHz desfasat 90° i 1,25 kHz: dins el main es distingeixen) a -29, -17 i -28,6 LUFS, un
   en silenci i una VEU 2 que només sent la banda (-40 dBFS de pic, la porta a -30); en 60 s la veu puja +2,7 i el

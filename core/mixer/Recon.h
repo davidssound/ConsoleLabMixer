@@ -81,9 +81,9 @@ inline const std::vector<Source>& sources()
         { "harpsi", "Clavicèmbal", "CLAVICÈMBAL", Family::Keys, 80 },
         { "keys", "Teclat", "TECLAT", Family::Keys, 60 },
         { "accordion", "Acordió", "ACORDIÓ", Family::Keys, 80 },
-        { "vox", "Veu (cant)", "VEU", Family::Vocal, 100 },
+        { "vox", "Veu principal", "VEU", Family::Vocal, 100 },              // (la que canta: ha de quedar per sobre de les altres)
+        { "choir", "Veus de cor", "COR", Family::Vocal, 120 },               // (els cors, o un cor: per sota de la principal)
         { "speech", "Veu parlada", "VEU", Family::Vocal, 100 },
-        { "choir", "Cor", "COR", Family::Vocal, 100 },
         { "tpt", "Trompeta", "TROMPETA", Family::Wind, 120 },
         { "tbn", "Trombó", "TROMBÓ", Family::Wind, 70 },
         { "horn", "Trompa", "TROMPA", Family::Wind, 70 },
@@ -133,6 +133,12 @@ inline std::string keyFromName (const std::string& name)
     n = upper (n);
     if (n.empty()) return {};
     for (const auto& s : sources()) if (n == s.name || n == upper (s.label)) return s.key;
+    // (com se'n diu també, sovint, a la taula)
+    static const std::map<std::string, std::string> also = {
+        { "VEU PRINCIPAL", "vox" }, { "VOX", "vox" }, { "LEAD", "vox" }, { "LEAD VOX", "vox" }, { "VOCAL", "vox" },
+        { "CORS", "choir" }, { "CORO", "choir" }, { "COROS", "choir" }, { "VEU COR", "choir" }, { "VEU DE COR", "choir" },
+        { "BV", "choir" }, { "BVOX", "choir" }, { "BACKING", "choir" }, { "BACKING VOX", "choir" }, { "CHOIR", "choir" } };
+    if (auto it = also.find (n); it != also.end()) return it->second;
     return {};
 }
 // Les famílies, en l'ordre del desplegable de l'instrument (Bateria > Caixa...), i com es diuen (UTF-8)
@@ -278,10 +284,24 @@ inline Guess decide (const Evidence& e)
 //   - la caixa, el que el classificador troba més "caixa" que "bombo";
 //   - la resta, aeris si tenen aguts (2 kHz amunt, un 10 % o més) i, si no, toms.
 // (Mesurat amb el multipista d'un concert: bombo, caixa, charles, dos toms i dos aeris, a quatre trossos de 3 minuts.)
+// I les veus: si n'hi ha més d'una que canta, la principal és la que ha cantat més (els segons que ha sonat fort; si
+// no, la confiança) i les altres, veus de cor (why "cors"; el classificador no ho distingeix: totes "canten").
+inline void leadVoice (std::vector<Guess>& g, const std::vector<Evidence>& ev, bool hasLead = false)
+{
+    std::vector<size_t> v;
+    for (size_t i = 0; i < g.size(); ++i) if (g[i].key == "vox") v.push_back (i);
+    if (v.empty() || (v.size() < 2 && ! hasLead)) return;
+    size_t lead = SIZE_MAX;
+    if (! hasLead)
+        for (size_t i : v)
+            if (lead == SIZE_MAX || ev[i].secs > ev[lead].secs + 0.5f || (std::abs (ev[i].secs - ev[lead].secs) <= 0.5f && g[i].conf > g[lead].conf)) lead = i;
+    for (size_t i : v) if (i != lead) { g[i].key = "choir"; g[i].why = "cors"; }
+}
 inline std::vector<Guess> assign (const std::vector<Evidence>& ev)
 {
     std::vector<Guess> g;
     for (const auto& e : ev) g.push_back (decide (e));
+    leadVoice (g, ev);
     std::vector<size_t> kit;
     for (size_t i = 0; i < g.size(); ++i) if (g[i].kit) kit.push_back (i);
     if (kit.size() < 3) return g;
@@ -315,7 +335,11 @@ inline std::vector<Guess> assign (const std::vector<Evidence>& ev, const std::ve
     std::vector<Evidence> free;
     std::vector<size_t> at;
     for (size_t i = 0; i < ev.size(); ++i) if (! isFixed (i)) { free.push_back (ev[i]); at.push_back (i); }
-    const auto r = assign (free);
+    auto r = assign (free);
+    // (si ja n'hi ha una de principal triada, les que canten de les altres són de cor)
+    bool lead = false;
+    for (size_t i = 0; i < ev.size(); ++i) lead |= isFixed (i) && fixed[i] == "vox";
+    if (lead) leadVoice (r, free, true);
     std::vector<Guess> g (ev.size());
     for (size_t k = 0; k < at.size(); ++k) g[at[k]] = r[k];
     for (size_t i = 0; i < ev.size(); ++i) if (isFixed (i)) { g[i].key = fixed[i]; g[i].conf = 1.0f; g[i].why = "triat"; }
@@ -698,7 +722,7 @@ inline const std::vector<Move>& baseRecipe (const std::string& key)
         { "accordion", { { 'c', 300, 700, -3, 2 }, { 'c', 1500, 3500, -3, 3 } } },
         { "vox",       { { 'c', 200, 500, -4, 1.5f }, { 'c', 800, 1500, -3, 3 }, { 'c', 2500, 6000, -3, 4 }, { 'b', 3500, 0, 2, 1 }, { 'h', 10000, 0, 2, 1 } } },
         { "speech",    { { 'c', 200, 500, -4, 1.5f }, { 'c', 2500, 6000, -3, 4 }, { 'b', 3000, 0, 2, 1 } } },
-        { "choir",     { { 'c', 200, 500, -3, 1.5f }, { 'h', 8000, 0, 2, 1 } } },
+        { "choir",     { { 'c', 200, 500, -3.5f, 1.5f }, { 'c', 2500, 6000, -3, 4 }, { 'h', 10000, 0, 1.5f, 1 } } },   // (sense la presència de la principal)
         { "tpt",       { { 'c', 1500, 4000, -3, 3 } } },
         { "tbn",       { { 'c', 200, 500, -3, 1.5f }, { 'c', 1500, 3500, -3, 3 } } },
         { "horn",      { { 'c', 200, 500, -3, 1.5f }, { 'c', 1500, 3500, -3, 3 } } },

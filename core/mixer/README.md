@@ -267,12 +267,16 @@ gairebé tanta: dins i fora); el charles, el que en té més per sobre de 6 kHz 
 classificador troba més "caixa" que "bombo"; la resta, aeris si tenen aguts (2 kHz amunt, un 10 %) i toms si no.
 Mesurat amb el multipista d'un concert (bombo, caixa, charles, dos toms, dos aeris, baix, guitarra acústica, mandolina,
 teclat, dos pianos, flauta i tres veus), a quatre trossos de 3 minuts a mig concert: n'encerta 13-15 de 17; la
-bateria, gairebé sempre (sol fallar el charles quan gairebé no es toca: el micro sent més la caixa).
+bateria, gairebé sempre (sol fallar el charles quan gairebé no es toca: el micro sent més la caixa). Les veus
+(`leadVoice`): el classificador només sap que canten; si n'hi ha més d'una "vox", la principal és la que ha sonat més
+segons (a mig segon, la de més confiança) i les altres, veus de cor ("choir", why "cors"). Amb `assign (ev, fixed)`, si
+n'hi ha una de principal triada (o pel nom), totes les que canten de les altres són de cor. `keyFromName` també
+coneix els noms de la taula (CORS, COROS, BV, BACKING, VOX, LEAD...).
 `assign (ev, fixed)`: els que s'han triat a mà (el desplegable de la finestra; `Escolta::fix`) ja ho són (why "triat",
 confiança 1, també si no sonen), i la resta es decideix sense ells (la bateria, entre les peces que queden). L'app
 (`src/Escolta.mm`) ho fa dues vegades: amb els triats (`Result::sense`: el que se sent, per a Reconeix les entrades) i,
 a més, amb el que diu el nom de cada canal (`Escolta::setNames`, `keyFromName`; why "nom"; un de triat hi mana, i el
-triat "?" vol dir com se sent): `Result::guess`, amb el qual es fan les propostes (Processa i mescla, els AUTO). Un
+triat "?" vol dir com se sent): `Result::guess`, amb el qual es fan les propostes (Processa els canals, els AUTO). Un
 canal anomenat ja no canvia d'instrument mentre se l'escolta.
 
 **L'EQ de partida** (`eqFor`). El `Listener` també fa l'espectre fi: a cada bloc que sona, una FFT de 8192 punts
@@ -327,7 +331,7 @@ veu, -4 dB a 370 Hz i +2 dB a 3 kHz baixen l'RMS 2 dB i els pics 1,5, i el compr
 que deia la simulació amb `filterChange`). Per això, els AUTOAJUST guarden els últims 12 s del so del canal
 (`Escolta::keep`), i `Escolta::plan` els fa passar pel LO CUT (12 dB/oct) i l'EQ de debò (`pq::Eq`) i hi simula el
 compressor (`compFor` amb `in`: el `Listener` del so filtrat, i el de l'entrada per als pics que n'han de sortir).
-La finestra Processa i mescla (tots els canals: en guardaria massa) continua amb l'estimació (`filterChange`; a la
+La finestra Processa els canals (tots els canals: en guardaria massa) continua amb l'estimació (`filterChange`; a la
 prova, ±1,5 dB).
 `compApply` (al control, amb el NIVELL i el TRIM d'ara): el TRIM (-24..+24, a mig dB) que porta els pics al NIVELL, el
 llindar mogut igual (el compressor fa la mateixa feina) i el GAIN tal com és; `miss`, el que el TRIM no pot. Sense
@@ -337,8 +341,8 @@ l'anàlisi (`Escolta::update`, cada segon: uns 2 ms per canal amb 60 s, i per a 
 de fins a 5 minuts), no al fil de missatges del motor.
 
 **La mescla de partida** (`mixTarget`, la taula de la MESCLA AUTO; `mixLevel` i `mixFaders`, els faders d'un cop, que la
-finestra Processa i mescla ja no posa: els porta la MESCLA AUTO; es queden per a les proves): on va cada instrument
-respecte de la veu principal, en LU (`mixTarget`: veu 0, bombo -4, caixa i baix -5, guitarres -6/-7, toms -8, aeris
+finestra Processa els canals ja no posa: els porta la MESCLA AUTO; es queden per a les proves): on va cada instrument
+respecte de la veu principal, en LU (`mixTarget`: veu 0, bombo -4, caixa i baix -5, veus de cor -6, guitarres -6/-7, toms -8, aeris
 -10, charles -14, públic -18; si no se sap què és, -10). Es pot canviar (Canal → Prioritats de la mescla...):
 `MixTargets`, només els canviats (la clau; "*", quan no se sap què és), que el control desa com a text
 (`mixTargetsText`, `parseMixTargets`: "kick=-2;vox=0;*=-12"; les claus que no són de la taula, fora; de -40 a +20), i
@@ -357,7 +361,7 @@ dB (cap per sobre; fins a -60). A la prova (veu, charles i guitarra acústica, d
 que se sent de cada un, amb el seu fader, queda a 0,4 dB de la distància que li toca, i el previst, a menys de 0,6 dB
 del de debò.
 
-**El GATE de partida** (`gateFor`, per als AUTOAJUST i la finestra Processa i mescla): el GATE de la WING amb una recepta per instrument (`gateRecipe`:
+**El GATE de partida** (`gateFor`, per als AUTOAJUST i la finestra Processa els canals): el GATE de la WING amb una recepta per instrument (`gateRecipe`:
 porta, "GATE", per al bombo, la caixa i els toms; expansor 1:2 o 1:3 per a la resta; RANGE, atac, hold, alliberament i
 a quina fracció de la distància va el llindar). Els cops: `peakLevel`. La sang (el que sent el micro quan el seu
 instrument calla): `quietPeak`, el pic de cada mil·lisegon dels moments que no són forts, el 95è percentil (amb menys

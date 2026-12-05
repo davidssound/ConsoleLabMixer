@@ -1425,6 +1425,24 @@ int main()
         CHECK (gotF == "kick snare hihat snare tom oh oh dbass speech vox " && gf[3].why == "triat" && gf[3].conf == 1.0f && gf[9].why == "triat"
                && gf[1].why != "triat" && assign (kit, std::vector<std::string> (kit.size())).size() == kit.size(),
                "triats a mà: %s", gotF.c_str());
+        // Les veus: tres micros que canten (el classificador diu "singing" a tots); la principal, la que ha cantat més (30 s);
+        // les altres, veus de cor. Amb la principal triada (o pel nom), totes les altres que canten, de cor
+        {
+            auto sing = [&] (float secs, float c) { auto e = ev ({ { "singing", c } }, { .02f, .40f, .52f, .05f, .01f }); e.secs = secs; return e; };
+            const std::vector<Evidence> voices { sing (12, .8f), sing (30, .7f), sing (14, .9f), ev ({ { "speech", .72f } }, { .02f, .40f, .52f, .05f, .01f }) };
+            const auto gv = assign (voices);
+            std::vector<std::string> fv (voices.size());
+            fv[0] = "vox";
+            const auto gl = assign (voices, fv);
+            CHECK (gv[1].key == "vox" && gv[0].key == "choir" && gv[2].key == "choir" && gv[0].why == "cors" && gv[3].key == "speech"
+                   && gl[0].key == "vox" && gl[1].key == "choir" && gl[2].key == "choir"
+                   && std::string (source ("vox")->label) == "Veu principal" && std::string (source ("choir")->label) == "Veus de cor",
+                   "veus: la principal, la que ha cantat més (la 2a, 30 s); la 1a i la 3a, de cor; la parlada, a part; amb la 1a triada "
+                   "principal, les altres de cor (%s %s %s)", gl[0].key.c_str(), gl[1].key.c_str(), gl[2].key.c_str());
+            CHECK (keyFromName ("COR 2") == "choir" && keyFromName ("Cors") == "choir" && keyFromName ("BV") == "choir" && keyFromName ("Veu principal") == "vox"
+                   && keyFromName ("VOX") == "vox" && keyFromName ("VEU 1") == "vox",
+                   "pel nom: COR 2, Cors i BV, veus de cor; Veu principal, VOX i VEU 1, la principal");
+        }
         const auto nm = numbered ({ "TOM", "TOM", "", "VEU", "TOM" });
         CHECK (nm == std::vector<std::string> ({ "TOM 1", "TOM 2", "", "VEU", "TOM 3" }), "noms repetits, numerats: %s, %s, %s", nm[0].c_str(), nm[1].c_str(), nm[4].c_str());
         bool table = true;

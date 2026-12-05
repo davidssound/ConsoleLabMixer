@@ -240,7 +240,7 @@ public:
         changed();
     }
 
-    // ---- Reconèixer què entra per cada canal (Reconeix les entrades... i Processa i mescla...) -----
+    // ---- Reconèixer què entra per cada canal (Reconeix les entrades... i Processa els canals...) -----
     // El motor escolta l'entrada de tots els canals (Engine::setListen: el fil d'àudio la deixa a un anell per tira) i el
     // temporitzador la passa al classificador (Escolta: en una cua a part). Els controls en veuen el resultat a l'estat
     // ("escolta"); el que s'hi aplica (nom, color, LO CUT) ho fa el control al xou, com qualsevol altre canvi.
@@ -322,7 +322,7 @@ public:
         for (int id : model.stripIds()) if (model.kind (id) == mixer::Kind::Channel) v.push_back (id);
         return v;
     }
-    // Els canals que s'escolten: tots (les finestres Reconeix les entrades i Processa i mescla) o els dels AUTO
+    // Els canals que s'escolten: tots (les finestres Reconeix les entrades i Processa els canals) o els dels AUTO
     bool listenActive() const { return listening || ! autos.empty(); }
     std::vector<int> listenList() const
     {

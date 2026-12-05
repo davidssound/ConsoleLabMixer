@@ -3043,7 +3043,7 @@ private:
         if (key == autoShown && msg == autoSeen) return;
         autoShown = key; autoSeen = msg;
         static const char* what[4] = {
-            "porta els pics dels moments forts al NIVELL (el de Canal → Processa i mescla; per defecte -12 dBFS de pic)",
+            "porta els pics dels moments forts al NIVELL (el de Canal → Processa els canals; per defecte -12 dBFS de pic)",
             "posa el GATE: el llindar entre la sang (quan el seu instrument calla) i els cops; porta per al bombo, la caixa i els "
             "toms, expansor suau per a la resta",
             "posa l'EQ de partida: talls on sobra (segons el que sent) i realços suaus, segons l'instrument (substitueix la que hi ha)",
@@ -3767,11 +3767,11 @@ void openRecordDialog (Session& s)
     o.launchAsync();
 }
 
-// ---- Reconeix les entrades i Processa i mescla (menú Canal) -------------------------------------------------------
+// ---- Reconeix les entrades i Processa els canals (menú Canal) -------------------------------------------------------
 // El motor escolta l'entrada de tots els canals i un classificador de sons diu què hi entra (MotorSession.h, Escolta.h,
 // mixer/Recon.h). Dues finestres, amb el mateix que s'ha sentit:
 //   Reconeix les entrades: el nom (es pot editar) i el color de la família.
-//   Processa i mescla: el LO CUT, el GATE, l'EQ de partida (talls on sobra, realços suaus; substitueix la que hi ha), el
+//   Processa els canals: el LO CUT, el GATE, l'EQ de partida (talls on sobra, realços suaus; substitueix la que hi ha), el
 //   TRIM que porta els pics dels moments forts al NIVELL i el COMP amb el GAIN que en deixa sortir els pics com hi
 //   entren. Els faders, no: els porta la MESCLA AUTO. PROCESSA-HO TOT: tot, a tots els canals que sonen (si no se sap
 //   què és, les receptes genèriques).
@@ -3788,7 +3788,7 @@ juce::String eqText (const std::vector<mixer::pq::Band>& eq)
         else v.add (db (b.g) + U (" a ") + hz (b.f) + " (Q " + juce::String (b.q, 1) + ")");
     return v.joinIntoString (U ("  ·  "));
 }
-// ---- Prioritats de la mescla (Canal → Prioritats de la mescla..., i el botó de Processa i mescla) --------------------
+// ---- Prioritats de la mescla (Canal → Prioritats de la mescla..., i el botó de Processa els canals) --------------------
 // La taula de la mescla de partida (Recon.h, mixTarget): on va cada instrument respecte de la veu principal, en dB (el
 // volum que se sent, ponderat K; més amunt, més prioritat a la mescla). Surt d'un perfil (els de fàbrica: Rock, Jazz,
 // Xerrada...; o un de desat amb DESA COM A...) i s'hi pot tocar. Tot es desa al control (val per a tots els xous;
@@ -3801,7 +3801,7 @@ public:
     {
         help.setText (U ("On va cada instrument a la mescla respecte de la veu principal (dB del volum que se sent, "
                          "ponderat K): més amunt, més prioritat. La MESCLA AUTO hi porta els faders, a poc a poc. El perfil també "
-                         "tria l'estil de l'EQ i del LO CUT de partida (Processa i mescla, els AUTOAJUST). Tria un perfil i "
+                         "tria l'estil de l'EQ i del LO CUT de partida (Processa els canals, els AUTOAJUST). Tria un perfil i "
                          "retoca'l; DESA COM A... en fa un de teu (amb l'EQ del perfil d'on surt). Valen per a tots els xous."),
                       juce::dontSendNotification);
         help.setFont (font (11.0f));
@@ -4091,7 +4091,7 @@ void openMixPrioDialog (Session& s)
     o.launchAsync();
 }
 
-// El desplegable de l'instrument (Reconeix les entrades: el NOM; Processa i mescla: l'INSTRUMENT): per famílies
+// El desplegable de l'instrument (Reconeix les entrades: el NOM; Processa els canals: l'INSTRUMENT): per famílies
 // (Bateria > Caixa...), amb l'instrument d'ara marcat. El text és el que s'hi ha de veure (el nom de la tira o
 // l'instrument). onPick: la clau triada ("": com ho sent, el classificador). canType: hi ha "Escriu el nom..." (s'hi
 // escriu al mateix lloc; onText, el nom escrit)
@@ -4160,8 +4160,9 @@ public:
                         ? U ("El motor escolta l'entrada de tots els canals. Feu sonar cada instrument (un per un o tota la banda) i "
                              "marqueu a quins canals voleu posar el nom i el color de la família. Amb la banda sencera, cada micro "
                              "sent també els altres: compten els moments en què el canal sona més fort. Si no l'encerta (o encara no "
-                             "sona), trieu l'instrument al desplegable del NOM (Bateria > Caixa...): val també per a Processa i "
-                             "mescla i els AUTO. Escriu el nom..., un nom vostre.")
+                             "sona), trieu l'instrument al desplegable del NOM (Bateria > Caixa...): val també per a Processa els "
+                             "canals i els AUTO. Si canten diversos micros, la veu principal és la que canta més i les altres, veus "
+                             "de cor (si no l'encerta, trieu-la). Escriu el nom..., un nom vostre.")
                         : U ("El motor escolta l'entrada de tots els canals (feu sonar la banda com sonarà). Per a cada canal: el "
                              "LO CUT, el GATE (entre la sang i els cops), l'EQ de partida (talls on sobra i realços suaus), el TRIM "
                              "(els pics al NIVELL) i el COMP (el GAIN en deixa sortir els pics com hi entren). Si no se sap què és, "
@@ -4265,7 +4266,7 @@ public:
     void resized() override
     {
         auto a = getLocalBounds().reduced (12, 10);
-        help.setBounds (a.removeFromTop (mode == Names ? 58 : 44));
+        help.setBounds (a.removeFromTop (mode == Names ? 72 : 44));
         a.removeFromTop (4);
         auto top = a.removeFromTop (30);
         go.setBounds (top.removeFromLeft (150).reduced (0, 2));
@@ -4312,7 +4313,7 @@ private:
         // com ho sent, encara que el nom del canal digui un instrument)
         bool hasPending = false;
         std::string pending;
-        // l'instrument: a Reconeix les entrades, el que sent (per proposar el nom); a Processa i mescla, amb el que es
+        // l'instrument: a Reconeix les entrades, el que sent (per proposar el nom); a Processa els canals, amb el que es
         // processa (el triat, el que diu el nom del canal o el que sent)
         std::string key() const
         {
@@ -4707,7 +4708,7 @@ void openReconDialog (Session& s, ReconPanel::Mode mode)
     p->setSize (sz.x, sz.y);
     juce::DialogWindow::LaunchOptions o;
     o.content.setOwned (p);
-    o.dialogTitle = mode == ReconPanel::Names ? U ("Reconeix les entrades") : U ("Processa i mescla");
+    o.dialogTitle = mode == ReconPanel::Names ? U ("Reconeix les entrades") : U ("Processa els canals");
     o.dialogBackgroundColour = m32ui::panel;
     o.escapeKeyTriggersCloseButton = true;
     o.useNativeTitleBar = true;
@@ -5890,7 +5891,7 @@ public:
             m.addItem (14, "Afegeix un main");
             m.addItem (18, U ("Crea una llista de canals..."));
             m.addItem (26, U ("Reconeix les entrades..."), ses->connected());
-            m.addItem (27, U ("Processa i mescla..."), ses->connected());
+            m.addItem (27, U ("Processa els canals..."), ses->connected());
             m.addItem (28, U ("Prioritats de la mescla..."));
             m.addSeparator();
             m.addItem (15, "Esborra el canal obert", ses->model.strip (ses->selected) != nullptr);
@@ -6418,7 +6419,7 @@ private:
             juce::PNGImageFormat().writeImageToStream (rp.createComponentSnapshot (rp.getLocalBounds(), true, 1.0f), out);
         }
         {
-            // Canal -> Reconeix les entrades... i Processa i mescla... (el motor escoltant fa 42 s; el que hauria sentit cada canal;
+            // Canal -> Reconeix les entrades... i Processa els canals... (el motor escoltant fa 42 s; el que hauria sentit cada canal;
             // el 3 encara no sona i se n'ha triat l'instrument a mà: el baix)
             const char* keys[] = { "kick", "snare", "bass", "speech", "vox", "tom", "tom", "agtr" };
             const float confs[] = { 0.55f, 0.82f, 1.0f, 0.97f, 0.61f, 0.48f, 0.41f, 0.68f };

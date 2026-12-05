@@ -27,7 +27,7 @@
 //
 // L'estat del motor ("t", status()): el que no és del xou i la interfície vol ensenyar: la targeta, la CPU, els talls,
 // la latència, l'escena d'ara, el timecode, el MIDI, la gravació, desfer, els fils, la càrrega dels plugins, el nom del xou,
-// el que sent cada canal ("escolta": Canal → Reconeix les entrades... i Processa i mescla...) i els monitors que surten per sortides del motor
+// el que sent cada canal ("escolta": Canal → Reconeix les entrades... i Processa els canals...) i els monitors que surten per sortides del motor
 // ("mouts": de quin control, i per quines).
 //
 // Cada control té el seu monitor (els seus solos i els seus valors): el motor en fa un per a cadascun (MixState::mons, la
@@ -649,7 +649,7 @@ private:
         set (rec, "folder", str (ses.recFolder().getFullPathName()));
         set (rec, "bits", number (ses.recBits()));
         set (t, "rec", std::move (rec));
-        // reconèixer què entra (Canal → Reconeix les entrades... i Processa i mescla...): per canal, l'instrument (Recon.h), la confiança (%),
+        // reconèixer què entra (Canal → Reconeix les entrades... i Processa els canals...): per canal, l'instrument (Recon.h), la confiança (%),
         // l'etiqueta que ho ha decidit, quant ha sonat (s), el nivell més alt (dBFS), les etiquetes més altes, l'EQ, i el
         // pic i el COMP de partida
         JValue esc = object();

@@ -950,7 +950,7 @@ private:
                            + juce::String (r.comp.ratio, 1) + U (":1, en treu ") + juce::String (r.comp.gr, 1) + U (" dB, GAIN ") + juce::String (a.gain, 1)
                            + U (" -> surten a ") + juce::String (pout, 1));
             }
-            // La mescla (Processa i mescla: els faders): el volum que se sent de cada instrument a la sortida de la tira
+            // La mescla (Processa els canals: els faders): el volum que se sent de cada instrument a la sortida de la tira
             // (l'RMS ponderat K dels moments forts de l'entrada) més el seu fader, respecte del que li toca (mixTarget): tots
             // a la mateixa distància (±1,5 dB)
             {
